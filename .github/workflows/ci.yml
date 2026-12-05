@@ -1,0 +1,351 @@
+name: CI
+
+"on":
+  push:
+    branches: [main, develop]
+    tags: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        rust: [stable]
+        include:
+          - os: ubuntu-latest
+            rust: "1.85.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Rust
+        shell: bash
+        run: |
+          if [[ "${{ matrix.rust }}" == "stable" ]]; then
+            rustup toolchain install stable --profile minimal --component clippy
+          else
+            rustup toolchain install ${{ matrix.rust }} --profile minimal
+          fi
+      - name: Check no_std library (debug and release)
+        run: |
+          cargo +${{ matrix.rust }} check --lib --offline
+          cargo +${{ matrix.rust }} check --lib --release --offline
+      - name: Run tests and doctests
+        run: cargo +${{ matrix.rust }} test --offline --all-features
+      - name: Test the diagnostic preview example
+        run: cargo +${{ matrix.rust }} test --offline --example diagnostic_preview
+      - name: Test the benchmark example
+        run: cargo +${{ matrix.rust }} test --offline --example strfence_bench
+      - name: Run release tests and examples
+        run: |
+          cargo +${{ matrix.rust }} test --release --offline --all-features
+          cargo +${{ matrix.rust }} test --release --offline --example diagnostic_preview
+          cargo +${{ matrix.rust }} test --release --offline --example strfence_bench
+      - name: Smoke-test the diagnostic preview command
+        shell: bash
+        run: |
+          export LC_ALL=C
+          scratch=$(mktemp -d)
+          trap 'rm -r -- "$scratch"' EXIT
+          CARGO_BUILD_BUILD_DIR="$scratch/target" cargo +${{ matrix.rust }} build --offline --example diagnostic_preview --target-dir "$scratch/target"
+          preview="$scratch/target/debug/examples/diagnostic_preview"
+          if [[ -f "$preview.exe" ]]; then
+            preview+=.exe
+          fi
+
+          fill() {
+            head -c "$1" /dev/zero | tr '\000' a
+          }
+
+          check_preview() {
+            local case_name=$1 expected_exit=$2 actual_exit=0
+            shift 2
+            printf 'Checking %s\n' "$case_name"
+            "$preview" "$@" > "$scratch/stdout" 2> "$scratch/stderr" || actual_exit=$?
+            if [[ "$actual_exit" != "$expected_exit" ]]; then
+              printf 'Expected exit %s, got %s\n' "$expected_exit" "$actual_exit" >&2
+              cat "$scratch/stderr" >&2
+              return 1
+            fi
+            diff -u "$scratch/expected-stdout" "$scratch/stdout"
+            diff -u "$scratch/expected-stderr" "$scratch/stderr"
+          }
+
+          check_preview_binary() {
+            local case_name=$1 expected_exit=$2 actual_exit=0
+            shift 2
+            printf 'Checking %s\n' "$case_name"
+            "$preview" "$@" > "$scratch/stdout" 2> "$scratch/stderr" || actual_exit=$?
+            if [[ "$actual_exit" != "$expected_exit" ]]; then
+              printf 'Expected exit %s, got %s\n' "$expected_exit" "$actual_exit" >&2
+              cat "$scratch/stderr" >&2
+              return 1
+            fi
+            cmp "$scratch/expected-stdout" "$scratch/stdout"
+            diff -u "$scratch/expected-stderr" "$scratch/stderr"
+          }
+
+          check_no_stdin_consumed() {
+            local marker
+            check_preview "$@"
+            if ! IFS= read -r marker || [[ "$marker" != 'pending input' ]]; then
+              printf 'Renderer consumed stdin unexpectedly\n' >&2
+              return 1
+            fi
+          }
+
+          printf 'usage: diagnostic_preview [--max-bytes BYTES | --batch | --batch-size-bound | --help | -h]\n' > "$scratch/expected-stdout"
+          : > "$scratch/expected-stderr"
+          printf 'pending input\n' > "$scratch/input"
+          check_no_stdin_consumed 'short help flag (-h)' 0 -h < "$scratch/input"
+          check_no_stdin_consumed 'long help flag (--help)' 0 --help < "$scratch/input"
+
+          { fill 4095; printf '\303\251'; } > "$scratch/input"
+          { printf 'preview="'; fill 4095; printf '"\noriginal_bytes=4097\ntruncated=true\n'; } > "$scratch/expected-stdout"
+          : > "$scratch/expected-stderr"
+          check_preview 'truncation at a UTF-8 boundary' 0 < "$scratch/input"
+
+          printf 'caf\303\251' > "$scratch/input"
+          printf 'preview="caf"\noriginal_bytes=5\ntruncated=true\n' > "$scratch/expected-stdout"
+          check_preview 'custom cap retains a complete UTF-8 prefix' 0 --max-bytes 4 < "$scratch/input"
+
+          printf 'preview=""\noriginal_bytes=5\ntruncated=true\n' > "$scratch/expected-stdout"
+          check_preview 'zero cap returns an empty preview' 0 --max-bytes 0 < "$scratch/input"
+
+          { fill 4097; printf '\377'; } > "$scratch/input"
+          : > "$scratch/expected-stdout"
+          printf 'invalid UTF-8 at byte offset 4097\n' > "$scratch/expected-stderr"
+          check_preview 'malformed UTF-8 beyond the preview cap' 1 < "$scratch/input"
+          check_preview 'zero cap still validates the whole input' 1 --max-bytes 0 < "$scratch/input"
+
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            printf 'Checking malformed UTF-8 with unwritable stderr\n'
+            [[ -c /dev/full ]]
+            actual_exit=0
+            "$preview" < "$scratch/input" > "$scratch/stdout" 2> /dev/full || actual_exit=$?
+            if [[ "$actual_exit" != 1 ]]; then
+              printf 'Expected exit 1, got %s\n' "$actual_exit" >&2
+              exit 1
+            fi
+            diff -u "$scratch/expected-stdout" "$scratch/stdout"
+          fi
+
+          printf 'pending input\n\377' > "$scratch/input"
+          printf '%s\n' '--max-bytes requires a non-negative integer that fits usize' > "$scratch/expected-stderr"
+          check_no_stdin_consumed 'negative cap rejected before reading input' 1 --max-bytes -1 < "$scratch/input"
+          check_no_stdin_consumed 'overflowing cap rejected before reading input' 1 --max-bytes 18446744073709551616 < "$scratch/input"
+
+          fill 1048577 > "$scratch/input"
+          printf 'diagnostic exceeds the 1048576-byte input limit\n' > "$scratch/expected-stderr"
+          check_preview 'oversized input' 1 < "$scratch/input"
+
+          printf '\000\000\000\005\000\000\000\004caf\303\251' > "$scratch/input"
+          printf '\000\000\000\056preview="caf"\noriginal_bytes=5\ntruncated=true\n' > "$scratch/expected-stdout"
+          : > "$scratch/expected-stderr"
+          check_preview_binary 'binary --batch frame' 0 --batch < "$scratch/input"
+          check_preview_binary 'binary --batch-size-bound frame' 0 --batch-size-bound < "$scratch/input"
+
+          CARGO_BUILD_BUILD_DIR="$scratch/target-release" cargo +${{ matrix.rust }} build --release --offline --example diagnostic_preview --target-dir "$scratch/target-release"
+          preview="$scratch/target-release/release/examples/diagnostic_preview"
+          if [[ -f "$preview.exe" ]]; then
+            preview+=.exe
+          fi
+          check_preview_binary 'release binary --batch frame' 0 --batch < "$scratch/input"
+      - name: Test the Cargo diagnostic workflow
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == '1.85.0'
+        run: |
+          python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 1 --pattern 'test_cargo_diagnostic.py'
+          RUSTUP_TOOLCHAIN=1.85.0 python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/diagnostic-preview-trial.py
+      - name: Test the local path dependency (debug and release)
+        run: |
+          cargo +${{ matrix.rust }} test --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer
+          cargo +${{ matrix.rust }} test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer
+      - name: Test repository Python tools on macOS and Windows
+        if: (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && matrix.rust == 'stable'
+        shell: bash
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=python
+          fi
+          "$py" -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 2 --ci-platform-strict
+      - name: Verify 2-run showcase repeatability on macOS and Windows
+        if: (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && matrix.rust == 'stable'
+        shell: bash
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=python
+          fi
+          scratch=$(mktemp -d)
+          trap 'rm -r -- "$scratch"' EXIT
+          "$py" -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_showcase.py --output "$scratch/showcase1"
+          "$py" -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_showcase.py --output "$scratch/showcase2"
+          diff -ru "$scratch/showcase1" "$scratch/showcase2"
+      - name: Verify and test the packaged crate
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == '1.85.0'
+        shell: bash
+        run: |
+          metadata=$(cargo +1.85.0 metadata --offline --format-version 1 --no-deps)
+          if ! jq -e '.packages[0].publish == null' <<< "$metadata" > /dev/null; then
+            echo "Cargo registry publishing must be enabled for crates.io readiness (publish == null)."
+            exit 1
+          fi
+
+          package_name=$(jq -r '.packages[0] | "\(.name)-\(.version)"' <<< "$metadata")
+          package_dir="$(jq -r '.target_directory' <<< "$metadata")/package"
+          cargo +1.85.0 package --offline
+          archive_paths=$(tar -tzf "$package_dir/$package_name.crate" | cut -d/ -f2-)
+          for path in README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/architecture.md \
+            src/lib.rs tests/clamp_utf8.rs examples/diagnostic_preview.rs; do
+            if ! grep -Fxq "$path" <<< "$archive_paths"; then
+              echo "Missing package file $path"
+              exit 1
+            fi
+          done
+          if grep -E '^(dev/|docs/showcase\.md$|examples/strfence_bench\.rs$|CONTRIBUTING\.md$|SECURITY\.md$|CODE_OF_CONDUCT\.md$)' <<< "$archive_paths"; then
+            echo "The package includes repository-only files."
+            exit 1
+          fi
+
+          package_root="$package_dir/$package_name"
+          python3 -W error::ResourceWarning -W error::DeprecationWarning -EB - "$package_root" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          sys.path.insert(0, str(Path("dev").resolve()))
+          from cargo_compatibility import compatibility_evidence
+
+          pkg_root = Path(sys.argv[1])
+          ev = compatibility_evidence(
+              (pkg_root / "Cargo.toml").read_bytes(),
+              readme=(pkg_root / "README.md").read_bytes(),
+          )
+          if ev.status != "manifest":
+              raise SystemExit(f"Expected manifest compatibility status, got {ev!r}")
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          broken = []
+          for md_path in sorted(pkg_root.rglob("*.md")):
+              text = md_path.read_text(encoding="utf-8")
+              in_fence = False
+              for line in text.splitlines():
+                  if line.lstrip().startswith(("```", "~~~")):
+                      in_fence = not in_fence
+                      continue
+                  if in_fence:
+                      continue
+                  for target in link_re.findall(line):
+                      target = target.strip()
+                      if target.startswith(("http://", "https://", "mailto:", "#")):
+                          continue
+                      rel_target = target.split("#", 1)[0].split("?", 1)[0]
+                      if not rel_target:
+                          continue
+                      resolved = (md_path.parent / rel_target).resolve()
+                      if not resolved.exists() or pkg_root.resolve() not in resolved.parents:
+                          broken.append(f"{md_path.relative_to(pkg_root)} -> {target}")
+          if broken:
+              raise SystemExit("Broken relative Markdown links in .crate:\n" + "\n".join(broken))
+          PY
+
+          package_manifest="$package_root/Cargo.toml"
+          cargo +1.85.0 test --offline --manifest-path "$package_manifest"
+          cargo +1.85.0 test --offline --manifest-path "$package_manifest" --example diagnostic_preview
+          cargo +1.85.0 test --release --offline --manifest-path "$package_manifest"
+          cargo +1.85.0 test --release --offline --manifest-path "$package_manifest" --example diagnostic_preview
+
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install stable Rust with rustfmt and Clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: |
+          cargo +stable fmt --all --check
+          cargo +stable fmt --manifest-path dev/path-consumer/Cargo.toml --check
+      - name: Test repository Python tools
+        run: python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 2
+      - name: Run Clippy
+        id: clippy
+        shell: bash
+        run: |
+          set -o pipefail
+          echo 'capture_complete=false' >> "$GITHUB_OUTPUT"
+          stderr_dir="$RUNNER_TEMP/strfence-clippy-stderr"
+          mkdir "$stderr_dir" || exit 1
+          mkfifo "$stderr_dir/pipe" || exit 1
+          trap 'rm -f -- "$stderr_dir/pipe"' EXIT
+          tee "$stderr_dir/stderr.log" < "$stderr_dir/pipe" >&2 &
+          stderr_pid=$!
+          statuses=(0 0)
+          cargo +stable clippy --offline --all-targets --all-features --message-format=json -- -D warnings 2>"$stderr_dir/pipe" |
+            python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/capture_clippy.py --deny-warnings "$RUNNER_TEMP/strfence-clippy.jsonl" ||
+            statuses=("${PIPESTATUS[@]}")
+          # Only offer both streams once the last stderr byte has reached the log and its artifact file.
+          wait "$stderr_pid" || exit "$?"
+          if (( statuses[1] == 3 && statuses[0] == 0 )); then
+            echo 'Clippy exited successfully, but its capture did not confirm a single successful build without compiler errors.' >&2
+            exit 3
+          fi
+          # Capture status 3 is expected for a Cargo failure, including errors reported only on stderr.
+          # Status 4 means both streams finished but a compiler warning violated CI policy.
+          if (( statuses[1] != 0 && statuses[1] != 3 && statuses[1] != 4 )); then
+            exit "${statuses[1]}"
+          fi
+          echo 'capture_complete=true' >> "$GITHUB_OUTPUT"
+          if (( statuses[1] == 4 && statuses[0] == 0 )); then
+            echo 'Clippy emitted a compiler warning. CI denies warnings even when Cargo JSON reports success.' >&2
+            exit 4
+          fi
+          exit "${statuses[0]}"
+      - name: Retain native Clippy diagnostics on failure
+        if: failure() && steps.clippy.outcome == 'failure' && steps.clippy.outputs.capture_complete == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: strfence-clippy-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/strfence-clippy.jsonl
+            ${{ runner.temp }}/strfence-clippy-stderr/stderr.log
+          if-no-files-found: error
+      - name: Run pedantic Clippy (root and path-consumer)
+        run: |
+          cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
+          cargo +stable clippy --release --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
+          cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --all-targets -- -D warnings -D clippy::pedantic
+      - name: Build API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +stable doc --offline --no-deps --all-features
+      - name: Run the offline capability showcase (2-run repeatability)
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -r -- "$scratch"' EXIT
+          python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_showcase.py --output "$scratch/showcase1"
+          python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_showcase.py --output "$scratch/showcase2"
+          diff -ru "$scratch/showcase1" "$scratch/showcase2"
