@@ -1,8 +1,9 @@
-"""Check local sources, a Git tree or release archives without logging private text."""
+"""Check sources, Git history and distribution archives without logging private text."""
 
 import argparse
 from functools import lru_cache
 import hashlib
+from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ import zlib
 SALT = b"strfence-oss-hygiene-v1\x00"
 SENTINEL_DIGEST = "4010cec396628a748b8181244801dbf0"
 SENTINEL_PREFIX_DIGEST = "3ebc7d61cdd7f286fe5a6e2cc10d5c62"
+LOCAL_TOOL_DIGEST = "4eb52826b72da6f6d32ce5eae12cdc92"
 BLOCKED = frozenset({
     "077ef07dbae657c99244ac289ca3f802",
     "0d8b6483ec55372c3924fe43d4ec1367",
@@ -30,7 +32,7 @@ BLOCKED = frozenset({
     "39dcca7eb0ffbd56db7241874578ab20",
     "44499bbd57662617ac9730359363da42",
     "4eb32ce91ed496c6d5715a90c0cdabd5",
-    "4eb52826b72da6f6d32ce5eae12cdc92",
+    LOCAL_TOOL_DIGEST,
     "5580486d294d8fddc7e4368adfb963f9",
     "56ffb84bed758c9cf7f94ba822b9803d",
     "5893830100fe70dbeebe520e26b67266",
@@ -71,11 +73,16 @@ REVIEW = re.compile(
 )
 CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|[0-9]+")
 IDE = (".idea/", ".vscode/")
+GIT_IDENTITY = re.compile(r"^(?:author|committer|tagger) [^<\n]*<([^>\n]+)>")
 
 
 @lru_cache(maxsize=32768)
 def blocked(candidate):
-    return hashlib.sha256(SALT + candidate.encode()).hexdigest()[:32] in BLOCKED
+    return digest(candidate.encode()) in BLOCKED
+
+
+def digest(value):
+    return hashlib.sha256(SALT + value).hexdigest()[:32]
 
 
 def spellings(line):
@@ -111,19 +118,51 @@ def spellings(line):
                 yield first + separator + second
 
 
-def rules(text, local_ide=False):
+def normalized(text):
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def owner_terms(root):
+    """Optional extra terms live outside the checkout, one per line."""
+    configured = os.environ.get("STRFENCE_PRIVACY_TERMS")
+    if configured is None:
+        return ()
+    path = Path(configured)
+    if not path.is_absolute() or path.resolve(strict=True).is_relative_to(root.resolve()):
+        raise ValueError("require an absolute path outside the project")
+    terms = {normalized(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    if not terms or "" in terms:
+        raise ValueError("invalid privacy terms")
+    return terms
+
+
+def private_identity(text):
+    # Limit address checks on custom domains to Git identities. Co-author
+    # credits in the message body are still subject to the normal text rules.
+    match = GIT_IDENTITY.match(text)
+    if not match:
+        return False
+    address = match.group(1).strip().lower()
+    return address != "noreply@github.com" and address.rpartition("@")[2] not in (
+        "users.noreply.github.com", "example.com", "example.net", "example.org",
+    )
+
+
+def rules(text, local_ide=False, terms=()):
     text = unicodedata.normalize("NFKC", text)
-    if any(map(blocked, spellings(text))):
+    folded = normalized(text) if terms else ""
+    if any(map(blocked, spellings(text))) or any(term in folded for term in terms):
         yield "error", "internal identifier"
-    if PERSONAL.search(text):
+    if PERSONAL.search(text) or private_identity(text):
         yield "warning" if local_ide else "error", "personal contact or home path"
     if REVIEW.search(text):
         yield "warning", "possible unrelated project"
 
 
-def git(root, *args):
+def git(root, *args, data=None):
     return subprocess.run(
-        ["git", *args], cwd=root, capture_output=True, check=True, timeout=30
+        ["git", "--no-replace-objects", *args], cwd=root, input=data,
+        capture_output=True, check=True, timeout=30
     ).stdout
 
 
@@ -165,17 +204,120 @@ def worktree(root):
         yield name, data, name.startswith(IDE) and name not in tracked
 
 
-def revision(root, rev):
-    # Inspect actual blobs, including paths a Git archive might exclude.
-    tree = git(root, "rev-parse", "--verify", "--end-of-options", rev + "^{tree}").strip()
-    for record in git(root, "ls-tree", "-rz", tree.decode("ascii")).split(b"\0"):
+def snapshot(root, tree=None):
+    """Read indexed or committed objects, independently of local file bytes."""
+    if tree is None:
+        records = git(root, "ls-files", "--stage", "-z")
+    else:
+        records = git(root, "ls-tree", "-rz", tree.decode("ascii"))
+    for record in records.split(b"\0"):
         if not record:
             continue
         header, name = record.split(b"\t", 1)
-        _, kind, oid = header.split()
-        if kind != b"blob":
-            raise ValueError("non-blob Git entry")
-        yield os.fsdecode(name), git(root, "cat-file", "blob", oid.decode("ascii")), False
+        if tree is None:
+            mode, oid, stage = header.split()
+            if stage != b"0" or mode == b"160000":
+                raise ValueError("unmerged index or submodule")
+        else:
+            _, kind, oid = header.split()
+            if kind != b"blob":
+                raise ValueError("non-blob Git entry")
+        yield os.fsdecode(name), oid
+
+
+def revision(root, rev=None):
+    tree = None
+    if rev is not None:
+        tree = git(root, "rev-parse", "--verify", "--end-of-options", rev + "^{tree}").strip()
+    for name, oid in snapshot(root, tree):
+        yield name, git(root, "cat-file", "blob", oid.decode("ascii")), False
+
+
+def ref_name(ref, local):
+    # A local tooling prefix is never part of the published destination name.
+    # Keep checking its entire suffix, and the full names of all remote refs.
+    if local and ref.startswith(b"refs/heads/"):
+        namespace, sep, suffix = ref[len(b"refs/heads/"):].partition(b"/")
+        if sep and digest(namespace) == LOCAL_TOOL_DIGEST:
+            return b"refs/heads/" + suffix
+    return ref
+
+
+def push_refs(lines, local):
+    for line in lines:
+        src, tip, dst, old = line.split()
+        if not all(re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) for oid in (tip, old)):
+            raise ValueError("invalid Git update")
+        if tip.strip(b"0"):  # Never prevent deletion of an offending remote ref.
+            yield ref_name(src, local), tip
+            yield dst, tip
+
+
+def objects(root, tips):
+    """Batch unique reachable objects, including nested annotated tags."""
+    oids = git(root, "rev-list", "--objects", "--no-object-names", "--stdin",
+               data=b"\n".join(sorted(tips)) + b"\n").splitlines()
+    for start in range(0, len(oids), 16):
+        batch = oids[start:start + 16]
+        stream = BytesIO(git(root, "cat-file", "--batch", data=b"\n".join(batch) + b"\n"))
+        for expected in batch:
+            oid, kind, size = stream.readline().split()
+            data = stream.read(int(size))
+            if oid != expected or len(data) != int(size) or stream.read(1) != b"\n":
+                raise ValueError("incomplete Git object")
+            yield oid, kind, data
+
+
+class ShallowHistory(ValueError):
+    """A partial clone history cannot demonstrate that earlier commits are clean."""
+
+
+def history(root, updates=None):
+    """Check all refs and detached HEAD, or every proposed tip and its ancestry."""
+    bare = git(root, "rev-parse", "--is-bare-repository").strip() == b"true"
+    tips = set()
+    if updates is None:
+        for row in git(root, "for-each-ref", "--format=%(objectname) %(refname)").splitlines():
+            oid, ref = row.split(b" ", 1)
+            tips.add(oid)
+            yield f"reference to {oid[:12].decode('ascii')}", ref_name(ref, not bare), False
+        # Detached checkouts, notably pull requests, may contain an extra commit.
+        try:
+            tips.add(git(root, "rev-parse", "--verify", "--quiet", "HEAD").strip())
+        except subprocess.CalledProcessError as exc:
+            # A bare mirror can point HEAD at an unborn branch.
+            if exc.returncode != 1 or not tips:
+                raise
+    else:
+        for ref, tip in push_refs(updates, not bare):
+            tips.add(tip)
+            yield "push reference", ref, False
+    if not tips:
+        return
+    if git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise ShallowHistory
+
+    trees = set()
+    for oid, kind, data in objects(root, tips):
+        label = f"{kind.decode('ascii')} {oid[:12].decode('ascii')}"
+        if kind == b"tree":
+            if oid in tips:
+                trees.add(oid)
+            continue
+        if kind in (b"commit", b"tag"):
+            headers = data.partition(b"\n\n")[0]
+            first = headers.partition(b"\n")[0].partition(b" ")[2]
+            if kind == b"commit" or b"type tree" in headers.splitlines():
+                trees.add(first)
+        yield label, data, False
+
+    # Renames can expose new names even when Git reuses the original blob.
+    seen = set()
+    for tree in sorted(trees):
+        for name, _ in snapshot(root, tree):
+            if name not in seen:
+                seen.add(name)
+                yield f"tree {tree[:12].decode('ascii')} path", os.fsencode(name), False
 
 
 def archive(path):
@@ -197,42 +339,69 @@ def archive(path):
                 yield item.name, data, False
 
 
-def scan(label, entries):
+def scan(label, entries, terms=()):
     failed = False
     count = 0
     for count, (name, data, local) in enumerate(entries, 1):
-        matches = list(rules(name, local))
+        matches = list(rules(name, local, terms))
         location = f"redacted entry #{count}" if matches else ascii(name)
         for severity, reason in matches:
             print(f"{severity}: {label} {location} (path): {reason}", file=sys.stderr)
             failed |= severity == "error"
         encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
         for number, line in enumerate(data.decode(encoding, errors="replace").splitlines(), 1):
-            for severity, reason in rules(line, local):
+            for severity, reason in rules(line, local, terms):
                 print(f"{severity}: {label} {location}:{number}: {reason}", file=sys.stderr)
                 failed |= severity == "error"
     print(f"Privacy check of {label}: {count} entries")
     return failed
 
 
+def standard_input():
+    yield "text", sys.stdin.buffer.read(), False
+
+
 def main(argv=None, root=Path(__file__).resolve().parent.parent):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", type=Path, default=root, help="checkout or bare mirror to inspect")
     parser.add_argument("--worktree", action="store_true", help="check local files (default)")
+    parser.add_argument("--staged", action="store_true", help="check all files in the Git index")
+    parser.add_argument("--history", action="store_true", help="check local refs and full reachable history")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--stdin", action="store_true", help="check text from standard input")
+    source.add_argument("--pre-push", action="store_true", help="read Git pre-push updates from standard input")
     parser.add_argument("--rev", help="check the full source tree at a Git revision")
     parser.add_argument("--archive", type=Path, action="append", default=[], help="check a .crate, tar or zip")
     args = parser.parse_args(argv)
+    root = args.repository
     checks = []
-    if args.worktree or (args.rev is None and not args.archive):
-        checks.append(("working copy", worktree(root)))
+    try:
+        terms = owner_terms(root)
+    except (OSError, ValueError, RuntimeError):
+        print("error: cannot read STRFENCE_PRIVACY_TERMS outside the checkout", file=sys.stderr)
+        return 1
+    if args.staged:
+        checks.append(("Git index", revision(root)))
+    if args.history:
+        checks.append(("Git history", history(root)))
+    if args.pre_push:
+        checks.append(("Git push", history(root, sys.stdin.buffer)))
+    if args.stdin:
+        checks.append(("standard input", standard_input()))
     if args.rev is not None:
         checks.append(("Git tree", revision(root, args.rev)))
     for index, path in enumerate(args.archive, 1):
         checks.append((f"archive #{index}", archive(path)))
+    if args.worktree or not checks:
+        checks.insert(0, ("working copy", worktree(root)))
 
     failed = False
     for label, entries in checks:
         try:
-            failed |= scan(label, entries)
+            failed |= scan(label, entries, terms)
+        except ShallowHistory:
+            print(f"error: cannot check {label} in a shallow checkout. Fetch full history first.", file=sys.stderr)
+            failed = True
         except (OSError, ValueError, EOFError, RuntimeError, tarfile.TarError,
                 zipfile.BadZipFile, zlib.error, subprocess.SubprocessError) as exc:
             # Exception messages may include private paths, member names or Git arguments.

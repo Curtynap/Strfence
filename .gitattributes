@@ -3,3 +3,6 @@
 
 # Keep repository-only developer/benchmark scripts out of GitHub's language bar
 dev/** linguist-vendored
+
+# Git executes the hook directly, including on Windows.
+.githooks/pre-push text eol=lf

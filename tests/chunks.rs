@@ -3,6 +3,25 @@ use strfence::{
 };
 
 #[test]
+fn debug_hides_borrowed_prefixes_and_unconsumed_text() {
+    let input = "test_mark";
+    let mut chunks = chunk_str(input, 4).unwrap();
+    let prefix = truncate_str(input, 4);
+    assert_eq!(prefix.to_string(), "test");
+    assert_eq!(chunks.next(), Some("test"));
+    for output in [
+        format!("{prefix:?}"),
+        format!("{prefix:#?}"),
+        format!("{chunks:?}"),
+        format!("{chunks:#?}"),
+    ] {
+        assert!(!output.contains("test"));
+        assert!(!output.contains("mark"));
+    }
+    assert!(chunks.eq(["_mar", "k"]));
+}
+
+#[test]
 fn truncate_keeps_one_prefix_and_chunk_preserves_every_byte() {
     let input = "café!";
     let preview = truncate_str(input, 4);

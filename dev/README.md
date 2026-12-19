@@ -1,22 +1,38 @@
 # Strfence developer tools
 
 Use these tools to check UTF-8 truncation, lossless chunking and optional
-diagnostic workflows. Run commands from the repository root. The private
+diagnostic workflows. Run commands from the repository root. The
 `V0.0.001` release uses Cargo version `0.0.1`. The Cargo package excludes
 `dev/`. The Git source archive includes this directory.
 
 See [contributing](../CONTRIBUTING.md) for the Rust 1.85 and stable test
 matrix, PowerShell commands, repeatability checks and release checks.
-Report security and conduct concerns privately to the repository owner.
+See [SECURITY.md](../SECURITY.md) and [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md).
 
 ## Privacy checks
 
-Run `python3 -EB dev/privacy.py` before pushing. Review warnings and fix any
-confirmed leaks. The checker examines paths and contents, including untracked
-source files. Scan the committed tree with `--rev HEAD` and add
-`--archive PATH` for each source archive or Cargo package. Keep raw timing
-results, diagnostics, build paths and machine identifiers outside the
-repository. Share only reviewed summaries.
+Run `python3 -EB dev/privacy.py --worktree --staged --history` before
+pushing. Use `python` on Windows if that is your Python 3 command. The
+[pre-push hook](../.githooks/pre-push) checks proposed Git updates.
+See [setup instructions](../CONTRIBUTING.md#before-your-first-push).
+
+| Option | What it checks |
+| --- | --- |
+| `--worktree` | Tracked files and untracked sources, including local IDE settings |
+| `--staged` | Index contents, even if the working copy has changed again |
+| `--history` | All reachable commits, branches, tags, identities, paths and blobs in a full clone |
+| `--repository PATH --history` | Another clone or a separate bare publication repository |
+| `--rev HEAD` | One committed tree |
+| `--archive PATH` | A Cargo package, zip or tar file, including member names |
+| `--stdin` | Text such as release notes piped in on standard input |
+
+For additional private terms, set `STRFENCE_PRIVACY_TERMS` locally to the
+absolute path of a UTF-8 file outside the checkout, one term per line.
+Keep it owner-only. Use synthetic markers in regression tests. Do not pass
+private terms to pull requests or commit real names. A new clone needs
+its own local setup. Review warnings and resolve errors before sharing.
+The checks cannot certify deleted server objects, other clones, or unknown
+references. Keep raw diagnostics and machine information outside the tree.
 
 ## Benchmarks
 
@@ -117,11 +133,11 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 
 | File | Purpose |
 | --- | --- |
-| `dev/privacy.py` | Check source trees and release archives for internal references and personal details. |
+| `dev/privacy.py` | Check staged changes, source trees, full history and release archives for internal references and personal details. |
 | `dev/cargo_diagnostic.py` | Select the first usable rendered compiler error from Cargo JSON stdout, with optional `--triage-stderr` fallback for lockfile and local-dependency errors. |
 | `dev/preview_captures.py` | Group selector and preview runner for multiple saved captures (`--max-bytes`, `--capture-max-bytes`, `--triage-stderr`, `--batch-preview`). |
 | `dev/build_preview_captures.py` | Build `examples/diagnostic_preview.rs` via Cargo JSON artifact receipts and delegate directly to `preview_captures.py`. |
-| `dev/capture_clippy.py` | Split `cargo clippy --message-format=json` into native JSONL and ordinary human-readable output with `--deny-warnings` and `--check-build-finished` exit policies. |
+| `dev/capture_clippy.py` | Split `cargo clippy --message-format=json` into native JSONL and ordinary human-readable output locally. Use `--check-only` in CI to discard both streams while enforcing the warning policy. |
 | `dev/clippy_json.py` | Strict JSON record decoder that rejects duplicate keys at any nesting depth. |
 | `dev/cargo_compatibility.py` | Pure in-memory reader attributing a crate's MSRV from `Cargo.toml`, workspace inheritance, or explicit `README.md` declarations (Python 3.11+). |
 | `dev/diagnostic-preview-trial.py` | Offline Cargo diagnostic trial measuring real compiler diagnostics and lockfile fallback behavior. |
@@ -134,7 +150,7 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/benchmark_strfence.py` | Offline benchmark harness for `examples/strfence_bench.rs` and `examples/diagnostic_preview.rs` (single-shot, `--batch`, `--batch-size-bound`, `--stress-fields`, and counterbalanced `ABBABAAB` A/B comparisons). |
 | `dev/benchmark_platform.py` | Native platform Cargo workflow benchmark measuring first-error and verified-recovery timing on isolated path-consumer fixtures. |
 | `dev/qualify_grouped_previews.py` | Qualify grouped preview delivery against real offline Cargo failures (`--rehearse` dry run supported). |
-| `dev/run_showcase.py` | Deterministic 4-stage offline capability showcase producing byte-for-byte repeatable artifacts, checksums, and a sealed `.tar.gz` archive. |
+| `dev/run_showcase.py` | Four-stage offline showcase covering truncation, reassembly, fragmented input and recovery. Produces byte-for-byte repeatable artifacts, checksums, and a sealed `.tar.gz` archive. |
 | `dev/verify_benchmark_archive.py` | Stream-oriented verifier for `ledger.json`-first `.tar.gz` archives pinned by an external SHA-256 digest. |
 
 ### Test runner, unit and integration tests

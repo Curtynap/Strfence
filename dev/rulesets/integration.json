@@ -1,0 +1,55 @@
+{
+  "name": "Protect integration branches",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "refs/heads/main",
+        "refs/heads/develop"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          {
+            "context": "Privacy and history",
+            "integration_id": 15368
+          },
+          {
+            "context": "Test (ubuntu-latest, Rust stable)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Test (ubuntu-latest, Rust 1.85.0)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Test (macos-latest, Rust stable)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Test (windows-latest, Rust stable)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Format and lint",
+            "integration_id": 15368
+          }
+        ]
+      }
+    }
+  ]
+}

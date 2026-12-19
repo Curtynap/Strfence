@@ -138,12 +138,22 @@ fn to_stream_error(base_offset: u64, err: core::str::Utf8Error) -> StreamUtf8Err
 /// validator.push(b"\xa6\x80!").unwrap();
 /// assert_eq!(validator.finish().unwrap(), 8);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Utf8StreamValidator {
     carry: [u8; 3],
     carry_len: u8,
     total_bytes: u64,
     failed: Option<StreamUtf8Error>,
+}
+
+impl fmt::Debug for Utf8StreamValidator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Utf8StreamValidator")
+            .field("carry_len", &self.carry_len)
+            .field("total_bytes", &self.total_bytes)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Utf8StreamValidator {
@@ -158,7 +168,23 @@ impl Utf8StreamValidator {
         }
     }
 
-    /// Returns the total number of bytes accepted prior to any failure.
+    /// Returns the number of bytes accepted so far, including any incomplete
+    /// character waiting for the next push. The count saturates at `u64::MAX`.
+    ///
+    /// After an error this count depends on the read boundaries. A failed
+    /// push counts bytes that completed a pending character, but excludes
+    /// the rest of that push. Use [`StreamUtf8Error::valid_up_to`] for the
+    /// length of the valid UTF-8 prefix.
+    ///
+    /// ```
+    /// use strfence::stream::Utf8StreamValidator;
+    ///
+    /// let mut validator = Utf8StreamValidator::new();
+    /// validator.push(b"abc").unwrap();
+    /// let error = validator.push(b"de\xff").unwrap_err();
+    /// assert_eq!(validator.total_bytes(), 3);
+    /// assert_eq!(error.valid_up_to(), 5);
+    /// ```
     #[must_use]
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
@@ -540,10 +566,19 @@ impl<'buf> StreamChunker<'buf> {
 }
 
 /// The finalized result of streaming UTF-8 clamping into a caller-owned buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamClampResult<'a> {
     text: &'a str,
     original_len: u64,
+}
+
+impl fmt::Debug for StreamClampResult<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamClampResult")
+            .field("retained_bytes", &self.text.len())
+            .field("original_len", &self.original_len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> StreamClampResult<'a> {
@@ -629,12 +664,21 @@ fn clamp_prefix_end(buf: &[u8], filled: usize, first_dropped_byte: Option<u8>) -
 /// assert_eq!(result.dropped_bytes(), 8);
 /// assert!(result.was_truncated());
 /// ```
-#[derive(Debug)]
 pub struct StreamClamper<'buf> {
     validator: Utf8StreamValidator,
     buf: &'buf mut [u8],
     filled: usize,
     first_dropped_byte: Option<u8>,
+}
+
+impl fmt::Debug for StreamClamper<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamClamper")
+            .field("validator", &self.validator)
+            .field("max_bytes", &self.max_bytes())
+            .field("filled", &self.filled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'buf> StreamClamper<'buf> {
@@ -655,7 +699,9 @@ impl<'buf> StreamClamper<'buf> {
         self.buf.len()
     }
 
-    /// Returns the total number of stream bytes validated so far.
+    /// Returns [`Utf8StreamValidator::total_bytes`], including any partial
+    /// character. After an error the count can depend on read boundaries.
+    /// Use [`StreamUtf8Error::valid_up_to`] for the valid prefix length.
     #[must_use]
     pub const fn total_bytes(&self) -> u64 {
         self.validator.total_bytes()
@@ -717,10 +763,19 @@ mod std_io {
     const READ_CHUNK_BYTES: usize = 8 * 1024;
 
     /// Owned result produced by [`clamp_reader`].
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, PartialEq, Eq, Hash)]
     pub struct OwnedStreamClamp {
         text: String,
         original_len: u64,
+    }
+
+    impl fmt::Debug for OwnedStreamClamp {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("OwnedStreamClamp")
+                .field("retained_bytes", &self.text.len())
+                .field("original_len", &self.original_len)
+                .finish_non_exhaustive()
+        }
     }
 
     impl OwnedStreamClamp {
@@ -777,7 +832,9 @@ mod std_io {
     }
 
     /// Error returned by [`clamp_reader`] and [`read_utf8_stream`].
-    #[derive(Debug)]
+    ///
+    /// Debug formatting reports only the kind of an I/O error. Display
+    /// formatting and the error source preserve the reader's message.
     pub enum StreamReadError {
         /// Underlying I/O error from the reader.
         Io(io::Error),
@@ -793,6 +850,23 @@ mod std_io {
             /// Requested total buffer capacity in bytes.
             requested_bytes: usize,
         },
+    }
+
+    impl fmt::Debug for StreamReadError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Io(err) => f.debug_tuple("Io").field(&err.kind()).finish(),
+                Self::InvalidUtf8(err) => f.debug_tuple("InvalidUtf8").field(err).finish(),
+                Self::InputLimitExceeded { max_input_bytes } => f
+                    .debug_struct("InputLimitExceeded")
+                    .field("max_input_bytes", max_input_bytes)
+                    .finish(),
+                Self::AllocationFailed { requested_bytes } => f
+                    .debug_struct("AllocationFailed")
+                    .field("requested_bytes", requested_bytes)
+                    .finish(),
+            }
+        }
     }
 
     impl fmt::Display for StreamReadError {

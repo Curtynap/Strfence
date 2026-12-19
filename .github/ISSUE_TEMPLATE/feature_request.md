@@ -5,7 +5,8 @@ title: "[feat] "
 labels: enhancement
 ---
 
-Contact the repository owner privately for security or sensitive concerns.
+Keep security and conduct reports out of issues. See SECURITY.md and
+CODE_OF_CONDUCT.md for the current private reporting options.
 Use synthetic examples and remove personal paths and credentials.
 
 ## Problem Statement

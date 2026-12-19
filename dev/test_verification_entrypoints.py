@@ -535,6 +535,16 @@ class VerificationEntrypointTests(unittest.TestCase):
         test_job = workflow.split("\n  test:\n")[1].split("\n  lint:\n")[0]
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", test_job)
         self.assertNotIn("cmp -s", workflow)
+        self.assertIn("fetch-depth: 0", workflow)
+        self.assertIn("dev/privacy.py --history --staged --worktree --archive", workflow)
+        self.assertIn("  test:\n    needs: privacy", workflow)
+        self.assertIn("  lint:\n    needs: privacy", workflow)
+        self.assertIn("--no-default-features --target riscv64gc-unknown-none-elf", workflow)
+        self.assertIn("git status --porcelain", workflow)
+        guide = (DEV.parent / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        for line in guide.splitlines():
+            if "dev/path-consumer/Cargo.toml" in line and " fmt " not in line:
+                self.assertIn("--target-dir target/path-consumer", line)
         for command in (
             "cargo +${{ matrix.rust }} check --lib --offline",
             "cargo +${{ matrix.rust }} check --lib --release --offline",
@@ -549,7 +559,7 @@ class VerificationEntrypointTests(unittest.TestCase):
             "cargo +${{ matrix.rust }} test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml",
             "cargo +stable clippy --offline --all-targets --all-features --message-format=json -- -D warnings",
             "cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic",
-            "cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --all-targets -- -D warnings -D clippy::pedantic",
+            "cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer --all-targets -- -D warnings -D clippy::pedantic",
             "python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 2",
             "--ci-platform-strict",
             'dev/run_showcase.py --output "$scratch/showcase1"',
@@ -663,6 +673,48 @@ class VerificationEntrypointTests(unittest.TestCase):
                     if resolved_rel not in packaged_files:
                         broken.append(f"{rel}:{lineno} -> {target} (not in .crate include list)")
         self.assertEqual(broken, [], "Broken or unpackaged relative links:\n" + "\n".join(broken))
+
+    def test_launch_rules_protect_both_branches_and_release_tag_spellings(self):
+        rules = DEV / "rulesets"
+        branches = json.loads((rules / "integration.json").read_text(encoding="utf-8"))
+        tags = json.loads((rules / "releases.json").read_text(encoding="utf-8"))
+        for policy in [branches, tags]:
+            self.assertEqual(policy["enforcement"], "active")
+            self.assertEqual(policy["bypass_actors"], [])
+            self.assertEqual(policy["conditions"]["ref_name"]["exclude"], [])
+        self.assertCountEqual(branches["conditions"]["ref_name"]["include"],
+                              ["refs/heads/main", "refs/heads/develop"])
+        required = {rule["type"]: rule for rule in branches["rules"]}
+        self.assertIn("deletion", required)
+        self.assertIn("non_fast_forward", required)
+        settings = required["required_status_checks"]["parameters"]
+        self.assertTrue(settings["strict_required_status_checks_policy"])
+        self.assertCountEqual([job["context"] for job in settings["required_status_checks"]],
+                              ["Privacy and history", "Format and lint",
+                               "Test (ubuntu-latest, Rust 1.85.0)",
+                               "Test (ubuntu-latest, Rust stable)",
+                               "Test (windows-latest, Rust stable)",
+                               "Test (macos-latest, Rust stable)"])
+        self.assertCountEqual(tags["conditions"]["ref_name"]["include"],
+                              ["refs/tags/v*", "refs/tags/V*"])
+        self.assertCountEqual([rule["type"] for rule in tags["rules"]], ["update", "deletion"])
+
+    def test_documented_selector_fallback_uses_the_original_stderr(self):
+        guide = (DEV.parent / "docs/diagnostics.md").read_text(encoding="utf-8")
+        snippet = guide.split("```python\n", 1)[1].split("```", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp)
+            (capture / "check.stderr").write_bytes(b"fallback")
+            for messages, expected in [(b"", b"fallback"), (
+                b'{"reason":"compiler-message","message":{"level":"error","rendered":"selected"}}\n',
+                b"selected",
+            )]:
+                (capture / "check.jsonl").write_bytes(messages)
+                run = subprocess.run([sys.executable, "-B", "-c", snippet + "\nprint(view.hex())"],
+                                     env=dict(os.environ, PYTHONPATH=str(DEV), STRFENCE_CAPTURE=tmp),
+                                     cwd=tmp, capture_output=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(bytes.fromhex(run.stdout.decode().strip()), expected)
 
     def test_repository_privacy_includes_untracked_sources(self):
         from privacy import main

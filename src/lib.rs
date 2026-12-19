@@ -24,6 +24,13 @@
 //! See [`json`] for escaped output limits, [`cstr`] for C buffers and [`hygiene`]
 //! for inspecting control characters. [`clamp_str_for_suffix`] reserves room
 //! for a truncation marker. [`clamp_str_chars`] counts Unicode scalar values.
+//!
+//! # Logging
+//!
+//! [`Debug`](core::fmt::Debug) for Strfence results, iterators and stream
+//! state reports metadata such as byte counts without printing the input
+//! or caller buffers. Use [`ClampResult::text`] or [`Display`](core::fmt::Display)
+//! only when the retained text is appropriate for the destination.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -59,10 +66,19 @@ pub mod stream;
 /// };
 /// assert_eq!(result.text(), "diag");
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClampResult<'a> {
     text: &'a str,
     original_len: usize,
+}
+
+impl fmt::Debug for ClampResult<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClampResult")
+            .field("retained_bytes", &self.text.len())
+            .field("original_len", &self.original_len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> ClampResult<'a> {

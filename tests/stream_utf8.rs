@@ -1,6 +1,66 @@
 use strfence::clamp_utf8;
 use strfence::stream::{StreamClamper, StreamUtf8Error, Utf8StreamValidator};
 
+#[test]
+fn counters_follow_accepted_reads_while_error_offsets_follow_the_input() {
+    // A failed push can complete a pending scalar before encountering
+    // malformed bytes. A malformed continuation can also leave the counter
+    // past the start of the incomplete scalar.
+    let cases: &[(&[u8], &[u8], u64, u64)] = &[
+        (b"", b"abcdefgh\xff", 0, 8),
+        (b"abcde", b"fgh\xff", 5, 8),
+        (b"abc\xc3", b"\xa9fgh\xff", 5, 8),
+        (b"abc\xc3", b"X", 4, 3),
+    ];
+    for &(first, last, count, offset) in cases {
+        let mut validator = Utf8StreamValidator::new();
+        let mut buf = [0; 4];
+        let mut clamper = StreamClamper::new(&mut buf);
+        validator.push(first).unwrap();
+        clamper.push(first).unwrap();
+        assert_eq!(validator.total_bytes(), first.len() as u64);
+        assert_eq!(clamper.total_bytes(), first.len() as u64);
+        let error = validator.push(last).unwrap_err();
+        assert_eq!(error.valid_up_to(), offset);
+        assert_eq!(clamper.push(last), Err(error));
+        assert_eq!(validator.push(b"extra"), Err(error));
+        assert_eq!(clamper.push(b"extra"), Err(error));
+        assert_eq!(validator.total_bytes(), count);
+        assert_eq!(clamper.total_bytes(), count);
+    }
+}
+
+#[test]
+fn debug_hides_partial_characters_reused_buffers_and_dropped_bytes() {
+    fn snapshot(value: &impl std::fmt::Debug) -> String {
+        format!("{value:?} {value:#?}")
+    }
+
+    let mut first = Utf8StreamValidator::new();
+    let mut second = Utf8StreamValidator::new();
+    first.push(b"\xf0\x9f").unwrap();
+    second.push(b"\xe2\x82").unwrap();
+    assert_eq!(snapshot(&first), snapshot(&second));
+
+    let mut a = [0xaa; 8];
+    let mut b = [0xbb; 8];
+    let mut left = StreamClamper::new(&mut a);
+    let mut right = StreamClamper::new(&mut b);
+    left.push(b"x").unwrap();
+    right.push(b"y").unwrap();
+    // Seven untouched bytes in each buffer, all of them different.
+    assert_eq!(snapshot(&left), snapshot(&right));
+    left.push(b"abcdefgh").unwrap();
+    right.push(b"ABCDEFGH").unwrap();
+    // Now the entire buffer and first dropped byte differ.
+    assert_eq!(snapshot(&left), snapshot(&right));
+    let left = left.finish().unwrap();
+    let right = right.finish().unwrap();
+    assert_eq!(snapshot(&left), snapshot(&right));
+    assert_eq!(left.text(), "xabcdefg");
+    assert_eq!(right.text(), "yABCDEFG");
+}
+
 fn assert_stream_matches_std(input: &[u8], chunks: &[&[u8]], caps: &[usize]) {
     let std_res = std::str::from_utf8(input);
 
@@ -345,6 +405,16 @@ mod std_reader_tests {
     use std::io::{self, Read};
 
     use strfence::stream::{StreamReadError, clamp_reader, read_utf8_stream};
+
+    #[test]
+    fn debug_hides_owned_text_and_reader_messages() {
+        let result = clamp_reader("example".as_bytes(), 16, None).unwrap();
+        let err = StreamReadError::Io(io::Error::other("example"));
+        assert!(!format!("{result:?} {result:#?} {err:?} {err:#?}").contains("example"));
+        assert_eq!(result.to_string(), "example");
+        assert_eq!(err.to_string(), "example");
+        assert_eq!(err.source().unwrap().to_string(), "example");
+    }
 
     struct FragmentedInterruptedReader<'a> {
         data: &'a [u8],

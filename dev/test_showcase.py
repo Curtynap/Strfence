@@ -206,6 +206,20 @@ class ShowcaseUnitTests(unittest.TestCase):
                 set(manifest["stages"]),
                 {"stage1_clamp_utf8", "stage2_cargo_preview", "stage3_clippy_pipeline", "stage4_archive"},
             )
+            self.assertTrue(manifest["stages"]["stage1_clamp_utf8"]["chunking_verified"])
+            receipt = "stage1_clamp_utf8/chunking.txt"
+            chunk_output = (out1 / "artifacts" / receipt).read_bytes()
+            self.assertEqual(chunk_output.decode("utf-8").splitlines(), [
+                "prefix = caf",
+                "complete = caf | é! | 🦀",
+                "live = caf | é! | 🦀",
+                "reassembled = café!🦀",
+                "delivered = abcd | efgh",
+                "invalid byte offset = 10",
+                "recovered once = ij",
+            ])
+            ledger = json.loads((out1 / "artifacts/stage4_archive/ledger.json").read_bytes())
+            self.assertEqual(ledger[receipt], hashlib.sha256(chunk_output).hexdigest())
             checksum_lines = (out1 / "checksums.sha256").read_text(encoding="ascii").splitlines()
             self.assertEqual(len(checksum_lines), manifest["artifact_count"])
             for line in checksum_lines:

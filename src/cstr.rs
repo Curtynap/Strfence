@@ -76,12 +76,23 @@ impl CStrWriteResult {
 
 /// Plan describing the longest UTF-8 prefix whose `\0`-to-U+FFFD sanitized output
 /// fits within a byte budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NulSanitizedPlan<'a> {
     raw_prefix: &'a str,
     sanitized_len: usize,
     original_len: usize,
     had_nul: bool,
+}
+
+impl fmt::Debug for NulSanitizedPlan<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NulSanitizedPlan")
+            .field("raw_prefix_len", &self.raw_prefix.len())
+            .field("sanitized_len", &self.sanitized_len)
+            .field("original_len", &self.original_len)
+            .field("had_nul", &self.had_nul)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> NulSanitizedPlan<'a> {

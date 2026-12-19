@@ -16,138 +16,147 @@ truncated=true
 
 ## Work with Cargo captures
 
-The following Python commands require a repository checkout. The example
-binary can also read plain UTF-8 from standard input on its own.
+The Rust example ships with the crate. The following Python helpers require
+a repository checkout. Selectors and preview scripts support Python 3.9+.
+The manifest parser, offline showcase and strict CI tests require Python
+3.11+ with `tomllib`. See `dev/README.md` in the checkout for details.
 
-The repository includes a reference CLI example (`examples/diagnostic_preview.rs`,
-packaged in the crate) and optional Python 3 helpers under `dev/` (see
-`dev/README.md` in a repository checkout). Core selector and preview scripts
-support Python 3.9+, while manifest TOML parsing (`dev/cargo_compatibility.py`),
-the deterministic showcase (`dev/run_showcase.py`), and zero-skip CI test runs
-(`dev/run_tests.py --ci-jobs`) require Python 3.11+ with stdlib `tomllib`.
+**Keep captures outside both repositories.** Cargo messages can include
+source lines, local paths and sensitive identifiers. Preview limits do not
+redact these details. Use a fresh temporary directory, inspect output
+locally and remove the directory when finished. Keep the same shell open
+for the following commands.
 
-In a Rust project with a failing build, capture Cargo's JSON messages and
-stderr in separate files (`cargo check` exits nonzero when compilation fails):
+### macOS or Linux
+
+Start in a Rust project with a failing build. A nonzero Cargo exit is
+expected. Check that the temporary directory was created successfully
+before proceeding.
 
 ```sh
-cargo check --color never --message-format=json > check.jsonl 2> check.stderr
+STRFENCE_CAPTURE=$(mktemp -d "${TMPDIR:-/tmp}/strfence-capture.XXXXXXXX") &&
+  export STRFENCE_CAPTURE &&
+  cargo check --color never --message-format=json > "$STRFENCE_CAPTURE/check.jsonl" 2> "$STRFENCE_CAPTURE/check.stderr"
 ```
 
-From a Strfence checkout on macOS or Linux, select the first rendered compiler
-error and preview it:
+Switch to Strfence to select and preview the first rendered compiler error.
 
 ```sh
 cd "/path/to/Strfence"
-python3 dev/cargo_diagnostic.py "/path/to/project/check.jsonl" > check.diagnostic &&
-  cargo run --quiet --example diagnostic_preview < check.diagnostic
+python3 dev/cargo_diagnostic.py "$STRFENCE_CAPTURE/check.jsonl" > "$STRFENCE_CAPTURE/check.diagnostic" &&
+  cargo run --quiet --offline --example diagnostic_preview < "$STRFENCE_CAPTURE/check.diagnostic"
 ```
 
-In Windows Command Prompt, use `python` from your Python 3 installation:
+### Windows Command Prompt
+
+Use an interactive Command Prompt with Python on `PATH`. Start in the
+failing project. Python creates a unique temporary directory. Check that
+`echo` shows its path before continuing. In a batch file, use `%%D` for
+the loop variable.
 
 ```bat
+for /f "delims=" %D in ('python -c "import tempfile; print(tempfile.mkdtemp())"') do set "STRFENCE_CAPTURE=%D"
+echo %STRFENCE_CAPTURE%
+cargo check --color never --message-format=json > "%STRFENCE_CAPTURE%\check.jsonl" 2> "%STRFENCE_CAPTURE%\check.stderr"
 cd /d "C:\path\to\Strfence"
-python dev\cargo_diagnostic.py "C:\path\to\project\check.jsonl" > check.diagnostic && cargo run --quiet --example diagnostic_preview < check.diagnostic
+python dev\cargo_diagnostic.py "%STRFENCE_CAPTURE%\check.jsonl" > "%STRFENCE_CAPTURE%\check.diagnostic" && cargo run --quiet --offline --example diagnostic_preview < "%STRFENCE_CAPTURE%\check.diagnostic"
 ```
 
-The selector writes the first usable rendered compiler error to
-`check.diagnostic`. Keep that file for the complete selected diagnostic, and
-keep both original captures for the rest of the build output. If selection
-fails, inspect `check.jsonl` and `check.stderr` directly.
+The full selected diagnostic is in `check.diagnostic` in the temporary
+directory. If selection fails, inspect the original `check.jsonl` and
+`check.stderr` there.
 
 ## `diagnostic_preview` output schema, flags, and wire format
 
-`diagnostic_preview` accepts one of the following forms:
+Choose one mode per invocation.
 
 ```text
 usage: diagnostic_preview [--max-bytes BYTES | --batch | --batch-size-bound | --help | -h]
 ```
 
-- **Single-field mode** (default `--max-bytes 4096`): reads up to `1 MiB`
-  (`1,048,576` bytes) from stdin, rejects invalid UTF-8 or inputs exceeding
-  `1 MiB`, and writes a 3-line report to stdout:
+**Single field.** The renderer reads up to 1 MiB (1,048,576 bytes) of UTF-8
+from standard input. The preview limit defaults to 4,096 bytes and applies
+before escaping. Metadata and escaping can increase the report size.
 
-  ```text
-  preview="<Rust Debug-escaped clamped prefix>"
-  original_bytes=<decimal byte length of original input>
-  truncated=<true|false>
-  ```
+```text
+preview="<Rust Debug-escaped prefix>"
+original_bytes=<original length in bytes>
+truncated=<true|false>
+```
 
-  Escaping and metadata can make the rendered report larger than the raw text
-  cap.
-- **Exit codes:** `0` on success (including `-h` / `--help`, which prints the
-  usage line without reading stdin); `1` on invalid arguments, oversized input,
-  invalid UTF-8, incomplete batch frames, or I/O errors (diagnostics are
-  written to stderr).
-- **Binary batch modes (`--batch` and `--batch-size-bound`):** reuse one
-  process over stdin/stdout with length-prefixed frames:
-  - Request frame: `[u32 BE payload_len][u32 BE max_bytes][payload_bytes]`
-  - Response frame: `[u32 BE report_len][report_bytes]` (identical 3-line
-    report as single-field mode, flushed per frame)
-  - Clean EOF between frames ends the session with exit code `0`; an oversized
-    frame (`> 1 MiB`), invalid UTF-8 payload, or truncated frame ends the
-    session with exit code `1` without emitting a partial report for the failed
-    frame.
-  - `--batch-size-bound` uses the same framing and additionally promises that
-    when `max_bytes >= payload_len`, the unframed report is at least
-    `payload_len` bytes long (allowing budget-aware callers to skip full-field
-    renders that cannot fit a destination limit).
+**Exit codes.** Success returns 0, including `-h` or `--help`, which prints
+usage without reading stdin. Invalid arguments, oversized input, invalid
+UTF-8, incomplete frames and I/O errors return 1 with a message on stderr.
+
+**Batch mode.** Both `--batch` and `--batch-size-bound` reuse one process.
+Lengths are unsigned 32-bit big-endian integers. For each request, write
+the payload length, the preview limit and the payload bytes. Each response
+contains the report length followed by the same three-line report, flushed
+per frame.
+
+Clean EOF between requests ends the session successfully. An oversized
+frame, invalid UTF-8 or a truncated request ends the session with exit
+code 1. No partial report is emitted for that request.
+
+With `--batch-size-bound`, when the preview limit covers the entire payload,
+the unframed report is at least as long as the payload. A caller can use
+that lower bound to skip a render that cannot fit the destination.
 
 ## Prepare the renderer once for repeated previews
 
-To avoid invoking Cargo on each replay, build `diagnostic_preview` once into a
-temporary directory.
+Build the example once in the temporary directory created above.
+Rebuild after changing the source, toolchain or build settings.
 
-On macOS or Linux:
+On macOS or Linux, run the following from the Strfence checkout.
 
 ```sh
-preview_dir=$(mktemp -d "${TMPDIR:-/tmp}/strfence-preview.XXXXXXXX") &&
-  CARGO_BUILD_BUILD_DIR="$preview_dir" cargo build --quiet --example diagnostic_preview --target-dir "$preview_dir"
-
-python3 dev/cargo_diagnostic.py "/path/to/project/check.jsonl" > check.diagnostic &&
-  "${preview_dir:?build the renderer first}/debug/examples/diagnostic_preview" < check.diagnostic
+preview_dir="$STRFENCE_CAPTURE/renderer"
+CARGO_BUILD_BUILD_DIR="$preview_dir" cargo build --quiet --offline --example diagnostic_preview --target-dir "$preview_dir" &&
+  "$preview_dir/debug/examples/diagnostic_preview" < "$STRFENCE_CAPTURE/check.diagnostic"
 ```
 
-In Windows Command Prompt:
+In Windows Command Prompt, run the equivalent commands.
 
 ```bat
-set "PREVIEW_DIR=%TEMP%\strfence-preview"
-cargo build --quiet --example diagnostic_preview --target-dir "%PREVIEW_DIR%"
-python dev\cargo_diagnostic.py "C:\path\to\project\check.jsonl" > check.diagnostic && "%PREVIEW_DIR%\debug\examples\diagnostic_preview.exe" < check.diagnostic
+set "PREVIEW_DIR=%STRFENCE_CAPTURE%\renderer"
+cargo build --quiet --offline --example diagnostic_preview --target-dir "%PREVIEW_DIR%" && "%PREVIEW_DIR%\debug\examples\diagnostic_preview.exe" < "%STRFENCE_CAPTURE%\check.diagnostic"
 ```
-
-The direct binary invocation cannot detect stale builds; rebuild after changing
-Strfence source, toolchain, or build settings, and remove the temporary build
-directory when finished.
 
 ## Preview a group of saved captures
 
-For multiple saved captures, build the renderer once and process the group in
-order.
+From a second failing project, save a second capture to the same temporary
+directory. Return to Strfence and pass both captures to the renderer.
 
-On macOS or Linux:
+On macOS or Linux, use the following commands.
 
 ```sh
-cargo build --quiet --example diagnostic_preview --target-dir target &&
-  python3 dev/preview_captures.py \
-    --renderer target/debug/examples/diagnostic_preview \
-    --output-dir selected-diagnostics -- \
-    /path/to/project-a/check.jsonl /path/to/project-b/check.jsonl
+cd "/path/to/second-project"
+cargo check --color never --message-format=json > "$STRFENCE_CAPTURE/second.jsonl" 2> "$STRFENCE_CAPTURE/second.stderr"
+cd "/path/to/Strfence"
+python3 dev/preview_captures.py \
+  --renderer "$preview_dir/debug/examples/diagnostic_preview" \
+  --output-dir "$STRFENCE_CAPTURE/selected-diagnostics" -- \
+  "$STRFENCE_CAPTURE/check.jsonl" "$STRFENCE_CAPTURE/second.jsonl"
 ```
 
-In Windows Command Prompt:
+In Windows Command Prompt, use the equivalent commands.
 
 ```bat
-cargo build --quiet --example diagnostic_preview --target-dir target && python dev\preview_captures.py --renderer target\debug\examples\diagnostic_preview.exe --output-dir selected-diagnostics -- "C:\path\to\project-a\check.jsonl" "C:\path\to\project-b\check.jsonl"
+cd /d "C:\path\to\second-project"
+cargo check --color never --message-format=json > "%STRFENCE_CAPTURE%\second.jsonl" 2> "%STRFENCE_CAPTURE%\second.stderr"
+cd /d "C:\path\to\Strfence"
+python dev\preview_captures.py --renderer "%PREVIEW_DIR%\debug\examples\diagnostic_preview.exe" --output-dir "%STRFENCE_CAPTURE%\selected-diagnostics" -- "%STRFENCE_CAPTURE%\check.jsonl" "%STRFENCE_CAPTURE%\second.jsonl"
 ```
 
-Or let Strfence build and locate the renderer automatically for the group:
+To let Strfence build and locate the renderer automatically, use a fresh
+output directory for that run.
 
 ```sh
-python3 dev/build_preview_captures.py --output-dir selected-diagnostics -- \
-  /path/to/project-a/check.jsonl /path/to/project-b/check.jsonl
+python3 dev/build_preview_captures.py --output-dir "$STRFENCE_CAPTURE/automatic" -- \
+  "$STRFENCE_CAPTURE/check.jsonl" "$STRFENCE_CAPTURE/second.jsonl"
 ```
 
-Key grouped-preview options (placed before `--`):
+Place group options before `--`.
 
 - `--max-bytes BYTES` sets the default preview cap for the group.
 - `--capture-max-bytes CAPTURE BYTES` overrides the cap for a specific input
@@ -159,22 +168,22 @@ Key grouped-preview options (placed before `--`):
   complete fields up to 4 KiB (larger fields and caps outside 32-bit range fall
   back to single-field invocations).
 
-Each complete selected diagnostic is saved as a numbered file such as
-`selected-diagnostics/0001.diagnostic`. A failed selection leaves an empty
-numbered file and reports the reason on stderr; a failed render preserves the
-saved diagnostic. The command continues through the remaining captures and
+Each complete selection goes to a numbered file in the temporary output
+folder, such as `0001.diagnostic`. A failed selection leaves an empty
+numbered file and reports the reason on stderr. A failed render preserves
+the saved diagnostic. The command continues through the remaining captures and
 returns nonzero if any input failed.
 
 ## Capture native Clippy diagnostics in one run
 
-From a Rust project, `dev/capture_clippy.py` keeps ordinary Clippy output
-visible while capturing the native Cargo JSON stream from the same invocation:
+From a Rust project, run the following in a local Bash shell. The helper
+keeps ordinary Clippy output visible while saving native Cargo JSON in
+the temporary directory. Review the logs before sharing them.
 
 ```bash
 set -o pipefail
-capture_dir=$(mktemp -d)
 cargo clippy --all-targets --message-format=json -- -D warnings |
-  python3 /path/to/Strfence/dev/capture_clippy.py --deny-warnings "$capture_dir/clippy.jsonl"
+  python3 "/path/to/Strfence/dev/capture_clippy.py" --deny-warnings "${STRFENCE_CAPTURE:?create the temporary directory first}/clippy.jsonl"
 ```
 
 With `--deny-warnings`, a zero Clippy exit requires exactly one trailing
@@ -185,38 +194,51 @@ terminal records, or malformed/ambiguous diagnostics). For projects that allow
 warnings, `--check-build-finished` checks completion and compiler errors while
 accepting warnings.
 
-## Show Cargo dependency-resolution guidance
+In CI, use `--check-only` without a file argument to enforce the same
+checks without saving or printing the JSON diagnostics. Redirect Cargo's
+own stderr too. Keep `pipefail` enabled so either failure stops the step.
 
-Pass a saved stderr capture to obtain lockfile or local-dependency guidance
-when Cargo emits no rendered compiler error:
-
-```sh
-python3 dev/cargo_diagnostic.py /path/to/project/check.jsonl \
-  --triage-stderr /path/to/project/check.stderr
+```bash
+set -o pipefail
+cargo clippy --all-targets --message-format=json -- -D warnings 2>/dev/null |
+  python3 "/path/to/Strfence/dev/capture_clippy.py" --check-only
 ```
 
-Python integrations can import the selector directly from a Strfence checkout
-with `PYTHONPATH=dev`:
+## Show Cargo dependency-resolution guidance
+
+From the Strfence checkout, pass the saved stderr capture to obtain lockfile
+or local-dependency guidance when Cargo emits no rendered compiler error.
+
+```sh
+python3 dev/cargo_diagnostic.py "$STRFENCE_CAPTURE/check.jsonl" \
+  --triage-stderr "$STRFENCE_CAPTURE/check.stderr"
+```
+
+For a Python integration, run this snippet with `dev` on `PYTHONPATH` and
+the same `STRFENCE_CAPTURE` environment variable. If there is no selected
+error or recognized fallback, use the original stderr bytes.
 
 ```python
-# Run with: PYTHONPATH=/path/to/Strfence/dev python3 your_script.py
+import os
 from pathlib import Path
 from cargo_diagnostic import select_diagnostic
 
-selected = select_diagnostic(Path("check.jsonl"), Path("check.stderr"))
-view = ordinary_log_bytes if selected is None else selected
+capture = Path(os.environ["STRFENCE_CAPTURE"])
+stderr = capture / "check.stderr"
+selected = select_diagnostic(capture / "check.jsonl", stderr)
+view = stderr.read_bytes() if selected is None else selected
 ```
 
 ## Choose a preview cap or preview plain stderr
 
-Override the default 4 KiB cap with `--max-bytes`:
+Override the default 4 KiB cap with `--max-bytes`.
 
 ```sh
-cargo run --quiet --example diagnostic_preview -- --max-bytes 1024 < check.diagnostic
+cargo run --quiet --offline --example diagnostic_preview -- --max-bytes 1024 < "$STRFENCE_CAPTURE/check.diagnostic"
 ```
 
-You can also pipe a plain stderr capture directly (`cargo check --color never 2> check.stderr`):
+You can also preview a plain stderr capture directly.
 
 ```sh
-cargo run --quiet --example diagnostic_preview < "/path/to/project/check.stderr"
+cargo run --quiet --offline --example diagnostic_preview < "$STRFENCE_CAPTURE/check.stderr"
 ```

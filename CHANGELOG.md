@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Omit text, unused buffer bytes and reader messages from debug output.
+  Explicit text access and display formatting retain their documented behavior.
+- Explain how read boundaries affect stream counters after a failed read.
+- Check new commits, Git identities, ref names, history, staged files and
+  archives for private content. Keep raw Clippy diagnostics out of CI.
+- Test a bare-metal target, keep generated files out of the checkout and
+  demonstrate chunk reassembly, split reads and one-time recovery.
+
+## Version ordering
+
+`v0.1.0` marks an older development snapshot. It was never an official
+GitHub release. Git version sorting puts it ahead of `V0.0.001`, so pin
+the exact release tag. Future public versions should sort above both
+existing versions. Neither tag will move.
+
 ## V0.0.001 · 2026-12-19
 
 First official private GitHub release. The Cargo package version is `0.0.1`.

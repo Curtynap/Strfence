@@ -123,27 +123,16 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(ordinary.getvalue(), (b"early\n" if warning in stream else b"")
                                  + (b"warning: quoted\n" if note in stream else b""))
 
-    @unittest.skipUnless(os.name == "posix", "requires the Bash CI pipeline")
-    def test_warning_with_a_success_terminal_retains_evidence_and_preserves_cargo_failure(self):
-        repo = Path(__file__).resolve().parents[1]
-        stream = ('{"reason":"compiler-message","message":{"level":"warning","rendered":"warning: dep\\n"}}\n'
-                  '{"reason":"build-finished","success":true}\n')
-        for producer, expected in ((0, 4), (101, 101)):
-            with self.subTest(producer=producer), TemporaryDirectory() as directory:
-                root = Path(directory)
-                cargo = root / "cargo"
-                cargo.write_text("#!/bin/sh\ncat <<'JSON'\n" + stream + f"JSON\nexit {producer}\n")
-                cargo.chmod(0o700)
-                (root / "python3").symlink_to(sys.executable)
-                marker = root / "output"
-                env = _env_with_tools(root, extra={"RUNNER_TEMP": str(root), "GITHUB_OUTPUT": str(marker)})
-                run = subprocess.run(["bash", "-eo", "pipefail", "-c", workflow_clippy_step()],
-                                     cwd=repo, env=env, capture_output=True, timeout=10)
-                self.assertEqual(run.returncode, expected, run.stderr)
-                self.assertEqual(run.stdout, b"warning: dep\n")
-                self.assertEqual((root / "strfence-clippy.jsonl").read_text(), stream)
-                self.assertEqual((root / "strfence-clippy-stderr/stderr.log").read_bytes(), b"")
-                self.assertEqual(marker.read_text().splitlines(), ["capture_complete=false", "capture_complete=true"])
+    def test_check_only_discards_both_streams_and_keeps_the_strict_policy(self):
+        script = Path(__file__).with_name("capture_clippy.py")
+        terminal = b'{"reason":"build-finished","success":true}\n'
+        warning = b'{"reason":"compiler-message","message":{"level":"warning","rendered":"private-marker"}}\n'
+        for data, code in ((terminal, 0), (warning + terminal, 4), (warning, 3), (b"", 3)):
+            with self.subTest(status=code), TemporaryDirectory() as directory:
+                run = subprocess.run([sys.executable, "-EB", script, "--check-only"], cwd=directory,
+                                     input=data, capture_output=True, timeout=10)
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (code, b"", b""))
+                self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_ci_requires_a_complete_unambiguous_final_success_without_changing_output(self):
         success = b'{"reason":"build-finished","success":true}\n'
@@ -177,87 +166,36 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(checked.getvalue(), ordinary.getvalue())
 
     @unittest.skipUnless(os.name == "posix", "requires the Bash CI pipeline")
-    def test_ci_distinguishes_empty_success_from_cargo_failure_and_stale_capture(self):
+    def test_ci_hides_diagnostics_and_preserves_exit_codes(self):
         repo = Path(__file__).resolve().parents[1]
-        for producer, stale, status, complete in ((0, False, 3, False), (101, False, 101, True),
-                                                  (101, True, 1, False)):
-            with self.subTest(producer=producer, stale=stale), TemporaryDirectory() as directory:
+        terminal = '{"reason":"build-finished","success":true}\n'
+        warning = '{"reason":"compiler-message","message":{"level":"warning","rendered":"private-marker"}}\n'
+        for data, producer, expected in (
+            (terminal, 0, 0), (warning + terminal, 0, 4), ("", 0, 3),
+            (terminal, 101, 101), (warning + terminal, 101, 101), ("", 101, 101),
+        ):
+            with self.subTest(status=expected), TemporaryDirectory() as directory:
                 root = Path(directory)
                 cargo = root / "cargo"
-                cargo.write_text(f"#!/bin/sh\necho 'producer diagnostic' >&2\nexit {producer}\n")
+                cargo.write_text("#!/bin/sh\necho private-marker >&2\ncat <<'JSON'\n" +
+                                 data + f"JSON\nexit {producer}\n")
                 cargo.chmod(0o700)
                 (root / "python3").symlink_to(sys.executable)
-                marker = root / "step-output"
-                marker.write_text("capture_complete=true\n")
-                native = root / "strfence-clippy.jsonl"
-                if stale:
-                    native.write_bytes(b"unrelated capture")
-                env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
-                           RUNNER_TEMP=str(root), GITHUB_OUTPUT=str(marker))
-                run = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail",
-                                      "-c", workflow_clippy_step()], cwd=repo, env=env, capture_output=True, timeout=10)
-                self.assertEqual(run.returncode, status, run.stderr)
-                self.assertIn(b"producer diagnostic", run.stderr)
-                self.assertEqual(marker.read_text().splitlines()[-1],
-                                 "capture_complete=true" if complete else "capture_complete=false")
-                self.assertEqual(native.read_bytes(), b"unrelated capture" if stale else b"")
-                self.assertEqual((root / "strfence-clippy-stderr/stderr.log").read_bytes(), b"producer diagnostic\n")
+                env = _env_with_tools(root, extra={"RUNNER_TEMP": directory})
+                before = set(root.iterdir())
+                run = subprocess.run(["bash", "-eo", "pipefail", "-c", workflow_clippy_step()],
+                                     cwd=repo, env=env, capture_output=True, timeout=10)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                self.assertNotIn(b"private-marker", run.stdout + run.stderr)
+                self.assertEqual(set(root.iterdir()), before)
 
-    def test_failure_upload_includes_both_cargo_streams(self):
+    def test_ci_does_not_upload_raw_diagnostics(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
-        upload = workflow.split("      - name: Retain native Clippy diagnostics on failure\n")[1].split("      - name:")[0]
-        self.assertIn("if: failure() && steps.clippy.outcome == 'failure' && steps.clippy.outputs.capture_complete == 'true'", upload)
-        paths = upload.split("          path: |\n")[1].split("          if-no-files-found: error")[0]
-        self.assertEqual([line.strip() for line in paths.splitlines()],
-                         ["${{ runner.temp }}/strfence-clippy.jsonl",
-                          "${{ runner.temp }}/strfence-clippy-stderr/stderr.log"])
-
-    @unittest.skipUnless(os.name == "posix", "requires the Bash CI pipeline")
-    def test_stderr_capture_failure_prevents_a_complete_artifact(self):
-        repo = Path(__file__).resolve().parents[1]
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            # An unrelated completion file and fully forwarded bytes can coexist with a mirror error.
-            producer = ('touch "$RUNNER_TEMP/strfence-clippy-stderr/complete" || exit 1\n'
-                        "printf 'driver failure' >&2\nexit 101")
-            for name, body in (("cargo", producer),
-                               ("tee", '/usr/bin/tee "$@"\nexit 9')):
-                executable = root / name
-                executable.write_text("#!/bin/sh\n" + body + "\n")
-                executable.chmod(0o700)
-            (root / "python3").symlink_to(sys.executable)
-            marker = root / "step-output"
-            env = _env_with_tools(root, extra={"RUNNER_TEMP": str(root), "GITHUB_OUTPUT": str(marker)})
-            run = subprocess.run(["bash", "-eo", "pipefail", "-c", workflow_clippy_step()],
-                                 cwd=repo, env=env, capture_output=True, timeout=10)
-            self.assertEqual(run.returncode, 9, run.stderr)
-            self.assertEqual(run.stderr, b"driver failure")
-            self.assertEqual((root / "strfence-clippy-stderr/stderr.log").read_bytes(), run.stderr)
-            self.assertTrue((root / "strfence-clippy-stderr/complete").is_file())
-            self.assertEqual(marker.read_text().splitlines(), ["capture_complete=false"])
-
-    @unittest.skipUnless(os.name == "posix", "requires the Bash CI pipeline")
-    def test_cargo_exit_wins_over_a_success_record_and_stale_status_file(self):
-        repo = Path(__file__).resolve().parents[1]
-        terminal = '{"reason":"build-finished","success":true}'
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            producer = root / "cargo"
-            producer.write_text(f"#!/bin/sh\nprintf '%s\\n' '{terminal}'\nexit 101\n")
-            producer.chmod(0o700)
-            mirror = root / "tee"
-            mirror.write_text('#!/bin/sh\n/usr/bin/tee "$@" || exit "$?"\n'
-                              'printf "0\\n" > "$RUNNER_TEMP/strfence-clippy-stderr/cargo.exit"\n')
-            mirror.chmod(0o700)
-            (root / "python3").symlink_to(sys.executable)
-            marker = root / "step-output"
-            env = _env_with_tools(root, extra={"RUNNER_TEMP": str(root), "GITHUB_OUTPUT": str(marker)})
-            run = subprocess.run(["bash", "-eo", "pipefail", "-c", workflow_clippy_step()],
-                                 cwd=repo, env=env, capture_output=True, timeout=10)
-            self.assertEqual(run.returncode, 101, run.stderr)
-            self.assertEqual((root / "strfence-clippy.jsonl").read_text(), terminal + "\n")
-            self.assertEqual((root / "strfence-clippy-stderr/cargo.exit").read_text(), "0\n")
-            self.assertEqual(marker.read_text().splitlines(), ["capture_complete=false", "capture_complete=true"])
+        self.assertNotIn("upload-artifact", workflow)
+        self.assertIn("dev/capture_clippy.py --check-only", workflow)
+        for line in workflow.splitlines():
+            if "cargo +stable clippy " in line and "pedantic" in line:
+                self.assertTrue(line.endswith(">/dev/null 2>&1"))
 
     @unittest.skipUnless(os.name == "posix" and _find_rust_tool("rustup"), "requires Bash and installed stable Clippy")
     def test_ci_lints_test_targets_with_nondefault_features_and_denies_the_warning(self):
@@ -300,19 +238,9 @@ class CaptureTests(unittest.TestCase):
                     run = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c",
                                           workflow_clippy_step()], cwd=root, env=env, capture_output=True, timeout=60)
                     self.assertEqual(run.returncode, 101 if stage == "lint" else 0, run.stderr)
-                    self.assertEqual((out / "marker").read_text().splitlines(), ["capture_complete=false", "capture_complete=true"])
-                    self.assertEqual((out / "strfence-clippy-stderr/stderr.log").read_bytes(), run.stderr)
-                    events = [json.loads(line) for line in (out / "strfence-clippy.jsonl").read_bytes().splitlines()]
-                    self.assertEqual(events[-1], {"reason": "build-finished", "success": stage == "fixed"})
-                    errors = [e["message"] for e in events if e["reason"] == "compiler-message" and e["message"]["level"] == "error"]
-                    if stage == "lint":
-                        self.assertEqual(len(errors), 1)
-                        self.assertEqual(errors[0]["code"]["code"], "clippy::needless_bool")
-                        self.assertEqual([(s["file_name"], s["line_start"]) for s in errors[0]["spans"] if s["is_primary"]],
-                                         [("tests/feature.rs", 2)])
-                        self.assertIn(errors[0]["rendered"].encode(), run.stdout)
-                    else:
-                        self.assertEqual(errors, [])
+                    self.assertNotIn(b"tests/feature.rs", run.stdout + run.stderr)
+                    self.assertNotIn(b"if x", run.stdout + run.stderr)
+                    self.assertEqual(list(out.iterdir()), [])
 
     def test_short_writes_finish_each_record_before_the_next_input(self):
         class ShortWriter(BytesIO):

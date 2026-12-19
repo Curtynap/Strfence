@@ -58,10 +58,14 @@ representative at an online or offline event.
 
 ## Enforcement
 
-Report abusive, harassing or otherwise unacceptable behavior privately to
-the repository owner through an established channel. Keep sensitive details
-out of issues and pull requests. The owner will review and investigate
-complaints promptly and fairly.
+Collaborators can report abuse or harassment to the repository owner
+through an established private channel. Keep personal details out of issues
+and pull requests. The owner will handle complaints promptly and fairly.
+
+Outside conduct reporting is closed pending a confidential contact and an
+independent escalation route for reports involving the owner. Do not send
+conduct reports through the vulnerability form. The project will remain
+private until reporting routes are available.
 
 All community leaders are obligated to respect the privacy and security of the
 reporter of any incident.

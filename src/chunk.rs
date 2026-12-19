@@ -48,10 +48,19 @@ impl core::error::Error for ChunkError {
 }
 
 /// Nonempty slices of the original text, in order. See [`chunk_str`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Chunks<'a> {
     remaining: &'a str,
     limit: usize,
+}
+
+impl fmt::Debug for Chunks<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Chunks")
+            .field("remaining_bytes", &self.remaining.len())
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Iterator for Chunks<'a> {

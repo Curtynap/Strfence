@@ -1,6 +1,14 @@
 /target/
+/dev/path-consumer/target/
 /Cargo.lock
 __pycache__/
 *.py[cod]
 /.ruff_cache/
 /.idea/
+
+# Legacy local captures. New captures belong outside the checkout.
+/check.jsonl
+/check.stderr
+/check.diagnostic
+/clippy.jsonl
+/selected-diagnostics/

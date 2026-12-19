@@ -55,9 +55,9 @@ whole-input validation.
 - For valid input, return the longest prefix that fits the byte cap and ends
   at a Unicode scalar boundary. A zero cap returns empty text. A cap at least
   as large as the input length retains all of the text.
-- The result borrows the original bytes, derives `Clone`, `Copy`, `Debug`,
-  `PartialEq`, `Eq`, and `Hash`, implements `AsRef<str>`, `AsRef<[u8]>`, and
-  `core::fmt::Display`, and exposes `const fn` accessors `text()`,
+- The result borrows the original bytes. It implements `Clone`, `Copy`, `Debug`,
+  `PartialEq`, `Eq`, `Hash`, `AsRef<str>`, `AsRef<[u8]>` and
+  `core::fmt::Display`. The `const fn` accessors are `text()`,
   `original_len()`, `was_truncated()`, and `dropped_bytes()`. The call uses safe
   Rust and requires no heap allocation, payload copying, or input padding.
 - Preserve the bytes of all retained scalars, including control and
@@ -250,13 +250,8 @@ library and shipped example forbid unsafe Rust.
 | Clippy capture runs with `--deny-warnings` | A decoded `compiler-message` has level `warning` | Remember the warning through EOF. Return 4 only after confirming an otherwise successful build. Plain stderr and quoted text have no authority over this decision |
 | Clippy capture runs with `--deny-warnings` | A diagnostic repeats its reason, message or direct level, lacks a message object or nonblank string level, or breaks JSON after enough direct fields identify it | Remember the ambiguity through EOF and finish writing both streams. Return 3 even if another warning or a successful terminal arrives |
 | Clippy capture writes, flushes or closes a sink | The operation raises, a nonempty write makes no progress, or the sink reports an invalid count | Fail capture. Either destination may already contain bytes |
-| CI starts the Clippy pipeline | Cargo, the native collector and the stderr mirror have yet to finish | Record `capture_complete=false`. Mirror Cargo stderr to the ordinary log and a new file |
-| CI waits for the stderr mirror | Setup, copying, or closing the mirror fails | Fail the step and keep the marker false |
-| CI has received all three exit statuses | The stderr mirror succeeded but the native collector reports an I/O or invocation error | Fail with the collector status and keep the marker false |
-| CI has received all three exit statuses | Both writers succeeded, Clippy exited zero, and the capture's sole terminal was a successful `build-finished` with no compiler warning, error or recognized ambiguity | Record `capture_complete=true` and succeed |
-| CI has received all three exit statuses | Clippy exited zero, the stderr mirror succeeded and the collector returned 4 for a compiler warning | Record `capture_complete=true`, fail the step with status 4 and offer both files for upload |
-| CI has received all three exit statuses | Clippy exited zero but the collector detected a missing or contradictory terminal, a compiler error or an ambiguous diagnostic | Fail the step with status 3 and keep the marker false |
-| CI has received all three exit statuses | Clippy exited nonzero, the stderr mirror succeeded, and the native collector finished with status 0, 3 or 4 | Record `capture_complete=true`, preserve the Clippy exit and offer both files for upload. A setup failure can yield an empty JSONL file and an explanation in the stderr file |
+| CI runs Clippy | Cargo emits diagnostics or includes source excerpts | Discard stderr and use `--check-only` to validate the JSON stream without retaining or printing it |
+| CI checks the result | Cargo fails or the strict collector rejects the stream | Preserve Cargo failure first, otherwise return the collector status. Print a fixed summary and reproduce locally |
 | Cargo selector scans saved stdout | Line starts with a byte other than `{`, or a Cargo JSON object lacks a usable rendered compiler error | Read the next line |
 | Cargo selector scans saved stdout | First usable rendered compiler error | Emit the complete selected field |
 | Cargo selector scans saved stdout | No usable error at EOF and a triage stderr capture was provided | Scan saved stderr for supported dependency-resolution errors |
@@ -320,7 +315,8 @@ and Windows (`stable`) with pinned Python `3.12`:
 
 - **Dual `#![no_std]` checks:** runs both `cargo check --lib --offline` (debug
   non-test) and `cargo check --lib --release --offline` (release non-test SIMD
-  path) across every matrix entry.
+  path) across every matrix entry. Both Linux jobs also build for
+  `riscv64gc-unknown-none-elf` without default features.
 - **Core and example tests:** runs debug and `--release` unit, integration,
   doctest, `diagnostic_preview`, `strfence_bench`, and `dev/path-consumer`
   zero-allocation suites across every matrix entry.
@@ -333,7 +329,7 @@ and Windows (`stable`) with pinned Python `3.12`:
   Windows (allowing only an explicit allowlist of OS-impossible skips while
   failing closed on unexpected skips, warnings, or unraisable exceptions).
 - **Formatting, Clippy, and API docs:** checks `cargo fmt` on root and
-  `dev/path-consumer`, runs native Clippy capture (`dev/capture_clippy.py --deny-warnings`)
+  `dev/path-consumer`, runs strict Clippy validation (`dev/capture_clippy.py --check-only`)
   plus a separate pedantic Clippy pass (`-D warnings -D clippy::pedantic`) on
   both root and `dev/path-consumer`, and builds `cargo doc` with
   `RUSTDOCFLAGS="-D warnings"`.
@@ -377,9 +373,16 @@ measure copying, downstream processing or network transfer. Timing varies by
 machine. Allocation checks fail on any heap request during measurement.
 
 The package manifest disables registry publishing. Before distribution,
-`dev/privacy.py` checks local paths and contents, committed Git objects and
-members inside release archives. Known leaks block release. Review warnings
-without copying sensitive values into logs.
+`dev/privacy.py` checks local paths, the Git index, full reachable history
+and members of release archives. A local pre-push hook examines destination
+refs before transfer. CI checks full history before building. Known leaks
+block verification. Review warnings without copying sensitive text into logs.
+
+Debug output on the development branch reports metadata for stored text
+and buffers. Explicit text access, display formatting and application error
+sources can contain sensitive information. Keep these out of shared logs.
+For a failed stream read use `valid_up_to()` for the absolute error offset.
+`total_bytes()` measures accepted input and can depend on read boundaries.
 
 The offline in-repo benchmark harness (`examples/strfence_bench.rs` and
 `dev/benchmark_strfence.py`, covered by `dev/test_benchmark_strfence.py`)

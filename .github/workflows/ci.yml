@@ -2,7 +2,7 @@ name: CI
 
 "on":
   push:
-    branches: [main, develop]
+    branches: [main, develop, "review/**"]
     tags: ["v*", "V*"]
   pull_request:
 
@@ -14,7 +14,26 @@ permissions:
   contents: read
 
 jobs:
+  privacy:
+    name: Privacy and history
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Scan history, checkout and source archive before builds
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/source.tar"
+          git archive --format=tar -o "$archive" HEAD
+          python3 -EB dev/privacy.py --history --staged --worktree --archive "$archive"
+
   test:
+    needs: privacy
     name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
     defaults:
@@ -43,6 +62,11 @@ jobs:
           else
             rustup toolchain install ${{ matrix.rust }} --profile minimal
           fi
+      - name: Verify bare-metal no_std support
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add --toolchain '${{ matrix.rust }}' riscv64gc-unknown-none-elf
+          cargo +${{ matrix.rust }} check --lib --offline --release --no-default-features --target riscv64gc-unknown-none-elf
       - name: Check no_std library (debug and release)
         run: |
           cargo +${{ matrix.rust }} check --lib --offline
@@ -299,6 +323,7 @@ jobs:
           cargo +1.85.0 test --release --offline --manifest-path "$package_manifest" --example diagnostic_preview
 
   lint:
+    needs: privacy
     name: Format and lint
     runs-on: ubuntu-latest
     steps:
@@ -317,54 +342,37 @@ jobs:
       - name: Test repository Python tools
         run: python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 2
       - name: Run Clippy
-        id: clippy
         shell: bash
         run: |
-          set -o pipefail
-          echo 'capture_complete=false' >> "$GITHUB_OUTPUT"
-          stderr_dir="$RUNNER_TEMP/strfence-clippy-stderr"
-          mkdir "$stderr_dir" || exit 1
-          mkfifo "$stderr_dir/pipe" || exit 1
-          trap 'rm -f -- "$stderr_dir/pipe"' EXIT
-          tee "$stderr_dir/stderr.log" < "$stderr_dir/pipe" >&2 &
-          stderr_pid=$!
+          # Keep the exit policy, but never publish raw JSON, stderr or source excerpts.
           statuses=(0 0)
-          cargo +stable clippy --offline --all-targets --all-features --message-format=json -- -D warnings 2>"$stderr_dir/pipe" |
-            python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/capture_clippy.py --deny-warnings "$RUNNER_TEMP/strfence-clippy.jsonl" ||
+          cargo +stable clippy --offline --all-targets --all-features --message-format=json -- -D warnings 2>/dev/null |
+            python3 -EB dev/capture_clippy.py --check-only 2>/dev/null ||
             statuses=("${PIPESTATUS[@]}")
-          # Only offer both streams once the last stderr byte has reached the log and its artifact file.
-          wait "$stderr_pid" || exit "$?"
-          if (( statuses[1] == 3 && statuses[0] == 0 )); then
-            echo 'Clippy exited successfully, but its capture did not confirm a single successful build without compiler errors.' >&2
-            exit 3
+          if (( statuses[0] != 0 )); then
+            echo "Clippy failed. Run the all-features lint command locally for details." >&2
+            exit "${statuses[0]}"
           fi
-          # Capture status 3 is expected for a Cargo failure, including errors reported only on stderr.
-          # Status 4 means both streams finished but a compiler warning violated CI policy.
-          if (( statuses[1] != 0 && statuses[1] != 3 && statuses[1] != 4 )); then
+          if (( statuses[1] != 0 )); then
+            echo "Clippy output failed the warning or build completion check." >&2
             exit "${statuses[1]}"
           fi
-          echo 'capture_complete=true' >> "$GITHUB_OUTPUT"
-          if (( statuses[1] == 4 && statuses[0] == 0 )); then
-            echo 'Clippy emitted a compiler warning. CI denies warnings even when Cargo JSON reports success.' >&2
-            exit 4
-          fi
-          exit "${statuses[0]}"
-      - name: Retain native Clippy diagnostics on failure
-        if: failure() && steps.clippy.outcome == 'failure' && steps.clippy.outputs.capture_complete == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: strfence-clippy-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/strfence-clippy.jsonl
-            ${{ runner.temp }}/strfence-clippy-stderr/stderr.log
-          if-no-files-found: error
       - name: Run pedantic Clippy (root and path-consumer)
+        shell: bash
         run: |
-          cargo +stable clippy --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic
-          cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
-          cargo +stable clippy --release --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic
-          cargo +stable clippy --release --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
-          cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --all-targets -- -D warnings -D clippy::pedantic
+          trap 'echo "Pedantic lint failed. Reproduce locally with the listed Cargo command." >&2' ERR
+          cargo +stable clippy --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic >/dev/null 2>&1
+          cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic >/dev/null 2>&1
+          cargo +stable clippy --release --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic >/dev/null 2>&1
+          cargo +stable clippy --release --offline --all-targets --all-features -- -D warnings -D clippy::pedantic >/dev/null 2>&1
+          cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer --all-targets -- -D warnings -D clippy::pedantic >/dev/null 2>&1
+      - name: Check that contributor tools keep the working tree clean
+        run: |
+          python3 -EB dev/privacy.py --worktree
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Verification created untracked files or changed sources." >&2
+            exit 1
+          fi
       - name: Build API documentation
         env:
           RUSTDOCFLAGS: -D warnings

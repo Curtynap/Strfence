@@ -17,6 +17,23 @@ use strfence::json::{
     write_json_escaped_into,
 };
 
+#[test]
+fn debug_hides_raw_text_in_formatting_plans() {
+    let input = "example\0text";
+    let c_plan = clamp_str_nul_sanitized(input, 32);
+    let json_plan = clamp_str_json_escaped(input, 32);
+    assert_eq!(c_plan.text(), input);
+    assert_eq!(json_plan.text(), input);
+    for output in [
+        format!("{c_plan:?}"),
+        format!("{c_plan:#?}"),
+        format!("{json_plan:?}"),
+        format!("{json_plan:#?}"),
+    ] {
+        assert!(!output.contains("example"));
+    }
+}
+
 struct FailingWriter;
 
 impl std::fmt::Write for FailingWriter {

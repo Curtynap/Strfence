@@ -5,7 +5,8 @@ title: "[bug] "
 labels: bug
 ---
 
-Contact the repository owner privately for security or sensitive concerns.
+Keep security and conduct reports out of issues. See SECURITY.md and
+CODE_OF_CONDUCT.md for the current private reporting options.
 Use synthetic examples and remove personal paths and credentials.
 
 ## Summary
@@ -26,7 +27,7 @@ What you expected to happen.
 
 ## Actual Behavior
 
-What actually happened (include exact error output, `Utf8Error` fields, or exit codes).
+Give the observed result, relevant error fields or exit code. Omit raw logs.
 
 ## Environment
 

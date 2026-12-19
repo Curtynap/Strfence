@@ -24,11 +24,21 @@ use core::str::Utf8Error;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// The result of clamping a UTF-8 string against an RFC 8259 JSON-escaped byte cap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EscapedClampResult<'a> {
     raw_prefix: &'a str,
     escaped_len: usize,
     original_len: usize,
+}
+
+impl fmt::Debug for EscapedClampResult<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscapedClampResult")
+            .field("raw_prefix_len", &self.raw_prefix.len())
+            .field("escaped_len", &self.escaped_len)
+            .field("original_len", &self.original_len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> EscapedClampResult<'a> {

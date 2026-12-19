@@ -3,6 +3,7 @@
 **Truncate UTF-8 text to a byte limit or split it into lossless chunks.**
 Strfence is a dependency-free Rust crate for strings, byte slices and live
 streams. Its core uses safe Rust, works with `no_std` and never allocates.
+Choose either the [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license.
 
 Suppose a field accepts four bytes. The string `café!` takes six. The first
 three letters use three bytes, leaving only one for the two-byte `é`.
@@ -38,19 +39,21 @@ For a prompt or API request, apply the byte limit to the text you send.
 Allow separately for headers, framing and escaping. A UTF-8 byte count
 doesn't predict a model's token count, cost or response time.
 
-## Install privately
+## Install from Git or a local checkout
 
-Strfence requires Rust 1.85 or later. The GitHub release uses the tag
-`V0.0.001` and the Cargo package version is `0.0.1`. Registry publishing
-is disabled. With repository access and Git credentials configured, use
-the release tag in your `Cargo.toml`.
+Strfence requires Rust 1.85 or later. Registry publishing is disabled.
+Use the exact tag below for the first official release (Cargo `0.0.1`).
+The older `v0.1.0` tag is historical and sorts ahead of it. While the
+repository is private, configure Git credentials for your account.
 
 ```toml
 [dependencies]
 strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.001" }
 ```
 
-For a local checkout beside your project, use this dependency instead.
+To test the latest changes, including privacy fixes made after the release,
+clone the current branch into a directory named `Strfence` beside your
+project. Use this dependency in your application.
 
 ```toml
 [dependencies]
@@ -126,9 +129,13 @@ performance details, and the [changelog](CHANGELOG.md) for release notes.
 Run `cargo doc --offline --no-deps --all-features --open` to read the API
 guides locally.
 
-## Project status and license
+## Project status and reporting
 
-The repository is private while we prepare for an open-source launch.
-Report security or conduct concerns privately to the repository owner.
-Strfence is available under either the [MIT](LICENSE-MIT) or
-[Apache 2.0](LICENSE-APACHE) license, at your option.
+Strfence remains private during launch preparation. For security concerns,
+collaborators should reach the repository owner through their established
+private channel. Keep reports out of issues and pull requests. Outside
+conduct reporting is pending a confidential contact.
+
+Treat application text as sensitive. Current development builds omit payloads
+from the library’s debug formatting. The first release predates this change.
+Avoid logging data-bearing values, including explicit text and display output.

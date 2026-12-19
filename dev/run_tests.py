@@ -168,10 +168,7 @@ def _schedule_key(planned):
 _PLATFORM_STRICT_SKIP_ALLOWLIST = {
     "darwin": frozenset(),
     "win32": frozenset({
-        "test_capture_clippy.CaptureTests.test_warning_with_a_success_terminal_retains_evidence_and_preserves_cargo_failure",
-        "test_capture_clippy.CaptureTests.test_ci_distinguishes_empty_success_from_cargo_failure_and_stale_capture",
-        "test_capture_clippy.CaptureTests.test_stderr_capture_failure_prevents_a_complete_artifact",
-        "test_capture_clippy.CaptureTests.test_cargo_exit_wins_over_a_success_record_and_stale_status_file",
+        "test_capture_clippy.CaptureTests.test_ci_hides_diagnostics_and_preserves_exit_codes",
         "test_capture_clippy.CaptureTests.test_ci_lints_test_targets_with_nondefault_features_and_denies_the_warning",
         "test_capture_clippy.CaptureTests.test_unbuffered_cli_reports_a_full_ordinary_output_pipe",
         "test_preview_captures.PreviewCapturesTests.test_batch_reports_a_saved_field_that_cannot_be_read",

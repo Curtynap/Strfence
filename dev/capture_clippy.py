@@ -3,9 +3,12 @@
 Run Clippy with --message-format=json and leave its stderr attached to the
 ordinary log. Enable pipefail to surface failures in either command. Read
 Bash PIPESTATUS immediately after the pipeline for the individual statuses.
+For CI, use --check-only without an output path. This enforces --deny-warnings
+and discards both streams. Redirect the Cargo process's stderr separately.
 """
 
 import json
+import os
 import re
 import sys
 
@@ -182,6 +185,10 @@ def capture_status(lines, native, ordinary, *, check_build_finished=False, deny_
 
 
 def main():
+    if sys.argv[1:] == ["--check-only"]:
+        # CI needs the strict result without persisting either output stream.
+        with open(os.devnull, "wb") as sink:
+            return capture_status(sys.stdin.buffer, sink, sink, deny_warnings=True)
     check_finished = False
     deny_warnings = False
     if len(sys.argv) == 2 and not sys.argv[1].startswith("-"):

@@ -127,9 +127,11 @@ def load_dev_module(module_name, filename=None):
     return module
 
 
-def build_isolated_renderer(repo, scratch, cargo_bin, env):
-    """Build diagnostic_preview in a scratch copy so the repository tree stays untouched."""
+def stage_sources(repo, scratch):
+    """Share one scratch copy between the renderer and the chunking example."""
     staged = scratch / "strfence-src"
+    if staged.exists():
+        return staged
     source_files = [
         repo / "Cargo.toml",
         repo / "README.md",
@@ -142,6 +144,12 @@ def build_isolated_renderer(repo, scratch, cargo_bin, env):
         shutil.copyfile(src_path, dest)
     if (repo / "Cargo.lock").is_file():
         shutil.copyfile(repo / "Cargo.lock", staged / "Cargo.lock")
+    return staged
+
+
+def build_isolated_renderer(repo, scratch, cargo_bin, env):
+    """Build diagnostic_preview in a scratch copy so the repository tree stays untouched."""
+    staged = stage_sources(repo, scratch)
     target_dir = scratch / "renderer-target"
     build_env = dict(env, CARGO_TARGET_DIR=str(target_dir), CARGO_BUILD_BUILD_DIR=str(target_dir))
     cmd = [
@@ -162,6 +170,60 @@ def build_isolated_renderer(repo, scratch, cargo_bin, env):
     if executable is None or not executable.is_file():
         raise RuntimeError("Cargo build succeeded but reported no diagnostic_preview executable")
     return executable
+
+
+def run_chunking_example(repo, scratch, cargo_bin, env):
+    """Exercise the actual library, even when the renderer is prebuilt."""
+    staged = stage_sources(repo, scratch)
+    source = r'''use strfence::{chunk_str, truncate_str, stream::{StreamChunkError, StreamChunker}};
+
+fn main() {
+    let input = "café!🦀";
+    let prefix = truncate_str(input, 4);
+    let whole: Vec<_> = chunk_str(input, 4).unwrap().collect();
+    assert_eq!(prefix.text(), "caf");
+    assert_eq!(whole, ["caf", "é!", "🦀"]);
+    assert_eq!(whole.concat(), input);
+    println!("prefix = {}", prefix.text());
+    println!("complete = {}", whole.join(" | "));
+
+    let mut buffer = [0; 4];
+    let mut stream = StreamChunker::new(&mut buffer).unwrap();
+    let mut live = Vec::new();
+    for byte in input.as_bytes().chunks(1) {
+        stream.push(byte, |part| live.push(part.to_owned())).unwrap();
+    }
+    stream.finish(|part| live.push(part.to_owned())).unwrap();
+    assert_eq!(live, whole);
+    println!("live = {}", live.join(" | "));
+    println!("reassembled = {}", live.concat());
+
+    let mut stream = StreamChunker::new(&mut buffer).unwrap();
+    let mut delivered = Vec::new();
+    let result = stream.push(b"abcdefghij\xffignored", |part| delivered.push(part.to_owned()));
+    let Err(StreamChunkError::InvalidUtf8(error)) = result else {
+        panic!("expected invalid UTF-8");
+    };
+    assert_eq!(error.valid_up_to(), 10);
+    assert_eq!(delivered, ["abcd", "efgh"]);
+    let pending = stream.recover().unwrap();
+    assert_eq!(pending, "ij");
+    println!("delivered = {}", delivered.join(" | "));
+    println!("invalid byte offset = {}", error.valid_up_to());
+    println!("recovered once = {pending}");
+    assert_eq!(stream.recover(), None);
+}
+'''
+    (staged / "examples/showcase_chunks.rs").write_text(source, encoding="utf-8")
+    target = str(scratch / "renderer-target")
+    result = subprocess.run(
+        [cargo_bin, "run", "--quiet", "--offline", "--example", "showcase_chunks"],
+        cwd=staged, env=dict(env, CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target),
+        capture_output=True, timeout=180,
+    )
+    if result.returncode or not result.stdout:
+        raise RuntimeError(f"Stage 1 chunking example failed (exit {result.returncode})")
+    return result.stdout
 
 
 def encode_batch_frame(payload, cap):
@@ -779,6 +841,9 @@ def run_showcase(output_dir, *, renderer=None, repo=REPO_ROOT, env=None):
                 renderer_path = build_isolated_renderer(repo, scratch, cargo_bin, rust_env)
 
             stage1 = run_stage1_clamp_utf8(renderer_path, artifacts_dir, scratch)
+            chunks = run_chunking_example(repo, scratch, cargo_bin, rust_env)
+            write_bytes(artifacts_dir / "stage1_clamp_utf8" / "chunking.txt", chunks)
+            stage1["chunking_verified"] = True
             stage2 = run_stage2_cargo_preview(renderer_path, artifacts_dir, scratch, cargo_bin, rust_env)
             stage3 = run_stage3_clippy_pipeline(artifacts_dir, scratch)
             stage4 = run_stage4_archive_verification(artifacts_dir, scratch)
