@@ -3,7 +3,7 @@
 Examples from the Strfence checkout:
   python3 dev/benchmark_platform.py --mode macos --jobs 6 --output mac-6
   python3 dev/benchmark_platform.py --mode linux --jobs 6 --output ubuntu-6
-  py dev/benchmark_platform.py --mode windows --jobs 6 --output windows-6
+  python dev/benchmark_platform.py --mode windows --jobs 6 --output windows-6
 
 --jobs bounds Cargo workers. macOS chooses core placement. Compare Linux
 results within the recorded distro, version, architecture and runtime context.
@@ -34,6 +34,7 @@ FILES = ('Cargo.toml', 'src/lib.rs', 'README.md', 'dev/path-consumer/Cargo.toml'
          'dev/path-consumer/Cargo.lock', MAIN.as_posix())
 GOOD, BAD = b'emit(label.text());', b'emit(label.tetx());'
 MODES = {'Darwin': 'macos', 'Linux': 'linux', 'Windows': 'windows'}
+VERSION_FLAGS = {'cargo': '-Vv', 'rustc': '-vV'}
 
 
 def save(path, obj):
@@ -175,12 +176,17 @@ def host_info(mode):
     return host
 
 
+def tool_version(name, path, env, cwd=None):
+    return subprocess.run([path, VERSION_FLAGS[name]], cwd=cwd, env=env,
+                          capture_output=True, encoding='utf-8', timeout=10, check=True).stdout
+
+
 def tools_for(mode, env):
     tools = {}
     cargo_home = os.environ.get('CARGO_HOME')
     cargo_bin = str(Path(cargo_home) / 'bin') if cargo_home else None
     path_var = env.get('PATH', '') if env is not None else None
-    for name in ('cargo', 'rustc'):
+    for name in VERSION_FLAGS:
         override = os.environ.get(name.upper())
         if override:
             path = shutil.which(override, path=path_var)
@@ -199,10 +205,9 @@ def tools_for(mode, env):
         current_path = probe_env.get('PATH', '')
         if bin_dir not in current_path.split(os.pathsep):
             probe_env['PATH'] = bin_dir + (os.pathsep + current_path if current_path else '')
-        result = subprocess.run([path, '-vV' if name == 'rustc' else '-Vv'], env=probe_env,
-                                capture_output=True, encoding='utf-8', timeout=10, check=True)
-        host = next((line[6:] for line in result.stdout.splitlines() if line.startswith('host: ')), None)
-        tools[name] = dict(path=os.path.abspath(path), verbose_version=result.stdout, host=host)
+        version = tool_version(name, path, probe_env)
+        host = next((line[6:] for line in version.splitlines() if line.startswith('host: ')), None)
+        tools[name] = dict(path=os.path.abspath(path), verbose_version=version, host=host)
     triple = tools['rustc']['host']
     if not triple or triple != tools['cargo']['host'] or {'linux':'-linux-', 'macos':'-apple-darwin', 'windows':'-windows-'}[mode] not in triple:
         raise ValueError('Cargo/rustc host triples do not match this operating system')
@@ -211,6 +216,15 @@ def tools_for(mode, env):
     if aliases.get(arch, arch) != triple.split('-', 1)[0]:
         raise ValueError(f'compiler host {triple} does not match the Python host architecture {arch}')
     return tools
+
+
+def check_build_tools(tools, cwd, env):
+    # rustup proxies can select a different toolchain in the scratch directory.
+    for name, tool in tools.items():
+        seen = tool_version(name, tool['path'], env, cwd)
+        if seen != tool['verbose_version']:
+            raise ValueError(f'{name} version in the build directory differs from the recorded version. '
+                             'Set RUSTUP_TOOLCHAIN or explicit CARGO and RUSTC paths for both steps.')
 
 
 def build(cargo, cwd, env, out, jobs):
@@ -353,6 +367,15 @@ def run(args):
     mac_pin = check_mac_pin(mode, args.mac_host_pin)
     repo = args.repo.resolve()
     source = {name: (repo/name).read_bytes() for name in FILES}
+    for src_path in sorted(p for p in (repo / 'src').rglob('*.rs') if p.is_file()):
+        rel = src_path.relative_to(repo).as_posix()
+        if rel not in source:
+            source[rel] = src_path.read_bytes()
+    # The scratch build and its source hashes must use identical inputs across hosts.
+    crlf = [name for name, data in source.items() if b'\r\n' in data]
+    if crlf:
+        raise ValueError(f'CRLF line endings in {", ".join(crlf)}. '
+                         'Use LF benchmark inputs. See the Windows instructions in dev/README.md.')
     main = source[MAIN.as_posix()]
     if main.count(GOOD) != 1 or BAD in main:
         raise ValueError('expected one original path-consumer call for the scratch edit')
@@ -369,6 +392,7 @@ def run(args):
     save(root/'summary.json', summary)
     env = {k:v for k,v in os.environ.items() if not k.startswith('CARGO_') and k not in ('RUSTC','RUSTFLAGS','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER')}
     env['RUSTUP_AUTO_INSTALL'] = '0'
+    summary['rustup_toolchain'] = env.get('RUSTUP_TOOLCHAIN')
     try:
         tools = tools_for(mode, env)
         summary['tools'] = tools
@@ -381,6 +405,7 @@ def run(args):
                 pair.mkdir()
                 env.update(CARGO_HOME=str(scratch/'cargo-home'), CARGO_TARGET_DIR=str(scratch/'target'),
                            CARGO_BUILD_BUILD_DIR=str(scratch/'build'), RUSTC=tools['rustc']['path'])
+                check_build_tools(tools, scratch/CONSUMER, env)
                 for cache in ('cold', 'warm'):
                     result = cycle(scratch, main, tools['cargo']['path'], env, pair/cache, args.jobs, cache=='warm')
                     summary['results'].append(dict(pair=i, **result))

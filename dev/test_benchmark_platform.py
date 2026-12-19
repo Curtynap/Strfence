@@ -113,6 +113,72 @@ class PlatformBenchmarkTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r'cargo is required'):
                     bench.tools_for('macos', {})
 
+    def benchmark_fixture(self, root):
+        repo = root/'repo'
+        for name in (*bench.FILES, 'src/nested/extra.rs'):
+            (repo/name).parent.mkdir(parents=True, exist_ok=True)
+            body = bench.GOOD if name == bench.MAIN.as_posix() else b'// fixture'
+            (repo/name).write_bytes(body + b'\n')
+        # Unrelated repository files must never be part of the LF check.
+        (repo/'CONTRIBUTING.md').write_bytes(b'local notes\r\n')
+        return Namespace(mode='auto', pairs=1, jobs=1, repo=repo,
+                         output=root/'out', mac_host_pin=None)
+
+    def test_toolchain_checked_in_build_directory_before_timing(self):
+        for mismatch in (None, 'cargo', 'rustc'):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as temp:
+                args = self.benchmark_fixture(Path(temp))
+                probes = []
+
+                def version(command, *, cwd, env, **kwargs):
+                    name = Path(command[0]).name
+                    self.assertEqual(command[1], {'cargo': '-Vv', 'rustc': '-vV'}[name])
+                    # Even a difference below the version header should invalidate the run.
+                    revision = 'original'
+                    if cwd is not None:
+                        self.assertEqual(cwd, Path(env['CARGO_HOME']).parent / bench.CONSUMER)
+                        self.assertTrue((cwd/'src/main.rs').is_file())
+                        self.assertEqual(Path(env['RUSTC']).name, 'rustc')
+                        probes.append(name)
+                        if name == mismatch:
+                            revision = 'different'
+                    return Namespace(stdout=f'{name} 1.0\nhost: x86_64-unknown-linux-gnu\ncommit: {revision}\n')
+
+                with patch.dict(os.environ, {'RUSTUP_TOOLCHAIN': 'stable'}, clear=True), \
+                        patch.object(bench.platform, 'system', return_value='Linux'), \
+                        patch.object(bench.platform, 'machine', return_value='x86_64'), \
+                        patch.object(bench, 'host_info', return_value={'mode': 'linux'}), \
+                        patch.object(bench.shutil, 'which', side_effect=lambda name, **kw: str(Path(temp)/name)), \
+                        patch.object(bench.subprocess, 'run', side_effect=version), \
+                        patch.object(bench, 'cycle', return_value=dict(eligible=True, verified_repair=True)) as cycle:
+                    if mismatch:
+                        with self.assertRaisesRegex(ValueError, f'{mismatch} version.*RUSTUP_TOOLCHAIN'):
+                            bench.run(args)
+                        cycle.assert_not_called()
+                    else:
+                        self.assertTrue(bench.run(args))
+                        self.assertEqual(cycle.call_count, 2)
+                        self.assertEqual(probes, ['cargo', 'rustc'])
+                summary = json.loads((args.output/'summary.json').read_text(encoding='utf-8'))
+                self.assertEqual(summary['rustup_toolchain'], 'stable')
+                self.assertEqual(summary['completed_cycles'], 0 if mismatch else 2)
+                self.assertIn('src/nested/extra.rs', summary['source_sha256'])
+                self.assertNotIn('CONTRIBUTING.md', summary['source_sha256'])
+
+    def test_crlf_benchmark_inputs_refused_before_build(self):
+        for name in (bench.MAIN.as_posix(), 'src/nested/extra.rs'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                args = self.benchmark_fixture(Path(temp))
+                path = args.repo/name
+                path.write_bytes(path.read_bytes() + b'// extra\r\n')
+                with patch.object(bench.platform, 'system', return_value='Linux'), \
+                        patch.object(bench, 'host_info', return_value={'mode': 'linux'}), \
+                        patch.object(bench, 'tools_for') as tools:
+                    with self.assertRaisesRegex(ValueError, f'CRLF line endings in {name}'):
+                        bench.run(args)
+                    tools.assert_not_called()
+                    self.assertFalse(args.output.exists())
+
     def test_malformed_cargo_records_deep_json_and_build_exception_cleanup(self):
         target = Path('scratch/dev/path-consumer/src/main.rs').resolve()
         self.assertEqual(bench.named_artifacts([None, {}, {'target': None}, {'target': {'name': 'x'}, 'manifest_path': 'a\0b'}], 'x', target), [])

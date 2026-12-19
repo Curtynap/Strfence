@@ -1,48 +1,61 @@
-//! Strict byte limits for borrowed UTF-8 strings.
+//! Truncate UTF-8 text to a byte limit or split it into lossless chunks.
 //!
-//! `strfence` is a `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency
-//! library for validating a byte slice as UTF-8 and borrowing the longest prefix
-//! that fits within a caller-supplied byte limit.
-//!
-//! # Guarantees
-//!
-//! - **Full-slice UTF-8 validation:** [`clamp_utf8`] validates the entire input
-//!   slice before returning a prefix, even when `max_bytes` is smaller than the
-//!   input or zero. Errors match [`core::str::from_utf8`] identically.
-//! - **Scalar-boundary truncation:** The returned [`ClampResult::text`] always
-//!   ends on a Unicode scalar value boundary (`<= max_bytes`), preserving
-//!   control and bidirectional characters as-is without copying or allocating.
-//! - **Borrowed view:** [`ClampResult`] borrows directly from the input slice
-//!   and never allocates.
-//!
-//! # Quick Start
+//! Choose [`truncate_str`] for a preview and [`chunk_str`] when every byte matters.
+//! Both borrow the original text. A boundary can split a word or grapheme
+//! cluster, but never a Unicode scalar value.
 //!
 //! ```
-//! use strfence::clamp_utf8;
+//! use strfence::{chunk_str, truncate_str};
 //!
-//! let result = clamp_utf8("error: café".as_bytes(), 10).unwrap();
-//! assert_eq!(result.text(), "error: caf");
-//! assert_eq!(result.original_len(), 12);
-//! assert!(result.was_truncated());
+//! let preview = truncate_str("café!", 4);
+//! assert_eq!(preview.text(), "caf");
+//! assert_eq!(preview.dropped_bytes(), 3);
+//! assert!(chunk_str("café!", 4).unwrap().eq(["caf", "é!"]));
 //! ```
+//!
+//! [`truncate_utf8`] checks the whole byte slice, even at a zero limit.
+//! [`chunk_utf8`] rejects a zero limit first and otherwise checks all bytes
+//! before returning chunks. For live input, [`stream::StreamChunker`] delivers
+//! chunks through a callback using a caller-provided buffer of at least
+//! four bytes. [`stream::StreamClamper`] retains a single preview.
+//!
+//! The core uses safe Rust, works with `no_std` and has no heap allocations
+//! or dependencies. The optional `std` feature adds allocating reader adapters.
+//! See [`json`] for escaped output limits, [`cstr`] for C buffers and [`hygiene`]
+//! for inspecting control characters. [`clamp_str_for_suffix`] reserves room
+//! for a truncation marker. [`clamp_str_chars`] counts Unicode scalar values.
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
+use core::fmt;
 use core::str::Utf8Error;
+
+mod chunk;
+pub use chunk::{ChunkError, Chunks, chunk_str, chunk_utf8};
+
+/// Compatibility name for [`truncate_str`].
+pub use truncate_str as clamp_str;
+/// Compatibility name for [`truncate_utf8`].
+pub use truncate_utf8 as clamp_utf8;
+
+pub mod cstr;
+pub mod hygiene;
+pub mod json;
+pub mod stream;
 
 /// The result of successfully capping a UTF-8 string.
 ///
 /// The result borrows the input. It cannot outlive the bytes it references.
 ///
 /// ```compile_fail
-/// use strfence::clamp_utf8;
+/// use strfence::truncate_utf8;
 ///
 /// let result = {
 ///     let bytes = Vec::from(b"diagnostic");
-///     clamp_utf8(&bytes, 4).unwrap()
+///     truncate_utf8(&bytes, 4).unwrap()
 /// };
 /// assert_eq!(result.text(), "diag");
 /// ```
@@ -69,6 +82,33 @@ impl<'a> ClampResult<'a> {
     #[must_use]
     pub const fn was_truncated(&self) -> bool {
         self.text.len() < self.original_len
+    }
+
+    /// Returns the number of original input bytes removed by clamping.
+    #[must_use]
+    pub const fn dropped_bytes(&self) -> usize {
+        self.original_len - self.text.len()
+    }
+}
+
+impl AsRef<str> for ClampResult<'_> {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.text
+    }
+}
+
+impl AsRef<[u8]> for ClampResult<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+}
+
+impl fmt::Display for ClampResult<'_> {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.text)
     }
 }
 
@@ -232,7 +272,7 @@ fn is_valid_utf8_simd_non_ascii(bytes: &[u8], i: usize) -> bool {
 #[cfg(any(not(debug_assertions), test))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::inline_always)]
-fn is_valid_utf8_tail(bytes: &[u8]) -> bool {
+pub(crate) fn is_valid_utf8_tail(bytes: &[u8]) -> bool {
     let len = bytes.len();
     if len >= 64 {
         let mut i = 0;
@@ -363,10 +403,10 @@ fn clamp_prefix_first<'a>(
 /// Backing off to a UTF-8 scalar boundary:
 ///
 /// ```
-/// use strfence::clamp_utf8;
+/// use strfence::truncate_utf8;
 ///
 /// // "é" takes 2 bytes, so a 4-byte cap retains "caf".
-/// let clamped = clamp_utf8("café".as_bytes(), 4).unwrap();
+/// let clamped = truncate_utf8("café".as_bytes(), 4).unwrap();
 /// assert_eq!(clamped.text(), "caf");
 /// assert_eq!(clamped.original_len(), 5);
 /// assert!(clamped.was_truncated());
@@ -375,13 +415,13 @@ fn clamp_prefix_first<'a>(
 /// Malformed UTF-8 beyond the cap still returns an error:
 ///
 /// ```
-/// use strfence::clamp_utf8;
+/// use strfence::truncate_utf8;
 ///
-/// let err = clamp_utf8(b"okay\xff", 2).unwrap_err();
+/// let err = truncate_utf8(b"okay\xff", 2).unwrap_err();
 /// assert_eq!(err.valid_up_to(), 4);
 /// assert_eq!(err.error_len(), Some(1));
 /// ```
-pub fn clamp_utf8(input: &[u8], max_bytes: usize) -> Result<ClampResult<'_>, Utf8Error> {
+pub fn truncate_utf8(input: &[u8], max_bytes: usize) -> Result<ClampResult<'_>, Utf8Error> {
     #[cfg(any(not(debug_assertions), test))]
     {
         if max_bytes >= input.len() {
@@ -459,6 +499,252 @@ pub fn clamp_utf8(input: &[u8], max_bytes: usize) -> Result<ClampResult<'_>, Utf
             text: &text[..end],
             original_len: input.len(),
         })
+    }
+}
+
+/// Returns the largest byte offset `<= index.min(input.len())` that lies on a
+/// Unicode scalar value boundary in `input`.
+///
+/// Runs in O(1) time (backing up at most 3 bytes) without allocating and works
+/// on Rust 1.85+.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::floor_char_boundary;
+///
+/// assert_eq!(floor_char_boundary("café", 4), 3);
+/// assert_eq!(floor_char_boundary("café", 5), 5);
+/// assert_eq!(floor_char_boundary("🦀", 2), 0);
+/// assert_eq!(floor_char_boundary("abc", usize::MAX), 3);
+/// ```
+#[must_use]
+#[inline]
+pub const fn floor_char_boundary(input: &str, index: usize) -> usize {
+    if index >= input.len() {
+        return input.len();
+    }
+    let bytes = input.as_bytes();
+    let mut end = index;
+    while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    end
+}
+
+/// Borrows the longest UTF-8 prefix of an already-validated `&str` of at most
+/// `max_bytes` bytes.
+///
+/// Runs in O(1) time without re-validating `input`, allocating, or copying.
+/// The prefix always ends at a Unicode scalar value boundary and preserves its
+/// original bytes verbatim.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::truncate_str;
+///
+/// let clamped = truncate_str("error: café", 10);
+/// assert_eq!(clamped.text(), "error: caf");
+/// assert_eq!(clamped.original_len(), 12);
+/// assert_eq!(clamped.dropped_bytes(), 2);
+/// assert!(clamped.was_truncated());
+/// ```
+#[must_use]
+#[inline]
+pub fn truncate_str(input: &str, max_bytes: usize) -> ClampResult<'_> {
+    let end = floor_char_boundary(input, max_bytes);
+    ClampResult {
+        text: &input[..end],
+        original_len: input.len(),
+    }
+}
+
+/// Borrows a UTF-8 prefix of `input` fitting within `max_bytes`, reserving
+/// `suffix_bytes` only when truncation is required.
+///
+/// - When `input.len() <= max_bytes`, returns all of `input` with
+///   [`ClampResult::was_truncated`] equal to `false` so the caller omits the
+///   suffix.
+/// - When `input.len() > max_bytes`, returns the longest scalar-boundary prefix
+///   fitting within `max_bytes.saturating_sub(suffix_bytes)` with
+///   [`ClampResult::was_truncated`] equal to `true`.
+///
+/// If `suffix_bytes > max_bytes` and `input.len() > max_bytes`, the retained
+/// prefix is empty (`""`); callers enforcing a hard total ceiling should ensure
+/// `suffix_bytes <= max_bytes` or fall back when the suffix alone cannot fit.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::clamp_str_for_suffix;
+///
+/// let suffix = "...";
+/// // Fits without truncation: keep the whole string and omit the suffix.
+/// let fit = clamp_str_for_suffix("hello", 5, suffix.len());
+/// assert_eq!(fit.text(), "hello");
+/// assert!(!fit.was_truncated());
+///
+/// // Exceeds the cap: reserve 3 bytes for "..." (4 bytes left for prefix),
+/// // backing off before the 2-byte "é" so `prefix + suffix <= 7`.
+/// let cut = clamp_str_for_suffix("café world", 7, suffix.len());
+/// assert_eq!(cut.text(), "caf");
+/// assert!(cut.was_truncated());
+/// assert!(cut.text().len() + suffix.len() <= 7);
+/// ```
+#[must_use]
+#[inline]
+pub fn clamp_str_for_suffix(input: &str, max_bytes: usize, suffix_bytes: usize) -> ClampResult<'_> {
+    if input.len() <= max_bytes {
+        ClampResult {
+            text: input,
+            original_len: input.len(),
+        }
+    } else {
+        clamp_str(input, max_bytes.saturating_sub(suffix_bytes))
+    }
+}
+
+/// Validates `input` as strict UTF-8 and borrows a prefix fitting within
+/// `max_bytes`, reserving `suffix_bytes` only when truncation occurs.
+///
+/// Like [`clamp_utf8`], this validates the entire input slice before returning.
+///
+/// # Errors
+///
+/// Returns the standard [`core::str::Utf8Error`] for the entire input slice,
+/// even if invalid bytes appear beyond `max_bytes` or `max_bytes` is zero.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::clamp_utf8_for_suffix;
+///
+/// let res = clamp_utf8_for_suffix("café world".as_bytes(), 7, 3).unwrap();
+/// assert_eq!(res.text(), "caf");
+/// assert!(res.was_truncated());
+///
+/// let err = clamp_utf8_for_suffix(b"ok\xff", 1, 3).unwrap_err();
+/// assert_eq!(err.valid_up_to(), 2);
+/// ```
+#[inline]
+pub fn clamp_utf8_for_suffix(
+    input: &[u8],
+    max_bytes: usize,
+    suffix_bytes: usize,
+) -> Result<ClampResult<'_>, Utf8Error> {
+    if input.len() <= max_bytes {
+        clamp_utf8(input, max_bytes)
+    } else {
+        clamp_utf8(input, max_bytes.saturating_sub(suffix_bytes))
+    }
+}
+
+/// Borrows the longest prefix of `input` containing at most `max_chars` Unicode
+/// scalar values.
+///
+/// Runs in a single pass stopping at `max_chars` scalars without scanning the
+/// discarded tail or allocating.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::clamp_str_chars;
+///
+/// let clamped = clamp_str_chars("aé€🦀z", 3);
+/// assert_eq!(clamped.text(), "aé€");
+/// assert_eq!(clamped.original_len(), 11);
+/// assert!(clamped.was_truncated());
+/// ```
+#[must_use]
+#[inline]
+pub fn clamp_str_chars(input: &str, max_chars: usize) -> ClampResult<'_> {
+    if input.len() <= max_chars {
+        return ClampResult {
+            text: input,
+            original_len: input.len(),
+        };
+    }
+    let end = match input.char_indices().nth(max_chars) {
+        Some((idx, _)) => idx,
+        None => input.len(),
+    };
+    ClampResult {
+        text: &input[..end],
+        original_len: input.len(),
+    }
+}
+
+/// Borrows a UTF-8 prefix of `input` containing at most `max_chars` Unicode
+/// scalar values, reserving `suffix_chars` scalars only when truncation is
+/// required.
+///
+/// Runs in a single pass visiting at most `max_chars + 1` Unicode scalar values
+/// (or in `O(1)` when `input.len() <= max_chars`) without scanning the
+/// discarded tail or allocating.
+///
+/// - When `input` has at most `max_chars` Unicode scalar values, returns all of
+///   `input` with [`ClampResult::was_truncated`] equal to `false` so the caller
+///   omits the suffix.
+/// - When `input` has more than `max_chars` Unicode scalar values, returns the
+///   longest prefix containing at most `max_chars.saturating_sub(suffix_chars)`
+///   Unicode scalar values with [`ClampResult::was_truncated`] equal to `true`.
+///
+/// If `suffix_chars > max_chars` and `input` exceeds `max_chars` scalars, the
+/// retained prefix is empty (`""`) without panicking; callers enforcing a hard
+/// total scalar ceiling should ensure `suffix_chars <= max_chars` or fall back
+/// when the suffix alone cannot fit.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::clamp_str_chars_for_suffix;
+///
+/// // Fits within 5 scalars: keep the whole string and omit "...".
+/// let fit = clamp_str_chars_for_suffix("aé€🦀z", 5, 3);
+/// assert_eq!(fit.text(), "aé€🦀z");
+/// assert!(!fit.was_truncated());
+///
+/// // Exceeds 4 scalars: reserve 3 scalars for "...", leaving 1 scalar.
+/// let cut = clamp_str_chars_for_suffix("aé€🦀z", 4, 3);
+/// assert_eq!(cut.text(), "a");
+/// assert!(cut.was_truncated());
+/// assert_eq!(cut.text().chars().count() + 3, 4);
+///
+/// // Does not panic when `suffix_chars > max_chars`.
+/// let tiny = clamp_str_chars_for_suffix("hello", 2, 5);
+/// assert_eq!(tiny.text(), "");
+/// assert!(tiny.was_truncated());
+/// ```
+#[must_use]
+#[inline]
+pub fn clamp_str_chars_for_suffix(
+    input: &str,
+    max_chars: usize,
+    suffix_chars: usize,
+) -> ClampResult<'_> {
+    if input.len() <= max_chars {
+        return ClampResult {
+            text: input,
+            original_len: input.len(),
+        };
+    }
+    let prefix_chars = max_chars.saturating_sub(suffix_chars);
+    let mut prefix_end = 0_usize;
+    for (seen, (idx, _)) in input.char_indices().enumerate() {
+        if seen == prefix_chars {
+            prefix_end = idx;
+        }
+        if seen == max_chars {
+            return ClampResult {
+                text: &input[..prefix_end],
+                original_len: input.len(),
+            };
+        }
+    }
+    ClampResult {
+        text: input,
+        original_len: input.len(),
     }
 }
 

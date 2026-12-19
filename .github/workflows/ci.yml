@@ -3,7 +3,7 @@ name: CI
 "on":
   push:
     branches: [main, develop]
-    tags: ["v*"]
+    tags: ["v*", "V*"]
   pull_request:
 
 concurrency:
@@ -47,17 +47,26 @@ jobs:
         run: |
           cargo +${{ matrix.rust }} check --lib --offline
           cargo +${{ matrix.rust }} check --lib --release --offline
+          cargo +${{ matrix.rust }} check --lib --offline --all-features
+          cargo +${{ matrix.rust }} check --lib --release --offline --all-features
       - name: Run tests and doctests
-        run: cargo +${{ matrix.rust }} test --offline --all-features
+        run: |
+          cargo +${{ matrix.rust }} test --offline --no-default-features
+          cargo +${{ matrix.rust }} test --offline --all-features
       - name: Test the diagnostic preview example
         run: cargo +${{ matrix.rust }} test --offline --example diagnostic_preview
       - name: Test the benchmark example
         run: cargo +${{ matrix.rust }} test --offline --example strfence_bench
       - name: Run release tests and examples
         run: |
+          cargo +${{ matrix.rust }} test --release --offline --no-default-features
           cargo +${{ matrix.rust }} test --release --offline --all-features
           cargo +${{ matrix.rust }} test --release --offline --example diagnostic_preview
           cargo +${{ matrix.rust }} test --release --offline --example strfence_bench
+      - name: Verify chunk output and record benchmark timings
+        run: |
+          rustc +${{ matrix.rust }} --version
+          cargo +${{ matrix.rust }} run --offline --release --example chunk_bench
       - name: Smoke-test the diagnostic preview command
         shell: bash
         run: |
@@ -177,6 +186,18 @@ jobs:
         run: |
           cargo +${{ matrix.rust }} test --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer
           cargo +${{ matrix.rust }} test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer
+      - name: Verify the Windows benchmark with LF inputs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:RUSTUP_TOOLCHAIN = 'stable'
+          $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o "$scratch/source.tar" HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar -xf "$scratch/source.tar" -C $scratch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -EB dev/benchmark_platform.py --mode windows --repo $scratch --jobs 2 --output "$scratch/results"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Test repository Python tools on macOS and Windows
         if: (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && matrix.rust == 'stable'
         shell: bash
@@ -204,23 +225,26 @@ jobs:
         shell: bash
         run: |
           metadata=$(cargo +1.85.0 metadata --offline --format-version 1 --no-deps)
-          if ! jq -e '.packages[0].publish == null' <<< "$metadata" > /dev/null; then
-            echo "Cargo registry publishing must be enabled for crates.io readiness (publish == null)."
+          if ! jq -e '.packages[0].publish == []' <<< "$metadata" > /dev/null; then
+            echo "Private releases require publish = false."
             exit 1
           fi
 
           package_name=$(jq -r '.packages[0] | "\(.name)-\(.version)"' <<< "$metadata")
           package_dir="$(jq -r '.target_directory' <<< "$metadata")/package"
           cargo +1.85.0 package --offline
+          python3 -EB dev/privacy.py --rev HEAD --archive "$package_dir/$package_name.crate"
           archive_paths=$(tar -tzf "$package_dir/$package_name.crate" | cut -d/ -f2-)
-          for path in README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/architecture.md \
-            src/lib.rs tests/clamp_utf8.rs examples/diagnostic_preview.rs; do
+          for path in README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/architecture.md docs/diagnostics.md \
+            src/lib.rs src/chunk.rs src/stream.rs src/json.rs src/cstr.rs src/hygiene.rs \
+            tests/clamp_utf8.rs tests/clamp_str_and_suffix.rs tests/chunks.rs tests/stream_chunks.rs tests/stream_utf8.rs tests/json_cstr_hygiene.rs \
+            examples/diagnostic_preview.rs; do
             if ! grep -Fxq "$path" <<< "$archive_paths"; then
               echo "Missing package file $path"
               exit 1
             fi
           done
-          if grep -E '^(dev/|docs/showcase\.md$|examples/strfence_bench\.rs$|CONTRIBUTING\.md$|SECURITY\.md$|CODE_OF_CONDUCT\.md$)' <<< "$archive_paths"; then
+          if grep -E '^(dev/|docs/showcase\.md$|examples/(strfence_bench\.rs$|chunk_bench\.rs$|support/)|\.idea/|target/|CONTRIBUTING\.md$|SECURITY\.md$|CODE_OF_CONDUCT\.md$)' <<< "$archive_paths"; then
             echo "The package includes repository-only files."
             exit 1
           fi
@@ -268,8 +292,10 @@ jobs:
 
           package_manifest="$package_root/Cargo.toml"
           cargo +1.85.0 test --offline --manifest-path "$package_manifest"
+          cargo +1.85.0 test --offline --all-features --manifest-path "$package_manifest"
           cargo +1.85.0 test --offline --manifest-path "$package_manifest" --example diagnostic_preview
           cargo +1.85.0 test --release --offline --manifest-path "$package_manifest"
+          cargo +1.85.0 test --release --offline --all-features --manifest-path "$package_manifest"
           cargo +1.85.0 test --release --offline --manifest-path "$package_manifest" --example diagnostic_preview
 
   lint:
@@ -334,7 +360,9 @@ jobs:
           if-no-files-found: error
       - name: Run pedantic Clippy (root and path-consumer)
         run: |
+          cargo +stable clippy --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic
           cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
+          cargo +stable clippy --release --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic
           cargo +stable clippy --release --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
           cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --all-targets -- -D warnings -D clippy::pedantic
       - name: Build API documentation

@@ -1,82 +1,138 @@
 # Contributing to Strfence
 
-Thank you for your interest in contributing to Strfence.
+Strfence helps Rust developers truncate UTF-8 text or split it into lossless
+chunks under a byte limit. Keep both operations easy to use on a complete
+input and on streams. The repository and its first official release,
+`V0.0.001`, are private until the owner opens the project to the public.
 
-## Core Design Principles
+## Design constraints
 
-- **Minimal core crate:** `src/lib.rs` must remain `#![no_std]`,
-  `#![forbid(unsafe_code)]`, zero-dependency, zero-allocation, and compatible
-  with MSRV `1.85` (Rust edition 2024).
-- **Exact UTF-8 error parity:** `clamp_utf8` must always validate the entire
-  input slice and return the exact `core::str::Utf8Error` produced by
-  `core::str::from_utf8`.
-- **Zero panic landing pads in release hot paths:** Optimized release builds of
-  `src/lib.rs` and `examples/diagnostic_preview.rs` should avoid bounds/panic
-  landing pads and preserve SIMD auto-vectorization in tail validation.
-- **No external network access in tests:** All Rust and Python test suites,
-  benchmarks, and showcase checks must run cleanly offline.
+- Support Rust 1.85 (edition 2024) and the latest stable compiler. Keep the
+  core dependency-free, `#![no_std]`, `#![forbid(unsafe_code)]` and free of
+  heap allocations. Document allocation in optional `std` readers.
+- Preserve the `clamp_*` aliases. Both `truncate_utf8` and `clamp_utf8` must
+  report the same errors as `core::str::from_utf8` on the entire input,
+  including invalid bytes after a truncation point.
+- Return borrowed chunks on scalar boundaries. Test reassembly, impossible
+  limits, split reads, early flushes and recovery after malformed input.
+  Keep stream memory bounded by the caller's buffer and fixed bookkeeping.
+- Measure speed changes on comparable inputs and keep the allocation tests
+  passing. Avoid adding panic paths to hot loops or inhibiting vectorization
+  of UTF-8 validation. The test suites and benchmarks must run offline.
 
-## Local Verification Workflow
+## Verify a change
 
-Before opening a pull request, run the full local verification suite from the
-repository root:
+Run these commands from the repository root with Rust 1.85.0, stable Rust
+with Clippy and rustfmt, Git and Python 3.11 or newer installed. CI runs
+stable on Linux, macOS and Windows, plus Rust 1.85.0 on Linux.
 
-### 1. Rust Core, MSRV (`1.85.0`), `#![no_std]`, Pedantic Clippy, and Docs
+### Rust
+
+The following commands work in POSIX shells and PowerShell 7. Use both
+debug and release builds because the UTF-8 validation paths differ.
 
 ```sh
-# Dual #![no_std] check (debug and release non-test paths)
-cargo +stable check --lib --offline
-cargo +stable check --lib --release --offline
-cargo +1.85.0 check --lib --offline
-cargo +1.85.0 check --lib --release --offline
+cargo +stable check --lib --offline --no-default-features
+cargo +stable check --lib --release --offline --no-default-features
+cargo +1.85.0 check --lib --offline --no-default-features
+cargo +1.85.0 check --lib --release --offline --no-default-features
 
-# Debug and release test suites
+cargo +stable test --offline --no-default-features
+cargo +stable test --release --offline --no-default-features
 cargo +stable test --offline --all-features
 cargo +stable test --release --offline --all-features
-cargo +stable test --offline --example diagnostic_preview
-cargo +stable test --release --offline --example diagnostic_preview
-cargo +stable test --offline --example strfence_bench
-cargo +stable test --release --offline --example strfence_bench
+cargo +stable test --offline --examples
+cargo +stable test --release --offline --examples
+cargo +1.85.0 test --offline --no-default-features
+cargo +1.85.0 test --release --offline --no-default-features
 cargo +1.85.0 test --offline --all-features
 cargo +1.85.0 test --release --offline --all-features
+cargo +1.85.0 test --offline --examples
+cargo +1.85.0 test --release --offline --examples
 
-# Separate path-consumer zero-allocation suite
-cargo +stable test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml
-cargo +1.85.0 test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml
+cargo +stable test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer
+cargo +1.85.0 test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer
 
-# Formatting, pedantic Clippy, rustdoc, and offline packaging
 cargo +stable fmt --all --check
 cargo +stable fmt --manifest-path dev/path-consumer/Cargo.toml --check
+cargo +stable clippy --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic
 cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
-cargo +stable clippy --offline --manifest-path dev/path-consumer/Cargo.toml --all-targets -- -D warnings -D clippy::pedantic
-RUSTDOCFLAGS="-D warnings" cargo +stable doc --offline --no-deps --all-features
-cargo +1.85.0 package --offline
+cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --all-targets -- -D warnings -D clippy::pedantic
 ```
 
-### 2. Python Tooling Suite and Deterministic Showcase (Python 3.11+)
+### Documentation, Python tests and repeatability
+
+Run the showcase in two fresh directories. The results should match byte
+for byte. Use the [developer guide](dev/README.md) for platform benchmarks.
+
+In a POSIX shell, run the following commands.
 
 ```sh
-# Full Python test suite (use --ci-platform-strict on macOS/Windows)
-python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 4
-
-# 2-run deterministic showcase repeatability check
-python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_showcase.py --output /tmp/strfence-sc1
-python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_showcase.py --output /tmp/strfence-sc2
-diff -ru /tmp/strfence-sc1 /tmp/strfence-sc2
+RUSTDOCFLAGS="-D warnings" cargo +stable doc --offline --no-deps --all-features
+python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 4 --ci-platform-strict
+scratch=$(mktemp -d)
+python3 -EB dev/run_showcase.py --output "$scratch/one"
+python3 -EB dev/run_showcase.py --output "$scratch/two"
+diff -ru "$scratch/one" "$scratch/two"
 ```
 
-## Pull Request Guidelines
+On Windows, open PowerShell 7 with Python 3.11+ on `PATH`. If using the
+Python launcher, replace `python` with `py -3`. A successful comparison is
+silent.
 
-- Target `develop` for feature and maintenance pull requests (releases merge
-  from `develop` to `main`).
-- Keep pull requests focused and include regression tests covering edge cases
-  (empty inputs, multi-byte boundaries, invalid UTF-8 at/beyond caps, and
-  platform-specific behavior where relevant).
-- Update `README.md`, `docs/architecture.md`, and `CHANGELOG.md` whenever
-  public contracts, CLI flags, or verification workflows change.
+```powershell
+$previousFlags = $env:RUSTDOCFLAGS
+try {
+    $env:RUSTDOCFLAGS = '-D warnings'
+    cargo +stable doc --offline --no-deps --all-features
+    if ($LASTEXITCODE) { throw 'Documentation failed' }
+} finally {
+    $env:RUSTDOCFLAGS = $previousFlags
+}
+python -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 4 --ci-platform-strict
+if ($LASTEXITCODE) { throw 'Python tests failed' }
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+foreach ($run in 'one', 'two') {
+    python -EB dev/run_showcase.py --output "$scratch/$run"
+    if ($LASTEXITCODE) { throw "Showcase run $run failed" }
+}
+function Get-ShowcaseHashes($directory) {
+    Get-ChildItem -LiteralPath $directory -Recurse -File -Force | ForEach-Object {
+        $relative = [IO.Path]::GetRelativePath($directory, $_.FullName)
+        $hash = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256
+        "$relative $($hash.Hash)"
+    }
+}
+if (Compare-Object (Get-ShowcaseHashes "$scratch/one") (Get-ShowcaseHashes "$scratch/two") -CaseSensitive) {
+    throw 'Showcase outputs differ'
+}
+```
+
+### Private release checks
+
+Run `python3 -EB dev/privacy.py` before pushing. Resolve confirmed leaks and
+review warnings. Keep local settings, machine paths and raw benchmark output
+out of commits. Report sensitive concerns privately to the repository owner
+as described in [SECURITY.md](SECURITY.md).
+
+From a clean candidate commit, check the Git tree, Cargo package and source
+archive. Use `python` in place of `python3` on Windows.
+
+```sh
+cargo +1.85.0 package --offline
+git archive --format=zip -o target/strfence-source.zip HEAD
+python3 -EB dev/privacy.py --rev HEAD --archive target/package/strfence-0.0.1.crate --archive target/strfence-source.zip
+```
+
+Target `develop` with focused changes and regression tests. Update the
+[README](README.md), [architecture guide](docs/architecture.md) and
+[changelog](CHANGELOG.md) when behavior or verification changes. Integrate
+verified releases through `develop` into `main`. For the private release,
+use GitHub tag `V0.0.001` and Cargo version `0.0.1` with `publish = false`.
+Preserve the historical `v0.1.0` tag. Registry publication and public
+documentation hosting remain disabled.
 
 ## Licensing
 
-By contributing to Strfence, you agree that your contributions will be dual
-licensed under both the MIT License (`LICENSE-MIT`) and the Apache License,
-Version 2.0 (`LICENSE-APACHE`).
+Contributions are dual licensed under the [MIT License](LICENSE-MIT) and
+the [Apache License, Version 2.0](LICENSE-APACHE).

@@ -1,9 +1,12 @@
 ---
 name: Bug report
-about: Report a bug in strfence, diagnostic_preview, or dev/ tooling
+about: Report an issue with truncation, chunking, streaming or tooling
 title: "[bug] "
 labels: bug
 ---
+
+Contact the repository owner privately for security or sensitive concerns.
+Use synthetic examples and remove personal paths and credentials.
 
 ## Summary
 
@@ -11,7 +14,7 @@ A clear and concise description of the bug.
 
 ## Reproduction
 
-Minimal input bytes, CLI invocation, or Rust snippet to reproduce the issue:
+Give the byte limit, input bytes, read boundaries and any flush calls. Include a minimal Rust example or CLI command.
 
 ```rust
 // Minimal reproduction

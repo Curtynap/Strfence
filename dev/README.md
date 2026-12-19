@@ -1,39 +1,123 @@
-# Strfence `dev/` Tooling Inventory
+# Strfence developer tools
 
-This directory holds repository-only developer tools, benchmarks, verification
-harnesses, Python test suites, and the separate `path-consumer` Cargo fixture.
-None of `dev/` is included in the published `strfence` crate package.
+Use these tools to check UTF-8 truncation, lossless chunking and optional
+diagnostic workflows. Run commands from the repository root. The private
+`V0.0.001` release uses Cargo version `0.0.1`. The Cargo package excludes
+`dev/`. The Git source archive includes this directory.
+
+See [contributing](../CONTRIBUTING.md) for the Rust 1.85 and stable test
+matrix, PowerShell commands, repeatability checks and release checks.
+Report security and conduct concerns privately to the repository owner.
+
+## Privacy checks
+
+Run `python3 -EB dev/privacy.py` before pushing. Review warnings and fix any
+confirmed leaks. The checker examines paths and contents, including untracked
+source files. Scan the committed tree with `--rev HEAD` and add
+`--archive PATH` for each source archive or Cargo package. Keep raw timing
+results, diagnostics, build paths and machine identifiers outside the
+repository. Share only reviewed summaries.
+
+## Benchmarks
+
+Measure truncation, complete chunking and time to first live output on
+stable Rust. Record the compiler version, inputs, median and 95th percentile
+latency, throughput and allocation counts. The locked consumer tests enforce
+zero allocations in the core.
+
+```sh
+rustc +stable -vV
+cargo +stable run --release --offline --example chunk_bench
+cargo +stable test --release --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer
+```
+
+For comparisons against the existing 57 `clamp_utf8` cases, use the original
+harness with a fresh output directory. Its `--help` describes the separate
+CLI and paired comparison modes.
+
+```sh
+scratch=$(mktemp -d)
+RUSTUP_TOOLCHAIN=stable python3 -EB dev/benchmark_strfence.py --only clamp --output "$scratch/clamp"
+```
+
+### Platform benchmark and Windows instructions
+
+`benchmark_platform.py` times a compiler error and its repair in a scratch
+copy of the path consumer. Before timing, it checks that Cargo and rustc in
+the build directory match the recorded versions. Pin the same installed
+toolchain for the entire run. Compare timings using the same platform,
+compiler, worker count and source hashes.
+
+The platform benchmark requires LF endings for its inputs only. These are
+the root manifest, README, Rust files under `src/`, and the path consumer's
+manifest, lockfile and `src/main.rs`. Other files retain normal Git settings.
+On macOS or Linux with LF inputs, use a temporary output directory.
+
+```sh
+scratch=$(mktemp -d)
+RUSTUP_TOOLCHAIN=stable python3 -EB dev/benchmark_platform.py --jobs 2 --output "$scratch/results"
+```
+
+For Windows, use a native Python interpreter and Rust toolchain with
+PowerShell 7. This example benchmarks the committed revision in a temporary
+directory with LF inputs, even when the working tree uses CRLF. To test
+local edits with LF, pass `--repo .` instead of `--repo $scratch`.
+
+```powershell
+$scratch = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o "$scratch/source.tar" HEAD
+if ($LASTEXITCODE) { throw 'Source archive failed' }
+tar -xf "$scratch/source.tar" -C $scratch
+if ($LASTEXITCODE) { throw 'Source extraction failed' }
+$previousToolchain = $env:RUSTUP_TOOLCHAIN
+try {
+    $env:RUSTUP_TOOLCHAIN = 'stable'
+    python -EB dev/benchmark_platform.py --mode windows --repo $scratch --jobs 2 --output "$scratch/results"
+    if ($LASTEXITCODE) { throw 'Platform benchmark failed' }
+} finally {
+    $env:RUSTUP_TOOLCHAIN = $previousToolchain
+}
+```
+
+Read `results/summary.json` in that temporary directory. A successful pair
+reports two verified repairs, one for a cold build and one for a warm build.
 
 ## Python Version Policy
 
-- **Python 3.9+:** Core standalone CLIs (`cargo_diagnostic.py`,
+- **Python 3.9+** supports the privacy check and standalone CLIs (`cargo_diagnostic.py`,
   `preview_captures.py`, `build_preview_captures.py`, `capture_clippy.py`,
   `clippy_json.py`, `verify_benchmark_archive.py`,
   `diagnostic-preview-trial.py`, `step-summary-trial.py`) and offline
   benchmark/qualification harnesses (`benchmark_strfence.py`,
   `benchmark_platform.py`, `qualify_grouped_previews.py`).
-- **Python 3.11+ (stdlib `tomllib`):** Manifest compatibility parsing
+- **Python 3.11+** with the standard library's `tomllib` supports manifest compatibility parsing
   (`cargo_compatibility.py`), deterministic showcase (`run_showcase.py`), and
-  zero-skip CI test runs (`run_tests.py --ci-jobs`).
+  CI test runs (`run_tests.py --ci-jobs`).
 
 ## Importing Helpers with `PYTHONPATH=dev`
 
 To import modules from this directory in Python scripts or interactive
 sessions without installing a wheel, run with `PYTHONPATH=dev` from the
-repository root:
+repository root.
 
 ```sh
 PYTHONPATH=dev python3 -c "from cargo_diagnostic import select_diagnostic; print(select_diagnostic)"
 ```
 
-## File Inventory (31 Tooling, Test, and Fixture Files)
+PowerShell 7 users can load the same module for a single command without
+changing the session's environment.
 
-Excluding this `dev/README.md` index, `dev/` contains 31 files:
+```powershell
+python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import select_diagnostic; print(select_diagnostic)"
+```
 
-### Supported CLIs and Libraries (8)
+## File inventory
+
+### Supported CLIs and libraries
 
 | File | Purpose |
 | --- | --- |
+| `dev/privacy.py` | Check source trees and release archives for internal references and personal details. |
 | `dev/cargo_diagnostic.py` | Select the first usable rendered compiler error from Cargo JSON stdout, with optional `--triage-stderr` fallback for lockfile and local-dependency errors. |
 | `dev/preview_captures.py` | Group selector and preview runner for multiple saved captures (`--max-bytes`, `--capture-max-bytes`, `--triage-stderr`, `--batch-preview`). |
 | `dev/build_preview_captures.py` | Build `examples/diagnostic_preview.rs` via Cargo JSON artifact receipts and delegate directly to `preview_captures.py`. |
@@ -43,7 +127,7 @@ Excluding this `dev/README.md` index, `dev/` contains 31 files:
 | `dev/diagnostic-preview-trial.py` | Offline Cargo diagnostic trial measuring real compiler diagnostics and lockfile fallback behavior. |
 | `dev/step-summary-trial.py` | Compare fixed-cap and destination-aware Markdown step-summary policies using `diagnostic_preview` (`--batch` / `--batch-size-bound`). |
 
-### Benchmark, Qualification, Showcase, and Archive Verifier (5)
+### Benchmarks, qualification, showcase and archive verification
 
 | File | Purpose |
 | --- | --- |
@@ -53,7 +137,7 @@ Excluding this `dev/README.md` index, `dev/` contains 31 files:
 | `dev/run_showcase.py` | Deterministic 4-stage offline capability showcase producing byte-for-byte repeatable artifacts, checksums, and a sealed `.tar.gz` archive. |
 | `dev/verify_benchmark_archive.py` | Stream-oriented verifier for `ledger.json`-first `.tar.gz` archives pinned by an external SHA-256 digest. |
 
-### Test Runner and Unit / Integration Tests (14)
+### Test runner, unit and integration tests
 
 | File | Purpose |
 | --- | --- |
@@ -66,17 +150,18 @@ Excluding this `dev/README.md` index, `dev/` contains 31 files:
 | `dev/test_cargo_diagnostic.py` | Tests for `cargo_diagnostic.py` selection and stderr dependency-resolution triage. |
 | `dev/test_clippy_json.py` | Tests for `clippy_json.py` strict duplicate-key rejection. |
 | `dev/test_preview_captures.py` | Tests for `preview_captures.py` grouped preview, per-capture caps, and batch fallback. |
+| `dev/test_privacy.py` | Synthetic checks for private content, filenames, archive members and sanitized reports. |
 | `dev/test_qualify_grouped_previews.py` | Tests for `qualify_grouped_previews.py` qualification and `--rehearse`. |
 | `dev/test_showcase.py` | Tests for `run_showcase.py` fail-closed guards, 2-run byte-for-byte repeatability, and `--renderer`. |
 | `dev/test_step_summary_trial.py` | Tests for `step-summary-trial.py` budget reservation and export modes. |
-| `dev/test_verification_entrypoints.py` | Verification entrypoint, CI workflow, `.crate` link-integrity, and OSS hygiene leak-guard tests. |
+| `dev/test_verification_entrypoints.py` | Verification commands, CI workflow, package link integrity and repository privacy checks. |
 | `dev/test_verify_benchmark_archive.py` | Tests for `verify_benchmark_archive.py` receipt validation, header memory release, and tamper rejection. |
 
-### Separate Path-Consumer Cargo Fixture (4)
+### Separate path-consumer Cargo fixture
 
 | File | Purpose |
 | --- | --- |
 | `dev/path-consumer/Cargo.toml` | Separate Cargo package consuming `strfence = { path = "../.." }`. |
 | `dev/path-consumer/Cargo.lock` | Locked dependency graph for offline `--locked` verification. |
 | `dev/path-consumer/src/main.rs` | Minimal `#![forbid(unsafe_code)]` binary using `strfence::clamp_utf8`. |
-| `dev/path-consumer/tests/clamp_allocations.rs` | Live global-allocator test proving zero heap allocations across valid and malformed inputs up to 1 MiB. |
+| `dev/path-consumer/tests/clamp_allocations.rs` | Counts allocation requests during core operations on valid and malformed inputs, including 1 MiB cases. |

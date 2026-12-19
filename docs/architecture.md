@@ -1,25 +1,47 @@
-# Strfence Architecture
+# How Strfence handles byte limits
 
-## Supported v0.1 contract
+The crate exposes two operations on UTF-8. Truncation returns the longest
+prefix that fits. Chunking preserves the entire input by taking successive
+prefixes. Both use Unicode scalar boundaries and preserve the original bytes.
+The core is dependency-free, uses `#![no_std]` and forbids unsafe code. The
+minimum Rust version is 1.85 (edition 2024).
 
-Strfence is a `#![no_std]`, `#![forbid(unsafe_code)]`, dependency-free Rust
-library for developer tools that receive a complete text field as bytes and
-need a preview within a downstream byte budget. It uses Rust edition 2024 and
-requires Rust 1.85 or later.
+## Complete input
 
-```rust
-pub fn clamp_utf8(
-    input: &[u8],
-    max_bytes: usize,
-) -> Result<ClampResult<'_>, core::str::Utf8Error>;
-```
+| Operation | String | Byte slice | Successful result |
+| --- | --- | --- | --- |
+| Truncate | `truncate_str` | `truncate_utf8` | `ClampResult` with a borrowed prefix and original byte count |
+| Chunk | `chunk_str` | `chunk_utf8` | `Chunks` iterator over borrowed slices |
+
+Both chunk constructors reject zero first. For raw bytes, `chunk_utf8`
+then uses `core::str::from_utf8` once, preserving the input-relative error.
+With a limit below four, the constructors scan the characters before
+returning the iterator. A character that cannot fit produces
+`ChunkError::CharacterTooWide` with the byte offset, required width and
+limit. With four or more bytes every scalar fits, so constructing a
+`Chunks` iterator from a string takes constant time.
+
+The iterator keeps a slice of the remaining input and the limit. Each
+`next()` uses `floor_char_boundary` to choose the largest prefix that fits,
+then advances by exactly the number of bytes it returned. Preflight
+guarantees progress. No copies or allocations are needed. With `café!`
+and a four-byte budget, the first slice ends at byte 3 and the next slice
+starts at that same offset. Empty input yields no chunks.
+
+## Truncation and validation
+
+`clamp_str` and `clamp_utf8` are aliases of `truncate_str` and
+`truncate_utf8`. For an already valid string, computing a cutoff takes
+constant time. Starting at the requested offset or the end of the string,
+`floor_char_boundary` backs up at most three bytes. Raw bytes also require
+whole-input validation.
 
 - Validate the full slice as strict UTF-8, including bytes beyond the cap and
   input passed with a zero cap. Full-slice caps delegate directly to
   `core::str::from_utf8`; in optimized and test builds (`not(debug_assertions)`
   or `test`), truncating caps validate the retained prefix with
   `core::str::from_utf8` and validate the discarded tail with a safe,
-  zero-panic-pad auto-vectorizable UTF-8 pass with 2 KiB early-error
+  vectorizable UTF-8 pass with 2 KiB early-error
   checkpoints. For large truncating slices (`>= 64 KiB` with a non-empty
   retained prefix up to `4 KiB`), the retained prefix is validated first so
   early malformed UTF-8 exits immediately without scanning the discarded tail.
@@ -34,16 +56,76 @@ pub fn clamp_utf8(
   at a Unicode scalar boundary. A zero cap returns empty text. A cap at least
   as large as the input length retains all of the text.
 - The result borrows the original bytes, derives `Clone`, `Copy`, `Debug`,
-  `PartialEq`, `Eq`, and `Hash`, and exposes `const fn` accessors `text()`,
-  `original_len()`, and `was_truncated()`. The call uses safe Rust and requires
-  no heap allocation, payload copying, or input padding.
+  `PartialEq`, `Eq`, and `Hash`, implements `AsRef<str>`, `AsRef<[u8]>`, and
+  `core::fmt::Display`, and exposes `const fn` accessors `text()`,
+  `original_len()`, `was_truncated()`, and `dropped_bytes()`. The call uses safe
+  Rust and requires no heap allocation, payload copying, or input padding.
 - Preserve the bytes of all retained scalars, including control and
-  bidirectional characters. The prefix may split a grapheme cluster.
+  bidirectional characters. The prefix may split a grapheme cluster. Callers
+  needing explicit checks for Trojan Source bidirectional controls
+  (`CVE-2021-42574`) or terminal control characters can opt into
+  `strfence::hygiene`.
+- `clamp_str_for_suffix` and `clamp_utf8_for_suffix` reserve `suffix_bytes` only
+  when truncation occurs; and `clamp_str_chars` / `clamp_str_chars_for_suffix`
+  bound Unicode scalar count in a single pass.
+- For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
+  tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
+  `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
+  escaped output directly into `core::fmt::Write` or `&mut [u8]`.
+- For C-FFI diagnostic buffers, `strfence::cstr` provides both NUL-fenced
+  truncation (`clamp_str_until_nul`, `clamp_utf8_until_nul`,
+  `write_cstr_prefix`) and `\0`-to-U+FFFD sanitization within a strict byte cap
+  (`clamp_str_nul_sanitized`, `clamp_utf8_nul_sanitized`, `write_nul_sanitized`,
+  `write_nul_sanitized_fmt`).
+
+## Live streams
+
+`stream::StreamChunker` uses a caller-supplied buffer of at least four
+bytes and a fixed amount of state. It validates at most a chunk at a time.
+Up to three bytes of a split scalar wait for the next push. The callback
+borrows the output only during delivery, so a caller can reuse the same
+buffer for an arbitrarily long sequence of chunks within the `u64` byte
+counter. A push that would overflow the counter fails before processing.
+
+A full chunk is delivered immediately. If the next complete character
+would exceed the cap, the pending chunk is delivered first. A flush
+delivers only complete text and retains any partial scalar. Successful
+completion emits the last nonempty chunk and closes the stream.
+
+Errors are permanent. After invalid input or an incomplete ending,
+`recover()` can take the valid pending text once. For a four-byte cap
+and `b"abcdefghij\xff"`, the callback receives `abcd` and `efgh` before
+the error at offset 10. Recovery returns `ij`. A caller that needs to
+reject the entire input before emitting anything should use `chunk_utf8`
+on the complete byte slice instead.
+
+### Validation, single previews and readers
+
+- **`Utf8StreamValidator`** maintains a 3-byte carry buffer and a `u64` byte
+  offset, validates complete chunk interiors using Strfence's SIMD-accelerated
+  tail validator, fails fast as soon as an ill-formed byte sequence becomes
+  provable (including immediately-invalid prefixes such as `0xE0 0x80` or
+  `0xED 0xA0` at chunk boundaries), latches errors fail-closed, and reports the
+  exact `StreamUtf8Error` (`valid_up_to: u64`, `error_len: Option<u8>`) matching
+  `core::str::from_utf8` on the concatenated stream.
+- **`StreamClamper<'buf>`** borrows a caller-supplied `&'buf mut [u8]` prefix
+  buffer, copies only the leading bytes that fit plus a single `first_dropped_byte`
+  sentinel, and backs off at most 3 bytes on `finish()` to guarantee a valid
+  scalar boundary in `O(prefix_buf.len())` memory with zero heap allocation.
+- **`clamp_reader` and `read_utf8_stream`** (behind the opt-in `std` Cargo
+  feature, off by default) wrap `std::io::Read` in 8 KiB stack chunks with
+  `Interrupted` retries, exact `max_input_bytes + 1` limit probing, fallible
+  lazy `try_reserve_exact` (falling back to exact-chunk reservation if geometric
+  doubling fails), and fail-fast per-chunk UTF-8 rejection. Callers that need
+  chunk-independent `InputLimitExceeded`-before-UTF-8 precedence should enforce
+  their raw byte ceiling before validating or drive `Utf8StreamValidator`
+  directly.
+
+## Byte budgets in applications
 
 The output cap limits the returned text before escaping or serialization.
 Worst-case validation time is linear in the input length, even with a small or
-zero cap. Callers select and retain the original diagnostic, enforce input
-size limits, and handle invalid or truncated text. They own escaping for the
+zero cap. Callers choose the input size limit and handle invalid or truncated text. They own escaping for the
 display and serialization for the destination.
 
 The cap is a value supplied on each call. An editor, CI step, or separate
@@ -52,6 +134,11 @@ constraints. The clamp applies that byte budget to the borrowed text. A hard
 budget in bits converts to whole bytes by rounding down before calling.
 Operational budgets such as peak RSS and edit-response p95 belong to the
 consumer's benchmark configuration.
+
+## Example application
+
+See the [compiler diagnostic guide](diagnostics.md) for runnable commands.
+The Rust example ships with the crate. The Python helpers require a checkout.
 
 The grouped Cargo preview command accepts a default cap and optional
 `--capture-max-bytes CAPTURE BYTES` bindings. An editor or policy program can
@@ -279,6 +366,21 @@ unexpected skip, expected failure, missing pass, worker loss, or fixture error
 fails the step. For local development, `python3 -EB dev/run_tests.py` remains
 serial and permits platform skips when at least one test passes and none fail.
 
+### Performance and privacy
+
+`cargo run --offline --release --example chunk_bench` measures truncation,
+complete chunk iteration, first live output, the full stream and error
+paths. A first-output sample feeds just enough bytes to trigger the first
+callback. Each reported latency is a percentile of 31 batch means. Throughput
+for borrowed slices counts input bytes covered by iteration. It does not
+measure copying, downstream processing or network transfer. Timing varies by
+machine. Allocation checks fail on any heap request during measurement.
+
+The package manifest disables registry publishing. Before distribution,
+`dev/privacy.py` checks local paths and contents, committed Git objects and
+members inside release archives. Known leaks block release. Review warnings
+without copying sensitive values into logs.
+
 The offline in-repo benchmark harness (`examples/strfence_bench.rs` and
 `dev/benchmark_strfence.py`, covered by `dev/test_benchmark_strfence.py`)
 measures `clamp_utf8` latency and throughput across 57 cases (39 valid + 18
@@ -297,16 +399,3 @@ binary/rlib size telemetry (`--rlib-a`/`--rlib-b`,
 `--measure-compile-repo-a`/`--measure-compile-repo-b`), writing structured JSON
 and Markdown summaries to a caller-specified `--output` directory outside the
 checkout.
-
-## Criteria for revisiting streaming
-
-Start with a diagnostic workload that has a defined memory or latency budget.
-Measure a representative mix of field sizes and encodings, using the same
-validation, preview cap, and output formatting in each implementation. If the
-workload exceeds its budget, profile the consumer to see whether the time or
-memory goes to input buffering, UTF-8 validation, or the output path.
-
-Consider bounded sequential streaming if retaining complete fields still
-prevents the consumer from meeting its budget after simpler buffering changes.
-Before prototyping, specify one record format, input and memory limits,
-malformed-record behavior, and a measurable acceptance target.

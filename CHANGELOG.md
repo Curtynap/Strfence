@@ -1,31 +1,32 @@
 # Changelog
 
-All notable changes to Strfence are documented in this file.
+## V0.0.001 · 2026-12-19
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and Strfence adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+First official private GitHub release. The Cargo package version is `0.0.1`.
+Registry publishing is disabled.
 
-## [0.1.0] - 2026-12-05
+### UTF-8 byte limits
 
-### Added
+- `truncate_str` and `truncate_utf8` borrow the longest prefix that fits and
+  report omitted bytes. The original `clamp_str` and `clamp_utf8` names are aliases.
+- `chunk_str` and `chunk_utf8` return lossless borrowed slices. They reject
+  zero limits and report an oversized character before returning any chunks.
+- `stream::StreamChunker` accepts fragmented input in a caller-provided
+  buffer of four bytes or more. It supports explicit flushing, byte offsets
+  for errors and one-time recovery of valid pending text.
 
-- Core `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency, zero-allocation
-  UTF-8 clamping library (`strfence::clamp_utf8` and `strfence::ClampResult`)
-  supporting Rust 1.85+ (edition 2024).
-- Full-slice strict UTF-8 validation with exact `core::str::Utf8Error` parity,
-  scalar-boundary prefix truncation, `const fn` accessors (`text()`,
-  `original_len()`, `was_truncated()`), and `Clone`/`Copy`/`Debug`/`PartialEq`/`Eq`/`Hash`
-  derives on `ClampResult`.
-- Safe, zero-panic-pad auto-vectorizable tail UTF-8 validation with 2 KiB
-  early-error checkpoints and prefix-first early exit for large truncating
-  slices (`>= 64 KiB` with retained prefix `<= 4 KiB`).
-- Packaged `examples/diagnostic_preview.rs` CLI example supporting single-field
-  rendering (`--max-bytes`), `-h`/`--help`, and binary framed `--batch` /
-  `--batch-size-bound` modes with a 1 MiB admission ceiling.
-- Offline microbenchmark and CLI benchmark harness (`examples/strfence_bench.rs`
-  and `dev/benchmark_strfence.py`), Cargo/Clippy/MSRV/archive developer tooling
-  (`dev/`), deterministic 4-stage offline showcase (`dev/run_showcase.py`), and
-  cross-platform CI across Linux (`stable` and MSRV `1.85.0`), macOS, and
-  Windows.
+### Additional tools
 
-[0.1.0]: https://github.com/Curtynap/Strfence/releases/tag/v0.1.0
+- The stream module also supports incremental validation, bounded previews
+  and optional allocating `std` readers.
+- Helpers cover suffix reservations, scalar counts, JSON escaping, C string
+  buffers and display-control inspection.
+- The [compiler diagnostic example](docs/diagnostics.md) demonstrates
+  truncation in a command-line tool.
+
+### Verification
+
+- Test the dependency-free `no_std` core with Rust 1.85 and latest stable.
+- Check heap allocations and measure throughput and latency, including
+  time to the first live chunk. Verify benchmark inputs and compiler selection.
+- Scan source, filenames and release packages for sensitive references.

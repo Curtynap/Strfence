@@ -1,24 +1,11 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+The supported private release is `V0.0.001` (Cargo version `0.0.1`).
 
-| Version | Supported |
-| --- | --- |
-| `0.1.x` | Yes |
+Contact the repository owner privately through an established channel.
+Keep security reports, sensitive input and personal details out of issues,
+pull requests and CI logs.
 
-## Reporting a Vulnerability
-
-Please do **not** report security vulnerabilities through public GitHub issues.
-
-Instead, report potential vulnerabilities privately through
-[GitHub Security Advisories](https://github.com/Curtynap/Strfence/security/advisories/new)
-on the `Curtynap/Strfence` repository.
-
-When submitting a report, please include:
-
-- A description of the vulnerability and its potential impact.
-- Minimal reproduction steps or a proof-of-concept input/test case.
-- Affected crate version, Rust toolchain version, and operating system.
-
-Maintainers will acknowledge receipt of your report, investigate the issue, and
-coordinate a fix and disclosure timeline with you through the advisory thread.
+Include the affected revision, toolchain, platform, expected behavior and
+impact. Use a small synthetic input to reproduce the problem when possible.
+The owner will coordinate investigation, fixes and disclosure with you privately.

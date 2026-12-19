@@ -180,3 +180,226 @@ fn clamping_multibyte_and_one_mib_inputs_makes_no_allocation_request() {
         );
     }
 }
+
+#[test]
+fn specialized_no_std_apis_make_no_allocation_request() {
+    let text = "error: café \"quote\" \x1b[31m \0 日本語 🦀 \u{202e}tail";
+    let bytes = text.as_bytes();
+    let mut stream_buf = [0_u8; 32];
+    let mut json_buf = [0_u8; 64];
+    let mut c_buf = [0_u8; 32];
+    let mut san_buf = [0_u8; 32];
+
+    let (boundary, allocated) =
+        observe(|| strfence::floor_char_boundary(black_box(text), black_box(10)));
+    assert!(!allocated);
+    assert!(text.is_char_boundary(boundary));
+
+    let (r_str, allocated) = observe(|| strfence::clamp_str(black_box(text), black_box(16)));
+    assert!(!allocated);
+    assert!(r_str.was_truncated());
+
+    let (r_suf, allocated) =
+        observe(|| strfence::clamp_str_for_suffix(black_box(text), black_box(20), black_box(3)));
+    assert!(!allocated);
+    assert!(r_suf.was_truncated());
+
+    let (utf8_suffix_res, allocated) =
+        observe(|| strfence::clamp_utf8_for_suffix(black_box(bytes), black_box(20), black_box(3)));
+    assert!(!allocated);
+    assert_eq!(utf8_suffix_res.unwrap(), r_suf);
+
+    let (r_chars, allocated) =
+        observe(|| strfence::clamp_str_chars(black_box(text), black_box(12)));
+    assert!(!allocated);
+    assert_eq!(r_chars.text().chars().count(), 12);
+
+    let (stream_total, allocated) = observe(|| {
+        let mut v = strfence::stream::Utf8StreamValidator::new();
+        for chunk in black_box(bytes).chunks(3) {
+            v.push(chunk).unwrap();
+        }
+        v.finish().unwrap()
+    });
+    assert!(!allocated);
+    assert_eq!(stream_total, bytes.len() as u64);
+
+    let (stream_len, allocated) = observe(|| {
+        let mut clamper = strfence::stream::StreamClamper::new(black_box(&mut stream_buf));
+        for chunk in black_box(bytes).chunks(5) {
+            clamper.push(chunk).unwrap();
+        }
+        let res = clamper.finish().unwrap();
+        (res.text().len(), res.original_len())
+    });
+    assert!(!allocated);
+    assert_eq!(stream_len.1, bytes.len() as u64);
+    assert!(stream_len.0 <= 32);
+
+    let (json_plan, allocated) = observe(|| {
+        strfence::json::clamp_str_json_escaped_for_suffix(
+            black_box(text),
+            black_box(24),
+            black_box(3),
+        )
+    });
+    assert!(!allocated);
+    assert!(json_plan.escaped_len() + 3 <= 24);
+
+    let (json_utf8_res, allocated) =
+        observe(|| strfence::json::clamp_utf8_json_escaped(black_box(bytes), black_box(24)));
+    assert!(!allocated);
+    assert!(json_utf8_res.unwrap().escaped_len() <= 24);
+
+    let (json_w, allocated) = observe(|| {
+        strfence::json::write_json_escaped_into(black_box(&mut json_buf), black_box(text))
+    });
+    assert!(!allocated);
+    assert!(json_w.written_bytes() <= json_buf.len());
+
+    let (c_res, allocated) =
+        observe(|| strfence::cstr::clamp_utf8_until_nul(black_box(bytes), black_box(64)));
+    assert!(!allocated);
+    assert!(!c_res.unwrap().text().contains('\0'));
+
+    let (c_w, allocated) =
+        observe(|| strfence::cstr::write_cstr_prefix(black_box(&mut c_buf), black_box(text)));
+    assert!(!allocated);
+    assert!(c_w.nul_terminated());
+
+    let (san_plan, allocated) = observe(|| {
+        strfence::cstr::clamp_utf8_nul_sanitized_for_suffix(
+            black_box(bytes),
+            black_box(32),
+            black_box(3),
+        )
+    });
+    assert!(!allocated);
+    assert!(san_plan.unwrap().sanitized_len() + 3 <= 32);
+
+    let (san_w, allocated) = observe(|| {
+        strfence::cstr::write_nul_sanitized(black_box(&mut san_buf), black_box(text), true)
+    });
+    assert!(!allocated);
+    assert!(san_w.nul_terminated());
+
+    let (bidi, allocated) = observe(|| strfence::hygiene::first_bidi_control(black_box(text)));
+    assert!(!allocated);
+    assert_eq!(bidi.map(|(_, ch)| ch), Some('\u{202e}'));
+
+    let (ctrl, allocated) =
+        observe(|| strfence::hygiene::first_unsafe_display_control(black_box(text)));
+    assert!(!allocated);
+    assert_eq!(ctrl.map(|(_, ch)| ch), Some('\x1b'));
+}
+
+#[test]
+fn char_suffix_and_line_spoofing_hygiene_apis_make_no_allocation_request() {
+    let text = "error: café \"quote\" \x1b[31m \0 日本語 🦀 \u{202e}tail";
+
+    let (fit, allocated) = observe(|| {
+        strfence::clamp_str_chars_for_suffix(black_box(text), black_box(1024), black_box(3))
+    });
+    assert!(!allocated);
+    assert!(!fit.was_truncated());
+    assert_eq!(fit.text(), text);
+
+    let (cut, allocated) = observe(|| {
+        strfence::clamp_str_chars_for_suffix(black_box(text), black_box(12), black_box(3))
+    });
+    assert!(!allocated);
+    assert!(cut.was_truncated());
+    assert_eq!(cut.text().chars().count(), 9);
+
+    let (over, allocated) = observe(|| {
+        strfence::clamp_str_chars_for_suffix(black_box(text), black_box(2), black_box(5))
+    });
+    assert!(!allocated);
+    assert!(over.was_truncated());
+    assert_eq!(over.text(), "");
+
+    let spoofed = "café\u{2028}line\rFAKE";
+    let (line_sep, allocated) =
+        observe(|| strfence::hygiene::first_line_separator_control(black_box(spoofed)));
+    assert!(!allocated);
+    assert_eq!(line_sep, Some(("café".len(), '\u{2028}')));
+
+    let (has_line_sep, allocated) =
+        observe(|| strfence::hygiene::contains_line_separator_control(black_box(spoofed)));
+    assert!(!allocated);
+    assert!(has_line_sep);
+
+    let (bare_cr, allocated) = observe(|| strfence::hygiene::first_bare_cr(black_box(spoofed)));
+    assert!(!allocated);
+    assert_eq!(bare_cr, Some("café\u{2028}line".len()));
+
+    let (has_bare_cr, allocated) =
+        observe(|| strfence::hygiene::contains_bare_cr(black_box(spoofed)));
+    assert!(!allocated);
+    assert!(has_bare_cr);
+}
+
+#[test]
+fn truncation_and_chunking_borrow_or_use_fixed_storage() {
+    use strfence::stream::StreamChunker;
+
+    let text = "a🦀éλ中".repeat(100_000);
+    let input = black_box(text.as_str());
+    let mut buf = [0; 17];
+    let (count, allocated) = observe(|| {
+        let preview = strfence::truncate_str(input, 7);
+        assert_eq!(
+            preview,
+            strfence::truncate_utf8(input.as_bytes(), 7).unwrap()
+        );
+        assert_eq!(preview.text().as_ptr(), input.as_ptr());
+        let mut chunks = strfence::chunk_str(input, buf.len()).unwrap();
+        let mut raw = strfence::chunk_utf8(input.as_bytes(), buf.len()).unwrap();
+        let mut stream = StreamChunker::new(&mut buf).unwrap();
+        let mut count = 0;
+        let mut receive = |part: &str| {
+            let from_str = chunks.next().unwrap();
+            let from_bytes = raw.next().unwrap();
+            assert_eq!(part, from_str);
+            assert_eq!(part, from_bytes);
+            assert_eq!(from_str.as_ptr(), input[count..].as_ptr());
+            assert_eq!(from_bytes.as_ptr(), from_str.as_ptr());
+            count += part.len();
+        };
+        for read in input.as_bytes().chunks(113) {
+            stream.push(read, &mut receive).unwrap();
+        }
+        stream.finish(receive).unwrap();
+        assert_eq!(chunks.next(), None);
+        assert_eq!(raw.next(), None);
+        count
+    });
+    assert!(!allocated);
+    assert_eq!(count, text.len());
+}
+
+#[test]
+fn chunking_errors_flush_and_recovery_do_not_allocate() {
+    use strfence::stream::StreamChunker;
+
+    let ((), allocated) = observe(|| {
+        assert!(strfence::chunk_str(black_box("x🦀"), 3).is_err());
+        assert!(strfence::chunk_str(black_box(""), 0).is_err());
+        assert!(strfence::chunk_utf8(black_box(b"abc\xff"), 2).is_err());
+        assert!(StreamChunker::new(&mut [0; 3]).is_err());
+        let mut buf = [0; 4];
+        let mut stream = StreamChunker::new(&mut buf).unwrap();
+        stream
+            .push(black_box(b"ab\xc3"), |_| unreachable!())
+            .unwrap();
+        stream.flush(|part| assert_eq!(part, "ab")).unwrap();
+        assert!(
+            stream
+                .push(black_box(b"\xa9\xff"), |_| unreachable!())
+                .is_err()
+        );
+        assert_eq!(stream.recover(), Some("é"));
+        assert_eq!(stream.recover(), None);
+    });
+    assert!(!allocated);
+}

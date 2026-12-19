@@ -560,7 +560,11 @@ class VerificationEntrypointTests(unittest.TestCase):
                 self.assertIn(command, workflow)
 
         package_step = workflow.split("      - name: Verify and test the packaged crate\n")[1].split("\n  lint:\n")[0]
-        self.assertIn(".packages[0].publish == null", package_step)
+        self.assertIn('tags: ["v*", "V*"]', workflow)
+        self.assertIn("run --offline --release --example chunk_bench", workflow)
+        self.assertIn("dev/benchmark_platform.py --mode windows", workflow)
+        self.assertIn(".packages[0].publish == []", package_step)
+        self.assertIn('dev/privacy.py --rev HEAD --archive "$package_dir/$package_name.crate"', package_step)
         self.assertIn("CHANGELOG.md", package_step)
         self.assertIn("cargo +1.85.0 test --release --offline --manifest-path \"$package_manifest\"", package_step)
         match = re.search(r"grep -E '([^']+)' <<< \"\$archive_paths\"", package_step)
@@ -570,6 +574,10 @@ class VerificationEntrypointTests(unittest.TestCase):
             "dev/run_tests.py",
             "docs/showcase.md",
             "examples/strfence_bench.rs",
+            "examples/chunk_bench.rs",
+            "examples/support/alloc.rs",
+            ".idea/settings.xml",
+            "target/release",
             "CONTRIBUTING.md",
             "SECURITY.md",
             "CODE_OF_CONDUCT.md",
@@ -582,12 +590,24 @@ class VerificationEntrypointTests(unittest.TestCase):
             "LICENSE-MIT",
             "LICENSE-APACHE",
             "docs/architecture.md",
+            "docs/diagnostics.md",
+            "src/chunk.rs",
+            "tests/chunks.rs",
+            "tests/stream_chunks.rs",
             "src/lib.rs",
+            "src/stream.rs",
+            "src/json.rs",
+            "src/cstr.rs",
+            "src/hygiene.rs",
             "tests/clamp_utf8.rs",
+            "tests/clamp_str_and_suffix.rs",
+            "tests/stream_utf8.rs",
+            "tests/json_cstr_hygiene.rs",
             "examples/diagnostic_preview.rs",
         ):
             with self.subTest(packaged=packaged):
                 self.assertNotRegex(packaged, excluded)
+                self.assertIn(packaged, package_step)
 
     def test_packaged_markdown_has_no_broken_relative_links_and_manifest_compat(self):
         import re
@@ -601,6 +621,7 @@ class VerificationEntrypointTests(unittest.TestCase):
         self.assertEqual(ev.status, "manifest", ev)
 
         manifest = tomllib.loads(manifest_bytes.decode("utf-8"))
+        self.assertIs(manifest["package"]["publish"], False)
         included = manifest["package"]["include"]
         packaged_files = set()
         for entry in included:
@@ -643,163 +664,10 @@ class VerificationEntrypointTests(unittest.TestCase):
                         broken.append(f"{rel}:{lineno} -> {target} (not in .crate include list)")
         self.assertEqual(broken, [], "Broken or unpackaged relative links:\n" + "\n".join(broken))
 
-    def test_oss_repository_has_no_private_term_leaks(self):
-        import hashlib
-        import re
+    def test_repository_privacy_includes_untracked_sources(self):
+        from privacy import main
 
-        # One-way salted SHA-256 digests of excluded internal/private terms plus
-        # generic email/home-path hygiene patterns so this guard embeds zero
-        # plaintext or reversibly encoded private identifiers in the public repo.
-        salt = b"strfence-oss-hygiene-v1\x00"
-        sentinel_digest = "4010cec396628a748b8181244801dbf0"
-        sentinel_prefix_digest = "3ebc7d61cdd7f286fe5a6e2cc10d5c62"
-        blocked_digests = frozenset({
-            "077ef07dbae657c99244ac289ca3f802",
-            "0d8b6483ec55372c3924fe43d4ec1367",
-            "150b45ec2715b0d0f88bcb9040974349",
-            "1782937b6e69768f3da068dbebdbfe65",
-            "1fa9166fc16f1843f488e7389e126efb",
-            "276fd9908fc6ae574f30a8a3e4f058fe",
-            "32de288936b8126e092b4b009b64e732",
-            "44499bbd57662617ac9730359363da42",
-            "4eb32ce91ed496c6d5715a90c0cdabd5",
-            "4eb52826b72da6f6d32ce5eae12cdc92",
-            "5580486d294d8fddc7e4368adfb963f9",
-            "56ffb84bed758c9cf7f94ba822b9803d",
-            "5893830100fe70dbeebe520e26b67266",
-            "5a597fa0e2d96d9994f9f0aea0351ef3",
-            "61edeb2c5e57e7be852ba2669ef66b3d",
-            "686637c3924025b3b6d1889e84e665c3",
-            "701a8868610d005b7e84279c9d75f7fd",
-            "72bc5116449f1be38fdcb4b362cd3c6e",
-            "7d087d535f4503a77452bc192a02f854",
-            "7e70eea0b6fdc17084a45ae290488916",
-            "81871f2638895e4bb623cadc035ffc7f",
-            "8833bdcb4a0f0150c1a3226487851627",
-            "915f780bba5dd739bc71248475137524",
-            "9c22c3a687dc735a8b7c759681503caa",
-            "9ff4820e899cb40226fa9e22c0d4410d",
-            "a7c941f3f0385d1b16a4ae0fd9cbc233",
-            "d09120455b2a96f04d6175e74e16ec87",
-            "d58f8f8a741a658304e47577b7a592f7",
-            "d7d31aaf67182f78f82dd49b7f38cb8e",
-            "dadf52f94994e84411583c7c4ec1aa3e",
-            "dee7a6b2e14b063b58e908809b3fa840",
-            "e27ab6c16eb47fdd39b61d17e8888674",
-            "e81bf00221f51e1f0942e1d3d533d6d9",
-            "fe6b2d9defb6ae3e0d86f5f4351ed843",
-            sentinel_digest,
-            sentinel_prefix_digest,
-        })
-        generic_patterns = (
-            re.compile(
-                r"\b[A-Za-z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook|icloud|protonmail|proton)(?:\.[A-Za-z]{2,})?\b",
-                re.IGNORECASE,
-            ),
-            re.compile(r"/[Uu]sers/", re.ASCII),
-            re.compile(r"\\[Uu]sers\\", re.ASCII),
-        )
-        ident_re = re.compile(r"[A-Za-z0-9_]+")
-        camel_re = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+")
-        hyphen_re = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+")
-        prefix_hyphen_re = re.compile(r"[a-z0-9]+-")
-        path_re = re.compile(r"/?[a-z0-9_.-]+(?:/[a-z0-9_.-]+)+")
-        word_re = re.compile(r"[a-z0-9_-]+")
-        digest_cache = {}
-
-        def is_blocked_candidate(candidate):
-            blocked = digest_cache.get(candidate)
-            if blocked is None:
-                digest = hashlib.sha256(salt + candidate.encode("utf-8")).hexdigest()[:32]
-                blocked = digest in blocked_digests
-                digest_cache[candidate] = blocked
-            return blocked
-
-        def line_has_leak(line):
-            for pat in generic_patterns:
-                if pat.search(line):
-                    return True
-            low = line.lower()
-            candidates = set()
-            for tok in ident_re.findall(line):
-                tok_low = tok.lower()
-                candidates.add(tok_low)
-                if "_" in tok_low:
-                    parts = [part for part in tok_low.split("_") if part]
-                    candidates.update(parts)
-                    for idx in range(len(parts) - 1):
-                        candidates.add(f"{parts[idx]}_{parts[idx + 1]}")
-                cparts = [part.lower() for part in camel_re.findall(tok)]
-                candidates.update(cparts)
-                for idx in range(len(cparts) - 1):
-                    first, second = cparts[idx], cparts[idx + 1]
-                    candidates.add(f"{first}{second}")
-                    candidates.add(f"{first}_{second}")
-                    candidates.add(f"{first}-{second}")
-                    candidates.add(f"{first} {second}")
-            candidates.update(prefix_hyphen_re.findall(low))
-            for h in hyphen_re.findall(low):
-                candidates.add(h)
-                parts = h.split("-")
-                for idx in range(len(parts) - 1):
-                    candidates.add(f"{parts[idx]}-{parts[idx + 1]}")
-            for p in path_re.findall(low.replace("\\", "/")):
-                leading = "/" if p.startswith("/") else ""
-                segs = [seg for seg in p.split("/") if seg]
-                for idx in range(len(segs) - 1):
-                    candidates.add(f"{leading}{segs[idx]}/{segs[idx + 1]}")
-                    if leading:
-                        candidates.add(f"{segs[idx]}/{segs[idx + 1]}")
-            words = word_re.findall(low)
-            for idx in range(len(words) - 1):
-                first, second = words[idx], words[idx + 1]
-                candidates.add(f"{first} {second}")
-                candidates.add(f"{first}_{second}")
-                candidates.add(f"{first}-{second}")
-            for idx in range(len(words) - 2):
-                candidates.add(f"{words[idx]} {words[idx + 1]} {words[idx + 2]}")
-            return any(is_blocked_candidate(candidate) for candidate in candidates)
-
-        # Self-check: ensure sentinel hashes and generic personal-email/home-path rules fire.
-        self.assertTrue(line_has_leak("__strfence_" + "hygiene_sentinel__"))
-        self.assertTrue(line_has_leak("strfence" + "sentinel-1"))
-        self.assertTrue(line_has_leak("contact: alice@" + "gmail.com"))
-        self.assertTrue(line_has_leak("path = " + "/" + "Users" + "/alice/repo"))
-        self.assertTrue(line_has_leak("path = C:" + "\\" + "Users" + "\\alice\\repo"))
-        self.assertFalse(line_has_leak("strfence::clamp_utf8 clean public line"))
-
-        repo = DEV.parent
-        paths = None
-        if (repo / ".git").exists() and shutil.which("git"):
-            ls = subprocess.run(
-                ["git", "-C", str(repo), "ls-files", "-z"],
-                capture_output=True,
-                timeout=15,
-            )
-            if ls.returncode == 0 and ls.stdout:
-                paths = [repo / raw.decode("utf-8") for raw in ls.stdout.split(b"\x00") if raw]
-        if paths is None:
-            skip_dirs = {".git", "target", "__pycache__", ".ruff_cache"}
-            paths = [
-                path for path in sorted(repo.rglob("*"))
-                if path.is_file()
-                and not any(part in skip_dirs for part in path.relative_to(repo).parts)
-                and path.suffix not in (".pyc", ".pyo")
-            ]
-
-        hits = []
-        for path in paths:
-            if not path.is_file():
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            rel = path.relative_to(repo).as_posix()
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if line_has_leak(line):
-                    hits.append(f"{rel}:{lineno}: matched blocked OSS hygiene rule")
-        self.assertEqual(hits, [], "Private term leak(s) detected:\n" + "\n".join(hits))
+        self.assertEqual(main(["--worktree"], root=DEV.parent), 0)
 
     def test_ci_runner_fails_closed_on_unraisable_resource_warning(self):
         with tempfile.TemporaryDirectory() as directory:

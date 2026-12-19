@@ -25,12 +25,16 @@ def _find_cargo():
 
 def _stage_checkout(repo, root, *, generate_lockfile=False):
     checkout = root / "checkout"
-    for name in ("Cargo.toml", ".gitignore", "src/lib.rs", "examples/diagnostic_preview.rs",
+    for name in ("Cargo.toml", ".gitignore", "examples/diagnostic_preview.rs",
                  "dev/qualify_grouped_previews.py", "dev/preview_captures.py",
                  "dev/build_preview_captures.py", "dev/cargo_diagnostic.py"):
         dest = checkout / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repo / name, dest)
+    for src_path in sorted(p for p in (repo / "src").rglob("*") if p.is_file()):
+        dest = checkout / src_path.relative_to(repo)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_path, dest)
     if generate_lockfile:
         if (repo / "Cargo.lock").is_file():
             shutil.copyfile(repo / "Cargo.lock", checkout / "Cargo.lock")

@@ -1,14 +1,14 @@
 [package]
 name = "strfence"
-version = "0.1.0"
+version = "0.0.1"
+publish = false
 edition = "2024"
 rust-version = "1.85"
-description = "Borrowed UTF-8 string prefixes with a strict byte limit"
+description = "Truncate UTF-8 text or split it into lossless chunks within a byte limit. Safe, dependency-free Rust for strings, bytes and live streams."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Curtynap/Strfence"
-documentation = "https://docs.rs/strfence"
 readme = "README.md"
-keywords = ["utf8", "string", "truncate", "no-std", "diagnostics"]
+keywords = ["utf8", "string", "truncate", "no-std", "chunking"]
 categories = [
     "no-std",
     "no-std::no-alloc",
@@ -25,4 +25,9 @@ include = [
     "/LICENSE-MIT",
     "/LICENSE-APACHE",
     "/docs/architecture.md",
+    "/docs/diagnostics.md",
 ]
+
+[features]
+default = []
+std = []

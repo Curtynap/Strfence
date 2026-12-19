@@ -1053,13 +1053,17 @@ print(json.dumps({{"reason": "compiler-artifact", "target": {{"name": "diagnosti
                 "Cargo.toml",
                 ".gitignore",
                 "README.md",
-                "src/lib.rs",
                 "examples/diagnostic_preview.rs",
                 "examples/strfence_bench.rs",
+                "examples/support/alloc.rs",
             ):
                 dest = checkout / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(repo / rel, dest)
+            for src_path in sorted(p for p in (repo / "src").rglob("*") if p.is_file()):
+                dest = checkout / src_path.relative_to(repo)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_path, dest)
             git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
             subprocess.run([git, "init", "-q"], cwd=checkout, env=git_env, check=True, capture_output=True)
             subprocess.run([git, "add", "."], cwd=checkout, env=git_env, check=True, capture_output=True)
