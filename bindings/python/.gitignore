@@ -1,0 +1,10 @@
+/target/
+/Cargo.lock
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.pyd
+*.egg-info/
+/build/
+/dist/

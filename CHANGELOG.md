@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Language bindings (`bindings/c/` and `bindings/python/`)
+
+- **`bindings/c/` (`strfence-ffi`):** Add standalone zero-dependency C99/C11
+  FFI bindings (`bindings/c/include/strfence.h`, `staticlib`/`cdylib`/`rlib`)
+  exposing UTF-8 truncation, suffix reservation, stack-allocated
+  `StrfenceChunkCursor` iteration, opaque streaming handles
+  (`StrfenceUtf8Validator`, `StrfenceStreamClamper`, `StrfenceStreamChunker`),
+  `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`, and `hygiene`, with
+  strict non-null/overflow/aliasing contracts, `extern "C"` panic guards,
+  Rust FFI tests (`bindings/c/tests/ffi_tests.rs`), and a C11 smoke test
+  (`bindings/c/tests/c_smoke.c`).
+- **`bindings/python/` (`strfence-py`):** Add standalone PyO3 (`0.29.3`)
+  Python bindings (`strfence` package targeting Python 3.9–3.14, PEP 561
+  `py.typed` and `.pyi` stubs) supporting `str` and 1D C-contiguous buffer
+  protocol inputs (`bytes`, `bytearray`, `memoryview`, `array.array('B')`),
+  GIL release (`py.detach`), zero-copy `.slice(buf)` `memoryview` slicing,
+  fail-closed lone-surrogate and `StrfenceUtf8Error` handling, metadata-only
+  `__repr__`, pull-based streaming (`Utf8StreamValidator`, `StreamClamper`,
+  `StreamChunker`), and submodules `preview`, `utf16`, `json`, `csv`, `url`,
+  `xml`, `cstr`, and `hygiene`.
+
+### CI and documentation
+
+- Run offline `bindings/c` debug/release tests, C11 smoke tests (on Linux and
+  macOS), and Clippy/rustfmt checks plus `bindings/python` rustfmt checks in
+  the offline CI jobs, add a separate cross-platform `bindings-python` job
+  (`ubuntu-latest`, `macos-latest`, `windows-latest`, Python 3.14), and document
+  both bindings across `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and
+  `docs/architecture.md`.
+
 ## V0.0.004 · 2026-12-31
 
 Fourth official private GitHub release. The Cargo package version is `0.0.4`.

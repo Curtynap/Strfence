@@ -50,13 +50,19 @@ so you can read it quickly and own a self-contained track:
 | `src/hygiene.rs` | Opt-in Trojan Source bidi (`CVE-2021-42574`), terminal control, `U+2028`/`U+2029`, and bare-`\r` inspection |
 | `tests/property_invariants.rs` | Zero-dependency deterministic cross-module property, tightness, `Utf8Error` parity, streaming, and `Debug` secret-redaction suite |
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
+| [`bindings/c/`](bindings/c/README.md) | Standalone zero-dependency C99/C11 FFI crate (`strfence-ffi`), header [`bindings/c/include/strfence.h`](bindings/c/include/strfence.h), Rust FFI tests, and C smoke suite |
+| [`bindings/python/`](bindings/python/README.md) | Standalone PyO3 Python bindings (`strfence-py` / `strfence`), `.pyi` type stubs, and `unittest` suite |
 | `dev/` | Offline showcase, Cargo/Clippy capture helpers, `path-consumer` zero-alloc fixture, and privacy scanner |
 
 ## Design constraints
 
 - Support Rust 1.85 (edition 2024) and the latest stable compiler. Keep the
   core dependency-free, `#![no_std]`, `#![forbid(unsafe_code)]` and free of
-  heap allocations. Document allocation in optional `std` readers.
+  heap allocations. Document allocation in optional `std` readers. Keep any
+  `unsafe` FFI glue confined to [`bindings/c/`](bindings/c/README.md)
+  (`strfence-ffi`, zero external crates, offline testable) and
+  [`bindings/python/`](bindings/python/README.md) (`strfence-py`, `pyo3`
+  with GIL release and payload-free diagnostics).
 - Preserve the `clamp_*` aliases. Both `truncate_utf8` and `clamp_utf8` must
   report the same errors as `core::str::from_utf8` on the entire input,
   including invalid bytes after a truncation point.
@@ -131,6 +137,53 @@ cargo +stable clippy --offline --all-targets --no-default-features -- -D warning
 cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
 cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer --all-targets -- -D warnings -D clippy::pedantic
 ```
+
+### C99/C11 FFI bindings (`bindings/c`)
+
+Run the offline FFI Rust tests, formatter, Clippy, and (on POSIX hosts) the
+C11 smoke binary in a temporary directory:
+
+```sh
+cargo +stable test --offline --manifest-path bindings/c/Cargo.toml
+cargo +stable test --release --offline --manifest-path bindings/c/Cargo.toml
+cargo +1.85.0 test --offline --manifest-path bindings/c/Cargo.toml
+cargo +1.85.0 test --release --offline --manifest-path bindings/c/Cargo.toml
+cargo +stable fmt --manifest-path bindings/c/Cargo.toml --check
+cargo +stable clippy --offline --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
+
+cargo +stable build --release --offline --manifest-path bindings/c/Cargo.toml
+scratch=$(mktemp -d)
+cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
+  -I bindings/c/include \
+  bindings/c/tests/c_smoke.c \
+  bindings/c/target/release/libstrfence_ffi.a \
+  -lpthread -ldl -lm \
+  -o "$scratch/c_smoke"
+"$scratch/c_smoke"
+rm -rf -- "$scratch"
+```
+
+### Python bindings (`bindings/python`)
+
+Keep compiled extension artifacts out of the checkout by staging the package
+and built shared library in a temporary directory (see
+[bindings/python/README.md](bindings/python/README.md) for platform library
+filenames):
+
+```sh
+cargo +stable fmt --manifest-path bindings/python/Cargo.toml --check
+PYO3_PYTHON=$(command -v python3) cargo +stable test --no-default-features --manifest-path bindings/python/Cargo.toml
+PYO3_PYTHON=$(command -v python3) cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
+PYO3_PYTHON=$(command -v python3) cargo +stable build --release --manifest-path bindings/python/Cargo.toml
+```
+
+On Windows, use `python` in place of `python3` and stage `_strfence.dll` as
+`"_strfence" + sysconfig.get_config_var("EXT_SUFFIX")` (`lib_strfence.so` on
+Linux, `lib_strfence.dylib` on macOS) before running
+`python -EB -m unittest discover -s bindings/python/tests -v`. Note that
+`bindings/python/Cargo.toml` references `strfence = { path = "../.." }`, so
+`maturin` / `pip install ./bindings/python` requires access to the repository
+root.
 
 ### Documentation, Python tests and repeatability
 

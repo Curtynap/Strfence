@@ -208,6 +208,38 @@ on the complete byte slice instead.
   their raw byte ceiling before validating or drive `Utf8StreamValidator`
   directly.
 
+## Language bindings (`bindings/c/` and `bindings/python/`)
+
+The packaged core crate (`src/`) remains `#![no_std]`,
+`#![forbid(unsafe_code)]`, and dependency-free. Language bindings live in
+standalone wrapper crates under `bindings/` (`publish = false`):
+
+- **`bindings/c/` (`strfence-ffi`):** Zero-dependency `cdylib`/`staticlib`/`rlib`
+  wrapper exposing C99/C11 entrypoints in `bindings/c/include/strfence.h`. All
+  `unsafe` pointer manipulation is isolated in `bindings/c/src/lib.rs`, which
+  validates non-null pointers even for zero-length slices, rejects byte lengths
+  above `PTRDIFF_MAX` (`isize::MAX`) or address-space wraparound, checks
+  non-overlapping `dst`/`input` ranges on `*_write_*` calls, zeroes optional
+  out-parameters (`out_error`, `out_status`) on entry, guards every
+  `extern "C"` boundary against panics (`STRFENCE_STATUS_INTERNAL_ERROR`), and
+  exposes stack-allocated `StrfenceChunkCursor` iteration alongside opaque
+  heap-backed stream handles (`StrfenceUtf8Validator`, `StrfenceStreamClamper`,
+  `StrfenceStreamChunker`) with safe `*_free(NULL)` no-ops.
+- **`bindings/python/` (`strfence-py`):** PyO3 (`0.29.3`) `cdylib`/`rlib`
+  wrapper exposing the `strfence` Python package (`strfence._strfence` plus
+  submodules `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`, and
+  `hygiene`, with `.pyi` stubs and `py.typed`). It accepts `str` (via PEP 393
+  ASCII/UTF-8 fast paths) and 1D C-contiguous byte buffers (`bytes`,
+  `bytearray`, `memoryview`, `array.array('B')`), releases the GIL (`py.detach`)
+  across validation, clamping, writing, and streaming pushes, retains large
+  immutable `bytes` prefixes without copying (`BYTES_BORROW_THRESHOLD = 4096`),
+  exposes zero-copy `.slice(buf)` `memoryview` slicing, rejects unpaired
+  UTF-16 surrogates with a payload-free `UnicodeEncodeError` (empty `.object`)
+  and invalid UTF-8 with `StrfenceUtf8Error`, emits metadata-only `__repr__`
+  strings across all wrapper types, and provides pull-based streaming
+  (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`) to avoid per-chunk
+  Python callback GIL roundtrips.
+
 ## Byte budgets in applications
 
 The output cap limits the returned text before escaping or serialization.
@@ -420,11 +452,27 @@ and Windows (`stable`) with pinned Python `3.14`:
   (zero-skip) on Linux and `--ci-jobs 2 --ci-platform-strict` on macOS and
   Windows (allowing only an explicit allowlist of OS-impossible skips while
   failing closed on unexpected skips, warnings, or unraisable exceptions).
-- **Formatting, Clippy, and API docs:** checks `cargo fmt` on root and
-  `dev/path-consumer`, runs strict Clippy validation (`dev/capture_clippy.py --check-only`)
-  plus a separate pedantic Clippy pass (`-D warnings -D clippy::pedantic`) on
-  both root and `dev/path-consumer`, and builds `cargo doc` with
-  `RUSTDOCFLAGS="-D warnings"`.
+- **Formatting, Clippy, and API docs:** checks `cargo fmt` on root,
+  `dev/path-consumer`, `bindings/c`, and `bindings/python`, runs strict Clippy
+  validation (`dev/capture_clippy.py --check-only`) plus a separate pedantic
+  Clippy pass (`-D warnings -D clippy::pedantic`) on both root and
+  `dev/path-consumer`, runs offline Clippy (`-D warnings`) on `bindings/c`,
+  verifies the working tree stays clean (`git status --porcelain`), and builds
+  `cargo doc` with `RUSTDOCFLAGS="-D warnings"`.
+- **C99/C11 FFI verification (`bindings/c`):** runs offline debug and
+  `--release` `bindings/c` tests across all four core `Test` matrix entries,
+  and on Linux/macOS builds the `--release --offline` static library and
+  compiles and runs `bindings/c/tests/c_smoke.c` with
+  `cc -std=c11 -Wall -Wextra -Wpedantic -Werror` in a temporary directory.
+- **Python bindings (`bindings-python` job):** runs separately from the 6
+  offline core jobs across `ubuntu-latest`, `macos-latest`, and
+  `windows-latest` on Rust `stable` and Python `3.14` (allowing online `pyo3`
+  resolution), configures `PYO3_PYTHON`, runs
+  `cargo +stable test --no-default-features --manifest-path bindings/python/Cargo.toml`
+  and Clippy (`-D warnings`), builds the `--release` shared library, stages
+  `bindings/python/python/strfence` and `"_strfence" + sysconfig.get_config_var("EXT_SUFFIX")`
+  into a temporary directory, and executes
+  `unittest discover -s bindings/python/tests -v`.
 - **2-run showcase repeatability:** runs `dev/run_showcase.py` twice into fresh
   output directories across Linux, macOS, and Windows and asserts byte-for-byte
   equality of the complete output trees.
