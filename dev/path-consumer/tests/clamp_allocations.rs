@@ -403,3 +403,129 @@ fn chunking_errors_flush_and_recovery_do_not_allocate() {
     });
     assert!(!allocated);
 }
+
+#[test]
+fn utf16_apis_make_no_allocation_request() {
+    let text = "error: café 日本語 🦀 tail";
+    let bytes = text.as_bytes();
+
+    let (units, allocated) = observe(|| strfence::utf16::utf16_len(black_box(text)));
+    assert!(!allocated);
+    assert_eq!(units, text.encode_utf16().count());
+
+    let (clamped, allocated) =
+        observe(|| strfence::utf16::clamp_str_utf16(black_box("a🦀b"), black_box(2)));
+    assert!(!allocated);
+    assert_eq!(clamped.text(), "a");
+    assert_eq!(clamped.utf16_len(), 1);
+    assert!(clamped.was_truncated());
+
+    let (cjk, allocated) = observe(|| {
+        strfence::utf16::clamp_str_utf16_for_suffix(
+            black_box("日本語!"),
+            black_box(3),
+            black_box(1),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(cjk.text(), "日本");
+    assert_eq!(cjk.utf16_len(), 2);
+    assert!(cjk.was_truncated());
+
+    let (over_suffix, allocated) = observe(|| {
+        strfence::utf16::clamp_str_utf16_for_suffix(black_box(text), black_box(2), black_box(5))
+    });
+    assert!(!allocated);
+    assert_eq!(over_suffix.text(), "");
+    assert_eq!(over_suffix.utf16_len(), 0);
+    assert!(over_suffix.was_truncated());
+
+    let (utf8_res, allocated) =
+        observe(|| strfence::utf16::clamp_utf8_utf16(black_box(bytes), black_box(18)));
+    assert!(!allocated);
+    let utf8_ok = utf8_res.unwrap();
+    assert!(utf8_ok.utf16_len() <= 18);
+    assert_eq!(utf8_ok.original_len(), bytes.len());
+
+    let (utf8_suf, allocated) = observe(|| {
+        strfence::utf16::clamp_utf8_utf16_for_suffix(black_box(bytes), black_box(18), black_box(3))
+    });
+    assert!(!allocated);
+    let utf8_suf_ok = utf8_suf.unwrap();
+    assert!(utf8_suf_ok.was_truncated());
+    assert!(utf8_suf_ok.utf16_len() + 3 <= 18);
+
+    let mut invalid = [b'a'; 8192];
+    invalid[8191] = 0xff;
+    let (utf8_err, allocated) =
+        observe(|| strfence::utf16::clamp_utf8_utf16(black_box(&invalid), black_box(16)));
+    assert!(!allocated);
+    assert_eq!(utf8_err.unwrap_err().valid_up_to(), 8191);
+}
+
+#[test]
+fn bounded_writer_apis_make_no_allocation_request() {
+    use core::fmt::Write as _;
+
+    let mut buf = [0_u8; 7];
+    let ((written_bytes, retained, orig, truncated, suffix_applied), allocated) = observe(|| {
+        let mut writer = strfence::writer::BoundedWriter::with_suffix(black_box(&mut buf), "...");
+        write!(writer, "café").unwrap();
+        write!(writer, " world").unwrap();
+        let res = writer.finish();
+        assert_eq!(res.text(), "caf...");
+        (
+            res.written_bytes(),
+            res.retained_prefix_bytes(),
+            res.original_len(),
+            res.was_truncated(),
+            res.suffix_applied(),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(written_bytes, 6);
+    assert_eq!(retained, 3);
+    assert_eq!(orig, 11);
+    assert!(truncated);
+    assert!(suffix_applied);
+
+    let mut exact_buf = [0_u8; 7];
+    let (exact_truncated, allocated) = observe(|| {
+        let mut writer =
+            strfence::writer::BoundedWriter::with_suffix(black_box(&mut exact_buf), "...");
+        write!(writer, "aé🦀").unwrap();
+        writer.write_str("").unwrap();
+        let res = writer.finish();
+        assert_eq!(res.text(), "aé🦀");
+        assert!(!res.suffix_applied());
+        res.was_truncated()
+    });
+    assert!(!allocated);
+    assert!(!exact_truncated);
+
+    let mut tiny_buf = [0_u8; 2];
+    let (tiny_len, allocated) = observe(|| {
+        let mut writer =
+            strfence::writer::BoundedWriter::with_suffix(black_box(&mut tiny_buf), "...");
+        write!(writer, "hello").unwrap();
+        let res = writer.finish();
+        assert_eq!(res.text(), "");
+        assert!(res.was_truncated());
+        assert!(!res.suffix_applied());
+        res.written_bytes()
+    });
+    assert!(!allocated);
+    assert_eq!(tiny_len, 0);
+
+    let mut empty_buf = [0_u8; 0];
+    let (empty_orig, allocated) = observe(|| {
+        let mut writer = strfence::writer::BoundedWriter::new(black_box(&mut empty_buf));
+        write!(writer, "🦀").unwrap();
+        let res = writer.finish();
+        assert_eq!(res.text(), "");
+        assert!(res.was_truncated());
+        res.original_len()
+    });
+    assert!(!allocated);
+    assert_eq!(empty_orig, 4);
+}

@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Scan history, checkout and source archive before builds
         shell: bash
         run: |
@@ -53,7 +53,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Install Rust
         shell: bash
         run: |
@@ -260,8 +260,8 @@ jobs:
           python3 -EB dev/privacy.py --rev HEAD --archive "$package_dir/$package_name.crate"
           archive_paths=$(tar -tzf "$package_dir/$package_name.crate" | cut -d/ -f2-)
           for path in README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/architecture.md docs/diagnostics.md \
-            src/lib.rs src/chunk.rs src/stream.rs src/json.rs src/cstr.rs src/hygiene.rs \
-            tests/clamp_utf8.rs tests/clamp_str_and_suffix.rs tests/chunks.rs tests/stream_chunks.rs tests/stream_utf8.rs tests/json_cstr_hygiene.rs \
+            src/lib.rs src/chunk.rs src/stream.rs src/json.rs src/cstr.rs src/hygiene.rs src/utf16.rs src/writer.rs \
+            tests/clamp_utf8.rs tests/clamp_str_and_suffix.rs tests/chunks.rs tests/stream_chunks.rs tests/stream_utf8.rs tests/json_cstr_hygiene.rs tests/utf16.rs tests/writer.rs \
             examples/diagnostic_preview.rs; do
             if ! grep -Fxq "$path" <<< "$archive_paths"; then
               echo "Missing package file $path"
@@ -332,7 +332,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Install stable Rust with rustfmt and Clippy
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Check formatting

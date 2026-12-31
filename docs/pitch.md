@@ -1,0 +1,134 @@
+# Pitching Strfence to Developers
+
+This brief explains what Strfence solves, why it goes well beyond Rust's
+standard library, what is already built and verified, and where collaborators
+can make high-impact contributions.
+
+## The 30-second pitch
+
+Every production system has hard text size limits: structured log fields,
+telemetry attributes, database columns, LSP/JS/Win32 UTF-16 limits,
+webhook/RPC frames, C-FFI buffers, and CI diagnostic summaries. Getting them
+right is surprisingly sharp-edged:
+
+- Naive byte slicing (`&s[..cap]`) panics on multi-byte UTF-8 characters, and
+  `format!` allocates on the heap just to truncate a log or diagnostic line.
+- Raw UTF-8 truncation still overflows wire limits when JSON escaping expands
+  `\0` by 6x (`\u0000`) or `"` by 2x (`\"`), when UTF-16 code-unit limits
+  count emoji as 2-unit surrogate pairs, or when C FFI needs a trailing `\0`
+  and rejects interior NUL bytes.
+- Live network/pipe reads split multi-byte characters across arbitrary chunks
+  and require bounded memory, deterministic error offsets, and clean recovery.
+- Untrusted diagnostics can smuggle Trojan Source bidi overrides, terminal
+  escape sequences, or bare `\r` overwrites — and ordinary `{:?}` logging can
+  accidentally dump user payloads into shared logs.
+
+**Strfence** solves that entire boundary surface in a single, dependency-free,
+`#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation Rust crate (MSRV
+1.85, edition 2024).
+
+## "Doesn't Rust already have `str::floor_char_boundary`?"
+
+Yes — Rust 1.91 stabilized `str::floor_char_boundary`, and Strfence ships a
+compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
+`&str` is only the smallest piece of the problem:
+
+| Capability | `std` (`floor_char_boundary`) | Ad-hoc wrapper | Strfence |
+| --- | --- | --- | --- |
+| Borrowed `&str` prefix on scalar boundary | Yes (Rust 1.91+) | Often allocates or panics on edge cases | Yes (`const`/O(1), Rust 1.85+) |
+| Whole-slice `&[u8]` validation + truncation matching `from_utf8` errors | Manual | Often skips tail validation or allocates | Safe auto-vectorized SIMD tail validator, 0 allocs |
+| Lossless chunking with upfront rejection (`ZeroLimit`, `CharacterTooWide`) | No | Easy to emit partial output before failing | Yes (`chunk_str`, `chunk_utf8`) |
+| Live fragmented streams (`&[u8]` over time) with fixed caller buffer | No | Hard to get split scalars, `flush`, and recovery right | `StreamChunker`, `StreamClamper`, `Utf8StreamValidator` (`O(buffer)` memory, `u64` offsets, one-time `recover()`) |
+| Suffix reservation only on actual truncation (`"..."`) | No | Classic off-by-suffix bug truncates strings that fit | `clamp_str_for_suffix`, `clamp_str_chars_for_suffix`, `utf16::clamp_str_utf16_for_suffix` |
+| UTF-16 code-unit budgets (LSP, JS, JVM, Win32, SQL) | No | Splits surrogate pairs or converts to `Vec<u16>` | Single-pass `utf16_len`, `clamp_str_utf16`, `clamp_utf8_utf16` (`utf16`, 0 allocs) |
+| Zero-allocation bounded `core::fmt::Write` (`write!` into `&mut [u8]`) | No | Allocates `String` via `format!` or aborts mid-format | `BoundedWriter::new` / `with_suffix` (`writer`, infallible, scalar-safe backoff) |
+| RFC 8259 JSON-escaped byte caps (`\0` -> `\u0000`, `"` -> `\"`) | No | Double-pass, allocates, or overflows wire limit | Single-pass `O(max_escaped_bytes)` planner & zero-alloc writers (`json`) |
+| C-FFI fixed buffers (`\0`-fenced or `\0` -> `U+FFFD`) | No | Easy off-by-one or split UTF-8 before `\0` | `write_cstr_prefix`, `write_nul_sanitized` (`cstr`) |
+| Display-control hygiene (Trojan Source bidi, ANSI escapes, bare `\r`) | No | Usually forgotten until an incident | Opt-in zero-alloc detectors (`hygiene`) |
+| Payload-safe `Debug` formatting | Prints full text | Usually leaks payloads via `{:?}` | Metadata-only `Debug` by default |
+
+## What is already built and proven
+
+Strfence is not a slide deck — the core is small (~4,500 lines of safe Rust
+across eight `no_std` modules, shipping UTF-8 truncation, lossless chunking,
+live streaming, UTF-16 code-unit budgets, bounded `core::fmt::Write`, JSON
+escaping, C FFI, and display hygiene in `V0.0.002` / Cargo `0.0.2`) and
+already backed by strict engineering discipline:
+
+- **Zero dependencies, zero `unsafe`, zero heap allocations in core:**
+  Enforced by `#![no_std]`, `#![forbid(unsafe_code)]`, and a custom
+  `GlobalAlloc` test suite (`dev/path-consumer/tests/clamp_allocations.rs`)
+  covering valid and malformed inputs up to 1 MiB.
+- **Verified across platforms and bare metal:** Cross-platform CI runs on
+  Linux (Rust 1.85.0 and latest stable), macOS, and Windows, plus bare-metal
+  `riscv64gc-unknown-none-elf` checks, pedantic Clippy (`-D warnings -D clippy::pedantic`),
+  strict `rustdoc`, and `.crate` packaging checks.
+- **End-to-end reference application:** `examples/diagnostic_preview.rs` is a
+  packaged CLI that enforces a 1 MiB input ceiling and supports both
+  single-shot and length-prefixed binary `--batch` / `--batch-size-bound`
+  streaming previews.
+- **Deterministic offline proof:** `dev/run_showcase.py` runs a four-stage
+  showcase (UTF-8 truncation/streaming, real offline Cargo diagnostics,
+  Clippy JSON checking, and a sealed SHA-256 archive) that reproduces
+  byte-for-byte across fresh runs.
+
+## Why collaborate on Strfence?
+
+Because the codebase is compact, dependency-free, and strictly specified, a
+contributor can read the entire core in an afternoon and ship meaningful
+systems code without fighting framework bloat.
+
+### High-impact contributor tracks
+
+Pick a track that matches what you like building:
+
+1. **Additional encoding and wire-format budgets** *(great first feature PRs)*
+   - *(Shipped in `V0.0.002`: UTF-16 code-unit limits in `src/utf16.rs` and
+     `no_std` `core::fmt::Write` bounded writer in `src/writer.rs`.)*
+   - Percent/URL-encoded or XML/HTML-escaped byte-budget planners matching the
+     single-pass, zero-allocation design of `src/json.rs` and `src/utf16.rs`.
+   - Opt-in line- or whitespace-aware preview helpers layered cleanly on top
+     of scalar-boundary clamping.
+
+2. **Streaming and ecosystem adapters** *(backend, CLI, and observability)*
+   - Streaming JSON-escaped or C-FFI writers for `no_std` sinks.
+   - Optional `std::io::Write` chunking adapter behind the `std` feature.
+   - Lightweight integration examples or companion crates for `tracing`/logging
+     fields, editor/LSP diagnostic previews, or CI step summaries.
+
+3. **Safe SIMD and cross-architecture performance** *(systems & perf)*
+   - Benchmarking and tuning the safe auto-vectorized UTF-8 tail validator
+     (`src/lib.rs`) and streaming hot paths across x86_64 (AVX2/SSE), ARM64
+     (NEON), `wasm32`, and `riscv64` — while strictly preserving
+     `#![forbid(unsafe_code)]`.
+   - Extending the counterbalanced `ABBABAAB` harness in
+     `dev/benchmark_strfence.py` and `examples/chunk_bench.rs`.
+
+4. **Fuzzing and formal verification** *(security & correctness)*
+   - Adding `cargo-fuzz` / libFuzzer targets or Kani/Miri verification
+     harnesses for the SIMD validator, `StreamChunker` / `StreamClamper` state
+     machines, and JSON/C-FFI budget invariants.
+
+5. **Public launch and v0.2 readiness** *(API design, docs & release)*
+   - Reviewing public API ergonomics, error types, and docs before stabilizing
+     for public GitHub release and eventual crates.io publication (tracked in
+     [launch.md](launch.md)).
+
+## Try it in five minutes
+
+```sh
+# 1. Run the core test suite (zero dependencies, runs offline)
+cargo test --offline --all-features
+
+# 2. See zero-allocation latency and throughput on your machine
+cargo run --release --offline --example chunk_bench
+
+# 3. Run the deterministic 4-stage offline showcase (Python 3.11+)
+scratch=$(mktemp -d)
+python3 -EB dev/run_showcase.py --output "$scratch/run"
+cat "$scratch/run/artifacts/stage1_clamp_utf8/chunking.txt"
+```
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for the codebase layout, design
+constraints, privacy checks, and full verification matrix, and
+[architecture.md](architecture.md) for internal design details.
