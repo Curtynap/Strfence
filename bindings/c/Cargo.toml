@@ -1,0 +1,15 @@
+[package]
+name = "strfence-ffi"
+version = "0.0.4"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "C99/C11 FFI bindings for strfence."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "strfence_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+strfence = { path = "../.." }

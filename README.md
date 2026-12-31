@@ -3,7 +3,8 @@
 **Safe, zero-allocation UTF-8 and UTF-16 text budgets for Rust — truncate to
 a byte, line, or word preview, split into lossless chunks, or format directly
 via `core::fmt::Write` across strings, raw bytes, live streams, JSON, CSV,
-URL, XML/HTML, and C FFI.**
+URL, XML/HTML, and C FFI — with standalone C99/C11 (`strfence-ffi`) and Python
+(`strfence-py`) bindings in the repository checkout.**
 
 Logs, database columns, wire frames, LSP/JS/Win32 UTF-16 limits, C buffers,
 and API payloads enforce hard size limits. Naive byte slicing panics on
@@ -275,6 +276,39 @@ cargo doc --offline --no-deps --all-features --open
 In a full checkout, run `dev/run_showcase.py` (Python 3.11+) to execute the
 four-stage deterministic offline showcase described in `docs/showcase.md`.
 
+## C and Python bindings
+
+The packaged Rust crate (`Cargo.toml`) ships the dependency-free `#![no_std]`
+and `#![forbid(unsafe_code)]` core. Standalone wrapper crates in a repository
+checkout expose the same surface to C/C++ and Python without changing the
+core crate's zero-dependency guarantees (`publish = false` for both wrappers):
+
+- **C99/C11 FFI (`bindings/c/`, crate `strfence-ffi`):** Zero-dependency
+  wrapper exposing `bindings/c/include/strfence.h` (`#ifdef __cplusplus`
+  guarded) as `staticlib`, `cdylib`, and `rlib`. Covers UTF-8 truncation,
+  suffix reservation, stack-allocated `StrfenceChunkCursor` iteration, opaque
+  streaming handles (`StrfenceUtf8Validator`, `StrfenceStreamClamper`,
+  `StrfenceStreamChunker`), `preview`, `utf16`, `json`, `csv`, `url`, `xml`,
+  `cstr`, and `hygiene`. Enforces strict non-null pointer and `PTRDIFF_MAX`
+  length checks, rejects overlapping buffers, catches Rust panics at the
+  `extern "C"` boundary (`STRFENCE_STATUS_INTERNAL_ERROR`), and keeps all
+  status/error outputs free of payload bytes. Build and test offline from the
+  checkout root with `cargo test --offline --manifest-path bindings/c/Cargo.toml`
+  and `cargo build --release --offline --manifest-path bindings/c/Cargo.toml`
+  (see `bindings/c/README.md`).
+- **Python (`bindings/python/`, crate `strfence-py`):** PyO3 (`0.29.3`)
+  extension (`strfence._strfence`, built with `maturin` or `cargo` against
+  `strfence = { path = "../.." }`, targeting Python 3.9–3.14) with PEP 561
+  typing metadata (`py.typed` and `__init__.pyi`). Accepts `str` (PEP 393
+  fast paths) and 1D C-contiguous byte buffers (`bytes`, `bytearray`,
+  `memoryview`, `array.array('B')`), releases the GIL (`py.detach`) during
+  native work, returns zero-copy `.slice(buf)` `memoryview` slices and
+  metadata-only `__repr__` values, rejects lone UTF-16 surrogates and invalid
+  UTF-8 fail-closed (`StrfenceUtf8Error`) without leaking payload bytes, and
+  exposes pull-based streaming (`Utf8StreamValidator`, `StreamClamper`,
+  `StreamChunker`) plus submodules `preview`, `utf16`, `json`, `csv`, `url`,
+  `xml`, `cstr`, and `hygiene` (see `bindings/python/README.md`).
+
 ## Install from Git or a local checkout
 
 Strfence requires Rust 1.85 or later. Registry publishing is disabled.
@@ -306,8 +340,9 @@ strfence = { path = "../Strfence" }
 - [Changelog](CHANGELOG.md) — release history and unreleased changes.
 - In a repository checkout, see `docs/pitch.md` for the project pitch and
   roadmap, `CONTRIBUTING.md` for collaborator onboarding and test matrices,
-  `docs/showcase.md` for the offline showcase, and `docs/launch.md` for the
-  public-launch checklist.
+  `bindings/c/README.md` and `bindings/python/README.md` for C/Python wrapper
+  usage, `docs/showcase.md` for the offline showcase, and `docs/launch.md` for
+  the public-launch checklist.
 
 ## Project status and collaborating
 

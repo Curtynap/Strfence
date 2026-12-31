@@ -1,0 +1,197 @@
+//! Structured, payload-free Python exceptions for `strfence`.
+
+use pyo3::create_exception;
+use pyo3::exceptions::{PyOverflowError, PyUnicodeEncodeError, PyValueError};
+use pyo3::ffi;
+use pyo3::prelude::*;
+use pyo3::types::PyList;
+use strfence::ChunkError as CoreChunkError;
+use strfence::stream::{StreamChunkError, StreamUtf8Error};
+
+create_exception!(
+    strfence,
+    StrfenceError,
+    PyValueError,
+    "Base exception for strfence validation, chunking, and streaming errors."
+);
+
+create_exception!(
+    strfence,
+    StrfenceUtf8Error,
+    StrfenceError,
+    "Raised when strict UTF-8 validation fails; exposes `valid_up_to` and `error_len`."
+);
+
+create_exception!(
+    strfence,
+    ChunkError,
+    StrfenceError,
+    "Base exception for lossless UTF-8 chunking errors."
+);
+
+create_exception!(
+    strfence,
+    ZeroLimitError,
+    ChunkError,
+    "Raised when a zero byte chunk limit is passed to `chunk()`."
+);
+
+create_exception!(
+    strfence,
+    CharacterTooWideError,
+    ChunkError,
+    "Raised when a Unicode scalar exceeds the chunk byte limit."
+);
+
+create_exception!(
+    strfence,
+    BufferTooSmallError,
+    StrfenceError,
+    "Raised when a streaming chunker limit is smaller than 4 bytes."
+);
+
+create_exception!(
+    strfence,
+    StreamFinishedError,
+    StrfenceError,
+    "Raised when pushing, flushing, or finishing a stream that has already finished."
+);
+
+/// Builds a `StrfenceUtf8Error` with structured offset metadata and zero payload text.
+pub fn make_utf8_err(
+    py: Python<'_>,
+    valid_up_to: u64,
+    error_len: Option<u8>,
+    chunks: Option<&[String]>,
+) -> PyErr {
+    let msg = match error_len {
+        Some(len) => format!("invalid utf-8 sequence of {len} bytes from index {valid_up_to}"),
+        None => format!("incomplete utf-8 byte sequence from index {valid_up_to}"),
+    };
+    let err = StrfenceUtf8Error::new_err((msg,));
+    let exc = err.value(py);
+    let _ = exc.setattr("valid_up_to", valid_up_to);
+    let _ = exc.setattr("error_len", error_len);
+    if let Some(emitted) = chunks {
+        if let Ok(list) = PyList::new(py, emitted) {
+            let _ = exc.setattr("chunks", list);
+        }
+    } else {
+        let _ = exc.setattr("chunks", PyList::empty(py));
+    }
+    err
+}
+
+/// Converts a `core::str::Utf8Error` into `StrfenceUtf8Error`.
+pub fn utf8_error_to_py(py: Python<'_>, err: core::str::Utf8Error) -> PyErr {
+    let error_len = err.error_len().and_then(|n| u8::try_from(n).ok());
+    make_utf8_err(py, err.valid_up_to() as u64, error_len, None)
+}
+
+/// Converts a `StreamUtf8Error` into `StrfenceUtf8Error`.
+pub fn stream_utf8_error_to_py(
+    py: Python<'_>,
+    err: StreamUtf8Error,
+    chunks: Option<&[String]>,
+) -> PyErr {
+    make_utf8_err(py, err.valid_up_to(), err.error_len(), chunks)
+}
+
+/// Converts a `strfence::ChunkError` into the matching structured Python exception.
+pub fn chunk_error_to_py(py: Python<'_>, err: CoreChunkError) -> PyErr {
+    match err {
+        CoreChunkError::ZeroLimit => {
+            ZeroLimitError::new_err(("chunk size must be at least one byte",))
+        }
+        CoreChunkError::InvalidUtf8(utf8_err) => utf8_error_to_py(py, utf8_err),
+        CoreChunkError::CharacterTooWide {
+            offset,
+            required,
+            limit,
+        } => {
+            let msg = format!(
+                "character at byte offset {offset} needs {required} bytes, exceeding the {limit}-byte chunk limit"
+            );
+            let py_err = CharacterTooWideError::new_err((msg,));
+            let exc = py_err.value(py);
+            let _ = exc.setattr("offset", offset);
+            let _ = exc.setattr("required", required);
+            let _ = exc.setattr("limit", limit);
+            py_err
+        }
+    }
+}
+
+/// Converts a `StreamChunkError` into the matching structured Python exception.
+pub fn stream_chunk_error_to_py(
+    py: Python<'_>,
+    err: StreamChunkError,
+    chunks: Option<&[String]>,
+) -> PyErr {
+    match err {
+        StreamChunkError::BufferTooSmall { provided } => {
+            let msg = format!("live UTF-8 chunking requires at least 4 bytes, got {provided}");
+            let py_err = BufferTooSmallError::new_err((msg,));
+            let _ = py_err.value(py).setattr("provided", provided);
+            py_err
+        }
+        StreamChunkError::InvalidUtf8(utf8_err) => stream_utf8_error_to_py(py, utf8_err, chunks),
+        StreamChunkError::OffsetOverflow => {
+            PyOverflowError::new_err("stream length would exceed u64::MAX bytes")
+        }
+        StreamChunkError::Finished => {
+            StreamFinishedError::new_err(("stream has already finished",))
+        }
+    }
+}
+
+/// Replaces `UnicodeEncodeError` objects holding the original input string with a
+/// payload-free `UnicodeEncodeError` carrying only offset metadata.
+pub fn sanitize_unicode_encode_error(py: Python<'_>, err: PyErr) -> PyErr {
+    if !err.is_instance_of::<PyUnicodeEncodeError>(py) {
+        return err;
+    }
+    let exc_ptr = err.value(py).as_ptr();
+    let mut start: ffi::Py_ssize_t = 0;
+    let mut end: ffi::Py_ssize_t = 0;
+    // SAFETY: `exc_ptr` was just verified to be an instance of `UnicodeEncodeError`.
+    let (start_ok, end_ok) = unsafe {
+        (
+            ffi::PyUnicodeEncodeError_GetStart(exc_ptr, &mut start) == 0,
+            ffi::PyUnicodeEncodeError_GetEnd(exc_ptr, &mut end) == 0,
+        )
+    };
+    let safe_start = if start_ok && start >= 0 {
+        start as usize
+    } else {
+        0
+    };
+    let safe_end = if end_ok && end >= start {
+        end as usize
+    } else {
+        safe_start
+    };
+    PyErr::new::<PyUnicodeEncodeError, _>((
+        "utf-8",
+        "",
+        safe_start,
+        safe_end,
+        "surrogates not allowed",
+    ))
+}
+
+/// Registers all strfence exception types on the Python module.
+pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add("StrfenceError", py.get_type::<StrfenceError>())?;
+    m.add("StrfenceUtf8Error", py.get_type::<StrfenceUtf8Error>())?;
+    m.add("ChunkError", py.get_type::<ChunkError>())?;
+    m.add("ZeroLimitError", py.get_type::<ZeroLimitError>())?;
+    m.add(
+        "CharacterTooWideError",
+        py.get_type::<CharacterTooWideError>(),
+    )?;
+    m.add("BufferTooSmallError", py.get_type::<BufferTooSmallError>())?;
+    m.add("StreamFinishedError", py.get_type::<StreamFinishedError>())?;
+    Ok(())
+}
