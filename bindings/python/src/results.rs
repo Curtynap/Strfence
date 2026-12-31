@@ -776,6 +776,89 @@ impl CStrWriteResult {
     }
 }
 
+/// Result of clamping UTF-8 input against a `\0`-to-U+FFFD sanitized byte budget.
+#[pyclass(frozen, module = "strfence._strfence")]
+pub struct NulSanitizedClampResult {
+    pub(crate) retained: RetainedText,
+    pub(crate) end: usize,
+    pub(crate) sanitized_len: usize,
+    pub(crate) had_nul: bool,
+    pub(crate) original_len: usize,
+}
+
+#[pymethods]
+impl NulSanitizedClampResult {
+    /// Raw UTF-8 prefix whose `\0`-to-U+FFFD sanitized output fits within the budget.
+    #[getter]
+    fn text(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.retained.to_py_str(py)
+    }
+
+    /// Raw UTF-8 byte boundary offset.
+    #[getter]
+    const fn end(&self) -> usize {
+        self.end
+    }
+
+    /// Exact UTF-8 byte length after replacing each `\0` in `self.text` with U+FFFD (3 bytes).
+    #[getter]
+    const fn sanitized_len(&self) -> usize {
+        self.sanitized_len
+    }
+
+    /// Whether `self.text` contains at least one `\0` that will be replaced.
+    #[getter]
+    const fn had_nul(&self) -> bool {
+        self.had_nul
+    }
+
+    /// Original input length in UTF-8 bytes.
+    #[getter]
+    const fn original_len(&self) -> usize {
+        self.original_len
+    }
+
+    /// Whether clamping omitted any original input bytes.
+    #[getter]
+    const fn was_truncated(&self) -> bool {
+        self.end < self.original_len
+    }
+
+    /// Number of original input bytes omitted.
+    #[getter]
+    const fn dropped_bytes(&self) -> usize {
+        self.original_len - self.end
+    }
+
+    /// Returns a zero-copy `memoryview` slice `buf[:self.end]` for a 1D byte buffer.
+    fn slice<'py>(&self, py: Python<'py>, buf: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        slice_buffer(py, buf, self.end)
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
+        Ok(self.end == other.end
+            && self.sanitized_len == other.sanitized_len
+            && self.had_nul == other.had_nul
+            && self.original_len == other.original_len
+            && self.retained.as_str(py)? == other.retained.as_str(py)?)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NulSanitizedClampResult(end={}, sanitized_len={}, had_nul={}, original_len={}, was_truncated={})",
+            self.end,
+            self.sanitized_len,
+            if self.had_nul { "True" } else { "False" },
+            self.original_len,
+            if self.end < self.original_len {
+                "True"
+            } else {
+                "False"
+            }
+        )
+    }
+}
+
 /// Result of writing a `\0`-to-U+FFFD sanitized UTF-8 prefix into a caller buffer.
 #[pyclass(frozen, module = "strfence._strfence")]
 pub struct NulSanitizedWriteResult {
@@ -869,6 +952,7 @@ pub fn register_results(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CsvWriteResult>()?;
     m.add_class::<UrlWriteResult>()?;
     m.add_class::<CStrWriteResult>()?;
+    m.add_class::<NulSanitizedClampResult>()?;
     m.add_class::<NulSanitizedWriteResult>()?;
     Ok(())
 }

@@ -179,6 +179,8 @@ class TestValidationErrorsAndBuffers(unittest.TestCase):
             lambda s: strfence.url.clamp_url(s, 4),
             lambda s: strfence.xml.clamp_xml(s, 4),
             lambda s: strfence.cstr.clamp_until_nul(s, 4),
+            lambda s: strfence.cstr.clamp_nul_sanitized(s, 4),
+            lambda s: strfence.cstr.clamp_nul_sanitized_for_suffix(s, 4, 1),
             lambda s: strfence.hygiene.contains_bidi_control(s),
         ):
             with self.assertRaises(UnicodeEncodeError):
@@ -519,6 +521,122 @@ class TestWireBudgetsAndWriters(unittest.TestCase):
         self.assertFalse(w4.was_truncated)
         self.assertEqual(bytes(dst4), "a\ufffdb".encode("utf-8"))
 
+    def test_cstr_nul_sanitized_clamping(self):
+        # Parity with src/cstr.rs & bindings/c (StrfenceNulSanitizedPlan)
+        for payload in (
+            "a\x00b",
+            b"a\x00b",
+            bytearray(b"a\x00b"),
+            memoryview(b"__a\x00b__")[2:5],
+            array.array("B", b"a\x00b"),
+        ):
+            res = strfence.cstr.clamp_nul_sanitized(payload, 4)
+            self.assertIsInstance(res, strfence.NulSanitizedClampResult)
+            self.assertEqual(res.text, "a\x00")
+            self.assertEqual(res.end, 2)
+            self.assertEqual(res.sanitized_len, 4)
+            self.assertTrue(res.had_nul)
+            self.assertEqual(res.original_len, 3)
+            self.assertTrue(res.was_truncated)
+            self.assertEqual(res.dropped_bytes, 1)
+            self.assertNotIn("a\x00", repr(res))
+
+            if not isinstance(payload, str):
+                self.assertEqual(bytes(res.slice(payload)), b"a\x00")
+
+        # Byte-boundary cliff when \x00 expands to 3-byte U+FFFD
+        cliff = strfence.cstr.clamp_nul_sanitized("a\x00b", 3)
+        self.assertEqual(cliff.text, "a")
+        self.assertEqual(cliff.end, 1)
+        self.assertEqual(cliff.sanitized_len, 1)
+        self.assertFalse(cliff.had_nul)
+        self.assertTrue(cliff.was_truncated)
+        self.assertEqual(cliff.dropped_bytes, 2)
+
+        self.assertEqual(strfence.cstr.clamp_nul_sanitized("\x00", 2).text, "")
+        fit_nul = strfence.cstr.clamp_nul_sanitized("\x00", 3)
+        self.assertEqual(fit_nul.text, "\x00")
+        self.assertEqual(fit_nul.sanitized_len, 3)
+        self.assertTrue(fit_nul.had_nul)
+        self.assertFalse(fit_nul.was_truncated)
+
+        # Invariants across caps and parity with write_nul_sanitized
+        sample = "a\x00é\x00🦀"
+        sample_bytes = sample.encode("utf-8")
+        full_sanitized_len = len(sample.replace("\x00", "\ufffd").encode("utf-8"))
+        for cap in range(full_sanitized_len + 3):
+            plan = strfence.cstr.clamp_nul_sanitized(sample, cap)
+            bplan = strfence.cstr.clamp_nul_sanitized(sample_bytes, cap)
+            self.assertEqual(plan, bplan)
+            rendered = plan.text.replace("\x00", "\ufffd").encode("utf-8")
+            self.assertEqual(len(rendered), plan.sanitized_len)
+            self.assertLessEqual(plan.sanitized_len, cap)
+            self.assertEqual(plan.had_nul, "\x00" in plan.text)
+            self.assertEqual(plan.end, len(plan.text.encode("utf-8")))
+            self.assertEqual(plan.original_len, len(sample_bytes))
+            self.assertEqual(plan.was_truncated, plan.end < plan.original_len)
+            self.assertEqual(plan.dropped_bytes, plan.original_len - plan.end)
+
+            dst = bytearray(cap)
+            written = strfence.cstr.write_nul_sanitized(dst, sample, False)
+            self.assertEqual(bytes(written.slice(dst)), rendered)
+            self.assertEqual(written.raw_prefix_len, plan.end)
+            self.assertEqual(written.had_nul, plan.had_nul)
+
+        # Suffix reservation parity
+        no_trunc = strfence.cstr.clamp_nul_sanitized_for_suffix("a\x00b", 8, 3)
+        self.assertEqual(no_trunc.text, "a\x00b")
+        self.assertEqual(no_trunc.sanitized_len, 5)
+        self.assertTrue(no_trunc.had_nul)
+        self.assertFalse(no_trunc.was_truncated)
+
+        for payload in ("a\x00bc", b"a\x00bc", bytearray(b"a\x00bc"), memoryview(b"a\x00bc")):
+            suf = strfence.cstr.clamp_nul_sanitized_for_suffix(payload, 5, 1)
+            self.assertEqual(suf.text, "a\x00")
+            self.assertEqual(suf.end, 2)
+            self.assertEqual(suf.sanitized_len, 4)
+            self.assertTrue(suf.had_nul)
+            self.assertTrue(suf.was_truncated)
+            self.assertEqual(suf.dropped_bytes, 2)
+
+        over_suffix = strfence.cstr.clamp_nul_sanitized_for_suffix("a\x00bc", 2, 10)
+        self.assertEqual(over_suffix.text, "")
+        self.assertEqual(over_suffix.end, 0)
+        self.assertEqual(over_suffix.sanitized_len, 0)
+        self.assertFalse(over_suffix.had_nul)
+        self.assertTrue(over_suffix.was_truncated)
+        self.assertEqual(over_suffix.dropped_bytes, 4)
+
+        # __eq__ and large zero-copy bytes path
+        r1 = strfence.cstr.clamp_nul_sanitized("a\x00b", 4)
+        r2 = strfence.cstr.clamp_nul_sanitized(b"a\x00b", 4)
+        r3 = strfence.cstr.clamp_nul_sanitized("a\x00b", 3)
+        self.assertEqual(r1, r2)
+        self.assertNotEqual(r1, r3)
+        self.assertNotEqual(r1, "a\x00")
+
+        big = b"x" * 5000 + b"\x00tail"
+        big_res = strfence.cstr.clamp_nul_sanitized(big, 5003)
+        self.assertEqual(big_res.end, 5001)
+        self.assertEqual(big_res.sanitized_len, 5003)
+        self.assertTrue(big_res.had_nul)
+        self.assertEqual(len(big_res.text), 5001)
+        self.assertEqual(bytes(big_res.slice(big)), b"x" * 5000 + b"\x00")
+
+        # Strict full-slice UTF-8 errors (even past max_bytes or after NUL)
+        for bad, exp_up_to, exp_len in (
+            (b"a\x00b\xff", 3, 1),
+            (b"ok\xc3", 2, None),
+        ):
+            for fn in (
+                lambda b: strfence.cstr.clamp_nul_sanitized(b, 2),
+                lambda b: strfence.cstr.clamp_nul_sanitized_for_suffix(b, 2, 1),
+            ):
+                with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+                    fn(bad)
+                self.assertEqual(ctx.exception.valid_up_to, exp_up_to)
+                self.assertEqual(ctx.exception.error_len, exp_len)
+
     def test_writer_overlapping_and_readonly_buffers(self):
         # Overlapping src and dst in the same bytearray
         buf = bytearray(b'a"b\x00\x00\x00')
@@ -609,6 +727,8 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             strfence.url.write_url_into(dst, CANARY),
             strfence.xml.write_xml_into(dst, CANARY),
             strfence.cstr.write_cstr_prefix(dst, CANARY),
+            strfence.cstr.clamp_nul_sanitized(f"{CANARY}\x00x", 12),
+            strfence.cstr.clamp_nul_sanitized_for_suffix(f"{CANARY}\x00x", 12, 3),
             strfence.cstr.write_nul_sanitized(dst, CANARY),
             strfence.chunk(CANARY, 8),
         ]
@@ -649,6 +769,9 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
 
     def test_pyi_stub_parity(self):
         pyi_path = Path(strfence.__file__).with_suffix(".pyi")
+        py_typed_path = pyi_path.with_name("py.typed")
+        self.assertTrue(py_typed_path.is_file(), "missing PEP 561 py.typed marker")
+        self.assertEqual(py_typed_path.read_text(encoding="utf-8"), "")
         tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
 
         top_defs = {}
@@ -717,6 +840,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "CsvWriteResult",
             "UrlWriteResult",
             "CStrWriteResult",
+            "NulSanitizedClampResult",
             "NulSanitizedWriteResult",
             "ChunkIterator",
             "Utf8StreamValidator",

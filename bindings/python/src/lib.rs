@@ -11,8 +11,8 @@ use pyo3::wrap_pymodule;
 use input::{run_clamp, run_inspect, run_write_into};
 use results::{
     CStrWriteResult, ClampResult, CsvClampResult, CsvWriteResult, EscapedClampResult,
-    EscapedWriteResult, NulSanitizedWriteResult, RetainedText, UrlClampResult, UrlWriteResult,
-    Utf16ClampResult,
+    EscapedWriteResult, NulSanitizedClampResult, NulSanitizedWriteResult, RetainedText,
+    UrlClampResult, UrlWriteResult, Utf16ClampResult,
 };
 use stream::ChunkIterator;
 
@@ -82,6 +82,21 @@ fn build_utf16_clamp_result(
         retained,
         end,
         utf16_len,
+        original_len,
+    }
+}
+
+fn build_nul_sanitized_clamp_result(
+    retained: RetainedText,
+    end: usize,
+    original_len: usize,
+    (sanitized_len, had_nul): (usize, bool),
+) -> NulSanitizedClampResult {
+    NulSanitizedClampResult {
+        retained,
+        end,
+        sanitized_len,
+        had_nul,
         original_len,
     }
 }
@@ -709,6 +724,70 @@ mod cstr {
     }
 
     #[pyfunction]
+    fn clamp_nul_sanitized(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<NulSanitizedClampResult> {
+        run_clamp(
+            py,
+            data,
+            |s, _is_ascii| {
+                let res = strfence::cstr::clamp_str_nul_sanitized(s, max_bytes);
+                (
+                    res.text().len(),
+                    res.original_len(),
+                    (res.sanitized_len(), res.had_nul()),
+                )
+            },
+            |bytes| {
+                let res = strfence::cstr::clamp_utf8_nul_sanitized(bytes, max_bytes)?;
+                Ok((
+                    res.text().len(),
+                    res.original_len(),
+                    (res.sanitized_len(), res.had_nul()),
+                ))
+            },
+            build_nul_sanitized_clamp_result,
+        )
+    }
+
+    #[pyfunction]
+    fn clamp_nul_sanitized_for_suffix(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+        suffix_bytes: usize,
+    ) -> PyResult<NulSanitizedClampResult> {
+        run_clamp(
+            py,
+            data,
+            |s, _is_ascii| {
+                let res =
+                    strfence::cstr::clamp_str_nul_sanitized_for_suffix(s, max_bytes, suffix_bytes);
+                (
+                    res.text().len(),
+                    res.original_len(),
+                    (res.sanitized_len(), res.had_nul()),
+                )
+            },
+            |bytes| {
+                let res = strfence::cstr::clamp_utf8_nul_sanitized_for_suffix(
+                    bytes,
+                    max_bytes,
+                    suffix_bytes,
+                )?;
+                Ok((
+                    res.text().len(),
+                    res.original_len(),
+                    (res.sanitized_len(), res.had_nul()),
+                ))
+            },
+            build_nul_sanitized_clamp_result,
+        )
+    }
+
+    #[pyfunction]
     fn write_cstr_prefix(
         py: Python<'_>,
         dst: &Bound<'_, PyAny>,
@@ -974,6 +1053,8 @@ assert m.csv.clamp_csv('a,b', 3).needs_quoting is False
 assert m.url.clamp_url('a b', 3).text == 'a'
 assert m.xml.clamp_xml('a&b', 5).text == 'a'
 assert m.cstr.clamp_until_nul('a\\x00b', 5).text == 'a'
+assert m.cstr.clamp_nul_sanitized('a\\x00b', 4).sanitized_len == 4
+assert m.cstr.clamp_nul_sanitized_for_suffix('a\\x00bc', 5, 1).end == 2
 assert m.hygiene.contains_bidi_control('x\\u202ey') is True
 
 sc = m.StreamChunker(4)
