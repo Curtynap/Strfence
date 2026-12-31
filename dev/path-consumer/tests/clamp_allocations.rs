@@ -529,3 +529,185 @@ fn bounded_writer_apis_make_no_allocation_request() {
     assert!(!allocated);
     assert_eq!(empty_orig, 4);
 }
+
+#[test]
+fn url_apis_make_no_allocation_request() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let text = "café 100%~_-. 日本語 🦀";
+    let bytes = text.as_bytes();
+    let mut dst = [0_u8; 24];
+    let mut fmt_buf = [0_u8; 64];
+
+    let (enc_len, allocated) = observe(|| strfence::url::percent_encoded_len(black_box(text)));
+    assert!(!allocated);
+    assert!(enc_len > text.len());
+
+    let (clamped, allocated) =
+        observe(|| strfence::url::clamp_str_percent_encoded(black_box("aé"), black_box(6)));
+    assert!(!allocated);
+    assert_eq!(clamped.text(), "a");
+    assert_eq!(clamped.encoded_len(), 1);
+    assert!(clamped.was_truncated());
+
+    let (fit_suf, allocated) = observe(|| {
+        strfence::url::clamp_str_percent_encoded_for_suffix(black_box("a b"), black_box(5), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(fit_suf.text(), "a b");
+    assert!(!fit_suf.was_truncated());
+
+    let (cut_suf, allocated) = observe(|| {
+        strfence::url::clamp_str_percent_encoded_for_suffix(black_box(text), black_box(16), 3)
+    });
+    assert!(!allocated);
+    assert!(cut_suf.was_truncated());
+    assert!(cut_suf.encoded_len() + 3 <= 16);
+
+    let (over_suf, allocated) = observe(|| {
+        strfence::url::clamp_str_percent_encoded_for_suffix(black_box(text), black_box(2), 5)
+    });
+    assert!(!allocated);
+    assert_eq!(over_suf.text(), "");
+    assert!(over_suf.was_truncated());
+
+    let (written_fmt, allocated) = observe(|| {
+        let mut w = strfence::writer::BoundedWriter::new(black_box(&mut fmt_buf));
+        strfence::url::write_percent_encoded(&mut w, black_box("café 100%")).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), "caf%C3%A9%20100%25");
+        res.written_bytes()
+    });
+    assert!(!allocated);
+    assert_eq!(written_fmt, 18);
+
+    let (written_into, allocated) =
+        observe(|| strfence::url::write_percent_encoded_into(black_box(&mut dst), black_box(text)));
+    assert!(!allocated);
+    assert!(written_into.written_bytes() <= dst.len());
+
+    let (empty_into, allocated) =
+        observe(|| strfence::url::write_percent_encoded_into(&mut [], black_box(text)));
+    assert!(!allocated);
+    assert_eq!(empty_into.written_bytes(), 0);
+    assert!(empty_into.was_truncated());
+
+    let (utf8_ok, allocated) =
+        observe(|| strfence::url::clamp_utf8_percent_encoded(black_box(bytes), black_box(16)));
+    assert!(!allocated);
+    assert!(utf8_ok.unwrap().encoded_len() <= 16);
+
+    let mut mib = vec![b'a'; ONE_MIB];
+    let (valid_mib, allocated) = observe(|| {
+        strfence::url::clamp_utf8_percent_encoded_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    let valid_mib = valid_mib.unwrap();
+    assert_eq!(valid_mib.original_len(), ONE_MIB);
+    assert_eq!(valid_mib.encoded_len(), 4093);
+
+    mib[ONE_MIB - 1] = 0xff;
+    for cap in [0, 16, 4096] {
+        let (err, allocated) =
+            observe(|| strfence::url::clamp_utf8_percent_encoded(black_box(&mib), black_box(cap)));
+        assert!(!allocated, "url 1 MiB tail invalid cap {cap}");
+        assert_eq!(err.unwrap_err().valid_up_to(), ONE_MIB - 1);
+    }
+
+    mib[64] = 0xff;
+    let (early_err, allocated) = observe(|| {
+        strfence::url::clamp_utf8_percent_encoded_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(early_err.unwrap_err().valid_up_to(), 64);
+}
+
+#[test]
+fn xml_apis_make_no_allocation_request() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let text = "<tag attr=\"a&'b'\">café 🦀</tag>";
+    let bytes = text.as_bytes();
+    let mut dst = [0_u8; 24];
+    let mut fmt_buf = [0_u8; 96];
+
+    let (esc_len, allocated) = observe(|| strfence::xml::xml_escaped_len(black_box(text)));
+    assert!(!allocated);
+    assert!(esc_len > text.len());
+
+    let (clamped, allocated) =
+        observe(|| strfence::xml::clamp_str_xml_escaped(black_box("a&b"), black_box(5)));
+    assert!(!allocated);
+    assert_eq!(clamped.text(), "a");
+    assert_eq!(clamped.escaped_len(), 1);
+    assert!(clamped.was_truncated());
+
+    let (fit_suf, allocated) = observe(|| {
+        strfence::xml::clamp_str_xml_escaped_for_suffix(black_box("a<b"), black_box(6), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(fit_suf.text(), "a<b");
+    assert!(!fit_suf.was_truncated());
+
+    let (cut_suf, allocated) = observe(|| {
+        strfence::xml::clamp_str_xml_escaped_for_suffix(black_box(text), black_box(16), 3)
+    });
+    assert!(!allocated);
+    assert!(cut_suf.was_truncated());
+    assert!(cut_suf.escaped_len() + 3 <= 16);
+
+    let (over_suf, allocated) = observe(|| {
+        strfence::xml::clamp_str_xml_escaped_for_suffix(black_box(text), black_box(2), 5)
+    });
+    assert!(!allocated);
+    assert_eq!(over_suf.text(), "");
+    assert!(over_suf.was_truncated());
+
+    let (written_fmt, allocated) = observe(|| {
+        let mut w = strfence::writer::BoundedWriter::new(black_box(&mut fmt_buf));
+        strfence::xml::write_xml_escaped(&mut w, black_box("<a&\"'b>")).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), "&lt;a&amp;&quot;&#39;b&gt;");
+        res.written_bytes()
+    });
+    assert!(!allocated);
+    assert_eq!(written_fmt, 26);
+
+    let (written_into, allocated) =
+        observe(|| strfence::xml::write_xml_escaped_into(black_box(&mut dst), black_box(text)));
+    assert!(!allocated);
+    assert!(written_into.written_bytes() <= dst.len());
+
+    let (empty_into, allocated) =
+        observe(|| strfence::xml::write_xml_escaped_into(&mut [], black_box(text)));
+    assert!(!allocated);
+    assert_eq!(empty_into.written_bytes(), 0);
+    assert!(empty_into.was_truncated());
+
+    let (utf8_ok, allocated) =
+        observe(|| strfence::xml::clamp_utf8_xml_escaped(black_box(bytes), black_box(16)));
+    assert!(!allocated);
+    assert!(utf8_ok.unwrap().escaped_len() <= 16);
+
+    let mut mib = vec![b'a'; ONE_MIB];
+    let (valid_mib, allocated) = observe(|| {
+        strfence::xml::clamp_utf8_xml_escaped_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    let valid_mib = valid_mib.unwrap();
+    assert_eq!(valid_mib.original_len(), ONE_MIB);
+    assert_eq!(valid_mib.escaped_len(), 4093);
+
+    mib[ONE_MIB - 1] = 0xff;
+    for cap in [0, 16, 4096] {
+        let (err, allocated) =
+            observe(|| strfence::xml::clamp_utf8_xml_escaped(black_box(&mib), black_box(cap)));
+        assert!(!allocated, "xml 1 MiB tail invalid cap {cap}");
+        assert_eq!(err.unwrap_err().valid_up_to(), ONE_MIB - 1);
+    }
+
+    mib[64] = 0xff;
+    let (early_err, allocated) = observe(|| {
+        strfence::xml::clamp_utf8_xml_escaped_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(early_err.unwrap_err().valid_up_to(), 64);
+}

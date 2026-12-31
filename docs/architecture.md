@@ -72,6 +72,28 @@ whole-input validation.
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
   escaped output directly into `core::fmt::Write` or `&mut [u8]`.
+- For RFC 3986 percent-encoded URL budgets, `strfence::url` provides saturating
+  64-byte-chunked measurement (`percent_encoded_len`), single-pass
+  `O(max_encoded_bytes)` clamping (`clamp_str_percent_encoded`,
+  `clamp_str_percent_encoded_for_suffix`, `clamp_utf8_percent_encoded`,
+  `clamp_utf8_percent_encoded_for_suffix`), and zero-allocation encoders
+  (`write_percent_encoded`, `write_percent_encoded_into`). Unreserved bytes
+  (`A-Za-z0-9-._~`) pass through verbatim (1 byte) while all other bytes expand
+  to uppercase `%XX` (3 bytes; 2/3/4-byte UTF-8 scalars expand to 6/9/12 bytes
+  and are never split). Because `encoded_len >= raw_len`, raw-byte entrypoints
+  delegate to `clamp_utf8(input, max_encoded_bytes)` to reuse Strfence's SIMD
+  tail validator and preserve exact `core::str::from_utf8` error offsets.
+- For XML 1.0 and HTML4/HTML5 escaped budgets, `strfence::xml` provides
+  saturating length measurement (`xml_escaped_len`), single-pass
+  `O(max_escaped_bytes)` clamping (`clamp_str_xml_escaped`,
+  `clamp_str_xml_escaped_for_suffix`, `clamp_utf8_xml_escaped`,
+  `clamp_utf8_xml_escaped_for_suffix`), and zero-allocation writers
+  (`write_xml_escaped`, `write_xml_escaped_into`). It escapes `&` (`&amp;`),
+  `<` (`&lt;`), `>` (`&gt;`), `"` (`&quot;`), and `'` (`&#39;`) without ever
+  half-emitting an entity reference or splitting a UTF-8 scalar, and delegates
+  raw-byte entrypoints to `clamp_utf8(input, max_escaped_bytes)` (since
+  `escaped_len >= raw_len`) for SIMD tail validation and exact `Utf8Error`
+  parity.
 - For C-FFI diagnostic buffers, `strfence::cstr` provides both NUL-fenced
   truncation (`clamp_str_until_nul`, `clamp_utf8_until_nul`,
   `write_cstr_prefix`) and `\0`-to-U+FFFD sanitization within a strict byte cap
@@ -118,7 +140,7 @@ the error at offset 10. Recovery returns `ij`. A caller that needs to
 reject the entire input before emitting anything should use `chunk_utf8`
 on the complete byte slice instead.
 
-### Validation, single previews and readers
+### Validation, single previews, writers and readers
 
 - **`Utf8StreamValidator`** maintains a 3-byte carry buffer and a `u64` byte
   offset, validates complete chunk interiors using Strfence's SIMD-accelerated
@@ -131,6 +153,17 @@ on the complete byte slice instead.
   buffer, copies only the leading bytes that fit plus a single `first_dropped_byte`
   sentinel, and backs off at most 3 bytes on `finish()` to guarantee a valid
   scalar boundary in `O(prefix_buf.len())` memory with zero heap allocation.
+- **`ChunkWriter<'buf, F>`** (behind the opt-in `std` Cargo feature, off by
+  default) wraps `StreamChunker<'buf>` via internal `no_std` fallible push,
+  flush, and finish helpers to implement `std::io::Write` (`write`,
+  `write_all`, `flush`) with explicit `finish()` and one-time `recover()`,
+  using only the caller-supplied `&mut [u8]` buffer (`>= 4` bytes). It maps
+  `StreamUtf8Error` to `ErrorKind::InvalidData`, `OffsetOverflow` to
+  `ErrorKind::InvalidInput`, and `Finished` to `ErrorKind::Other`; halts
+  immediately on sink `io::Error` and latches failure fail-closed (overriding
+  `write_all` and remapping `Interrupted` to `Other` on subsequent calls so
+  `io::copy` and `write_all` never loop or duplicate chunks); and uses
+  metadata-only `Debug`.
 - **`clamp_reader` and `read_utf8_stream`** (behind the opt-in `std` Cargo
   feature, off by default) wrap `std::io::Read` in 8 KiB stack chunks with
   `Interrupted` retries, exact `max_input_bytes + 1` limit probing, fallible
@@ -335,7 +368,8 @@ and Windows (`stable`) with pinned Python `3.14`:
 - **Dual `#![no_std]` checks:** runs both `cargo check --lib --offline` (debug
   non-test) and `cargo check --lib --release --offline` (release non-test SIMD
   path) across every matrix entry. Both Linux jobs also build for
-  `riscv64gc-unknown-none-elf` without default features.
+  `riscv64gc-unknown-none-elf` and `wasm32-unknown-unknown` without default
+  features.
 - **Core and example tests:** runs debug and `--release` unit, integration,
   doctest, `diagnostic_preview`, `strfence_bench`, and `dev/path-consumer`
   zero-allocation suites across every matrix entry.
