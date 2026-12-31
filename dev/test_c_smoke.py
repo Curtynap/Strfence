@@ -1,5 +1,6 @@
-"""Keep the C smoke driver portable and the CI C-FFI steps honest."""
+"""Keep the C smoke driver portable, the header's in-place storage macros MSVC-safe, and the CI C-FFI steps honest."""
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -114,6 +115,41 @@ class SmokeDriverTests(unittest.TestCase):
                 c_smoke.cargo_native_static_libs_output("bindings/c/Cargo.toml")
 
 
+class HeaderContractTests(unittest.TestCase):
+    """MSVC's preprocessor only accepts a number token inside `__declspec(align(...))`, so the
+    storage macros must reach it through plain integer literals, never cast expressions."""
+
+    HEADER = (REPO / "bindings/c/include/strfence.h").read_text(encoding="utf-8")
+
+    def test_storage_macros_pass_plain_literals_to_the_alignment_specifier(self):
+        joined = self.HEADER.replace("\\\n", " ")
+        defines = {}
+        for name, body in re.findall(r"^#define\s+(\w+)(?:\([^)]*\))?\s*(.*)$", joined, re.MULTILINE):
+            defines[name] = body.strip()
+        for kind in ("UTF8_VALIDATOR", "STREAM_CLAMPER", "STREAM_CHUNKER", "WRITER"):
+            size = defines[f"STRFENCE_{kind}_SIZE_LITERAL"]
+            alignment = defines[f"STRFENCE_{kind}_ALIGN_LITERAL"]
+            with self.subTest(kind=kind):
+                self.assertRegex(size, r"^\d+$", "size literal must be a plain decimal integer")
+                self.assertRegex(alignment, r"^\d+$", "align literal must be a plain decimal integer")
+                storage = defines[f"STRFENCE_{kind}_STORAGE"].split()
+                self.assertEqual(
+                    storage,
+                    ["STRFENCE_ALIGNED_STORAGE(name,", f"STRFENCE_{kind}_SIZE_LITERAL,",
+                     f"STRFENCE_{kind}_ALIGN_LITERAL)"],
+                    "the storage macro must forward only the _LITERAL forms",
+                )
+                self.assertEqual(
+                    defines[f"STRFENCE_{kind}_SIZE"].replace(" ", ""),
+                    f"((size_t)STRFENCE_{kind}_SIZE_LITERAL)",
+                )
+                self.assertEqual(
+                    defines[f"STRFENCE_{kind}_ALIGN"].replace(" ", ""),
+                    f"((size_t)STRFENCE_{kind}_ALIGN_LITERAL)",
+                )
+        self.assertNotIn("STRFENCE_ALIGNED(align)", self.HEADER)
+
+
 def _ci_step(workflow, name):
     return workflow.split(f"      - name: {name}\n")[1].split("      - name:")[0]
 
@@ -147,6 +183,11 @@ class CIWiringTests(unittest.TestCase):
         smoke = self.workflow.index("- name: Test C99/C11 FFI bindings (debug, release, and C smoke)\n")
         install = self.workflow.index("- name: Install the C bindings and consume them through pkg-config and CMake\n")
         self.assertLess(smoke, install)
+
+    def test_ci_keeps_end_of_life_python_39_on_the_last_setup_python_v6(self):
+        job = self.workflow.split("\n  bindings-python:\n")[1].split("\n  sanitizers:\n")[0]
+        self.assertIn("matrix.python == '3.9' && 'ece7cb06caefa5fff74198d8649806c4678c61a1'", job)
+        self.assertIn("'3.9'", job)
 
     def test_ci_sanitizer_job_is_pinned_and_covers_miri_asan_and_ubsan(self):
         job = self.workflow.split("\n  sanitizers:\n")[1]

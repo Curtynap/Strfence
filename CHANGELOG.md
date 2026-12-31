@@ -31,7 +31,9 @@
   `strfence_cstr_writer_init`, and `strfence_bounded_writer_init`, using the
   `STRFENCE_*_STORAGE(name)` macros and the target-independent
   `STRFENCE_*_SIZE`/`_ALIGN` lower bounds with `strfence_*_sizeof()` and
-  `strfence_*_alignof()` queries; in-place handles are released with the
+  `strfence_*_alignof()` queries (the storage macros forward plain integer
+  `*_LITERAL` forms because MSVC only accepts a number token inside
+  `__declspec(align(...))`); in-place handles are released with the
   matching `*_deinit` and perform no heap allocation when the caller supplies
   the working buffer. Adds `strfence_floor_char_boundary`,
   `strfence_clamp_chars`, and `strfence_clamp_chars_for_suffix`, and the
@@ -93,8 +95,10 @@
   verification on Linux, macOS, and Windows for both toolchains; replace the
   staged-library `bindings-python` job with a nine-entry matrix
   (`ubuntu-latest` on CPython 3.9–3.14 and free-threaded 3.14t plus
-  `macos-latest` and `windows-latest` on 3.14) that fetches the locked
-  dependency set, runs Clippy, builds real wheels from the checkout and (on
+  `macos-latest` and `windows-latest` on 3.14; the end-of-life 3.9 entry
+  stays on the last `actions/setup-python` v6 release because v7 dropped it)
+  that fetches the locked dependency set, runs Clippy, builds real wheels
+  from the checkout and (on
   one entry) from a standalone sdist, and verifies each with
   `dev/verify_wheel.py`; and add an advisory `sanitizers` job on a pinned
   nightly (Miri and AddressSanitizer over the C FFI tests, UBSan over the C

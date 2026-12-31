@@ -198,7 +198,8 @@ def main(argv=None):
         sys.stderr.write(f"missing static library: {library}\n")
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="strfence-c-smoke-") as tmp:
+    # A cleanup failure (transient Windows file locks) must not mask the compiler's diagnostic.
+    with tempfile.TemporaryDirectory(prefix="strfence-c-smoke-", ignore_cleanup_errors=True) as tmp:
         exe_dir = Path(tmp)
         executable = exe_dir / smoke_executable("c_smoke")
         if os.name == "nt":

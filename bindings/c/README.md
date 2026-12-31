@@ -105,8 +105,11 @@ strfence_json_writer_finish(json, &json_result);
 | `StrfenceBoundedWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_bounded_writer_init(writer, dst, dst_len, suffix, suffix_len, out_error)` | none needed |
 
 The `STRFENCE_*_SIZE` / `STRFENCE_*_ALIGN` constants are lower bounds that
-hold on every supported target; `strfence_*_sizeof()` and
-`strfence_*_alignof()` report the exact values at runtime. Storage must be
+hold on every target; `strfence_*_sizeof()` and `strfence_*_alignof()` report
+the exact values at runtime. (The `STRFENCE_*_SIZE_LITERAL` / `_ALIGN_LITERAL`
+forms behind them exist because MSVC only accepts a number token inside
+`__declspec(align(...))`; the storage macros forward those, so the public
+constants stay `size_t`-typed.) Storage must be
 aligned to the reported alignment (`STRFENCE_STATUS_INVALID_ARGUMENT`
 otherwise), caller-borrowed buffers must outlive the handle and stay
 unmodified while borrowed, and `deinit` must receive the same pointer that

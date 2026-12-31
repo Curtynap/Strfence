@@ -505,7 +505,9 @@ and Windows (`stable`) with pinned Python `3.14`:
 - **Python bindings (`bindings-python` job):** runs separately from the 6
   offline core jobs on Rust `stable` across `ubuntu-latest` with CPython
   `3.9`–`3.14` and free-threaded `3.14t` plus `macos-latest` and
-  `windows-latest` on `3.14`. Each entry fetches the locked PyO3 dependency
+  `windows-latest` on `3.14`; the end-of-life 3.9 entry uses the last
+  `actions/setup-python` v6 release because v7 no longer serves it. Each
+  entry fetches the locked PyO3 dependency
   set (`cargo +stable fetch --locked`), configures `PYO3_PYTHON`, runs
   `cargo +stable test --locked --offline --no-default-features` and Clippy
   (`-D warnings`), builds a real wheel from the checkout with
