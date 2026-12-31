@@ -19,18 +19,30 @@
 //! - **Live streaming:** [`stream`] handles arbitrary read splits inside a
 //!   caller-supplied buffer with `flush()`, `u64` error offsets, fail-closed
 //!   latching, and one-time `recover()`.
+//! - **Line- & word-boundary previews:** [`preview`] clamps to whole LF/CRLF
+//!   lines (never leaving an orphan bare `\r`), caps combined line and byte
+//!   budgets (`clamp_str_max_lines`), and breaks on Unicode whitespace word
+//!   boundaries with clean scalar fallback and optional suffix reservation.
 //! - **Wire & FFI byte budgets:** [`json`] fits RFC 8259 JSON-escaped output
-//!   within an escaped byte cap; [`url`] fits RFC 3986 percent-encoded output
-//!   within an encoded byte cap; [`xml`] fits XML/HTML-escaped output within an
-//!   escaped byte cap; [`cstr`] handles NUL-fenced and `\0`-to-U+FFFD C-FFI
-//!   buffers; [`utf16`] measures and clamps to UTF-16 code-unit limits (LSP,
-//!   JavaScript, JVM, Win32, SQL) without splitting UTF-8 scalars or UTF-16
-//!   surrogate pairs; [`clamp_str_for_suffix`] and
-//!   [`clamp_str_chars_for_suffix`] reserve marker room only on truncation.
-//! - **Bounded formatting:** [`writer::BoundedWriter`] implements infallible
-//!   [`core::fmt::Write`] into a caller-supplied `&mut [u8]` on Unicode scalar
-//!   boundaries with optional truncation-suffix reservation and zero heap
-//!   allocations.
+//!   within an escaped byte cap; [`csv`] fits RFC 4180 CSV fields (tracking
+//!   surrounding `"..."` transitions and doubled `""` quotes) within an encoded
+//!   byte cap; [`url`] fits RFC 3986 percent-encoded output within an encoded
+//!   byte cap; [`xml`] fits XML/HTML-escaped output within an escaped byte cap;
+//!   [`cstr`] handles NUL-fenced and `\0`-to-U+FFFD C-FFI buffers; [`utf16`]
+//!   measures and clamps to UTF-16 code-unit limits (LSP, JavaScript, JVM,
+//!   Win32, SQL) without splitting UTF-8 scalars or UTF-16 surrogate pairs;
+//!   [`clamp_str_for_suffix`] and [`clamp_str_chars_for_suffix`] reserve marker
+//!   room only on truncation.
+//! - **Bounded & streaming encoded formatting:** [`writer::BoundedWriter`]
+//!   implements infallible [`core::fmt::Write`] into a caller-supplied
+//!   `&mut [u8]` on Unicode scalar boundaries with optional truncation-suffix
+//!   reservation; [`stream_encode`] provides infallible streaming
+//!   [`core::fmt::Write`] writers emitting JSON-escaped
+//!   ([`stream_encode::BoundedJsonWriter`]), percent-encoded
+//!   ([`stream_encode::BoundedUrlWriter`]), XML/HTML-escaped
+//!   ([`stream_encode::BoundedXmlWriter`]), and NUL-terminated C-FFI
+//!   ([`stream_encode::BoundedCStrWriter`]) output directly into `&mut [u8]`
+//!   with zero heap allocations.
 //! - **Display hygiene:** [`hygiene`] detects Trojan Source bidirectional
 //!   controls (`CVE-2021-42574`), terminal escapes, `U+2028`/`U+2029`, and
 //!   bare-`\r` overwrite spoofing.
@@ -72,9 +84,12 @@ pub use truncate_str as clamp_str;
 pub use truncate_utf8 as clamp_utf8;
 
 pub mod cstr;
+pub mod csv;
 pub mod hygiene;
 pub mod json;
+pub mod preview;
 pub mod stream;
+pub mod stream_encode;
 pub mod url;
 pub mod utf16;
 pub mod writer;
