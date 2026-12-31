@@ -393,6 +393,23 @@ def _wait_process_with_rusage(proc):
     return code, None, None, None
 
 
+def _close_stdin_quietly(proc):
+    """Close `proc.stdin`, tolerating `EPIPE` from a child that exited without draining stdin.
+
+    The adversarial parity cases deliberately run binaries that never read their input
+    (`--help`, invalid arguments, oversized frames), so the final buffered bytes can hit a
+    closed pipe. That is the child's documented behaviour, not a harness failure.
+    """
+    if proc.stdin is None or proc.stdin.closed:
+        return
+    try:
+        proc.stdin.close()
+    except BrokenPipeError:
+        # Closing flushes; the stream is closed afterwards, so the bytes the child
+        # declined to read are simply dropped.
+        pass
+
+
 def _run_single_invocation(cmd, stdin_bytes):
     """Run one subprocess with deadlock-free piped I/O and per-child `wait4` resource metrics."""
     proc = subprocess.Popen(
@@ -421,7 +438,7 @@ def _run_single_invocation(cmd, stdin_bytes):
         except BrokenPipeError:
             pass
         finally:
-            proc.stdin.close()
+            _close_stdin_quietly(proc)
         t_out.join()
         t_err.join()
         code, rss_bytes, user_ms, sys_ms = _wait_process_with_rusage(proc)
@@ -429,8 +446,7 @@ def _run_single_invocation(cmd, stdin_bytes):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-        if proc.stdin is not None and not proc.stdin.closed:
-            proc.stdin.close()
+        _close_stdin_quietly(proc)
         t_out.join()
         t_err.join()
         raise
@@ -568,7 +584,7 @@ def _execute_cli_pass(preview_bin, workload, mode, *, verify_reports=False, time
                 else:
                     _send_and_read(payload, len(payload))
 
-        proc.stdin.close()
+        _close_stdin_quietly(proc)
         trailing = proc.stdout.read(1)
         proc.stdout.close()
         t_err.join()
@@ -577,9 +593,9 @@ def _execute_cli_pass(preview_bin, workload, mode, *, verify_reports=False, time
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-        for pipe in (proc.stdin, proc.stdout):
-            if pipe is not None and not pipe.closed:
-                pipe.close()
+        _close_stdin_quietly(proc)
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
         t_err.join()
         raise
     elapsed_ns = time.perf_counter_ns() - start

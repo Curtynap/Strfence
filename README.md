@@ -286,28 +286,50 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
 - **C99/C11 FFI (`bindings/c/`, crate `strfence-ffi`):** Zero-dependency
   wrapper exposing `bindings/c/include/strfence.h` (`#ifdef __cplusplus`
   guarded) as `staticlib`, `cdylib`, and `rlib`. Covers UTF-8 truncation,
-  suffix reservation, stack-allocated `StrfenceChunkCursor` iteration, opaque
-  streaming handles (`StrfenceUtf8Validator`, `StrfenceStreamClamper`,
-  `StrfenceStreamChunker`), `preview`, `utf16`, `json`, `csv`, `url`, `xml`,
-  `cstr`, and `hygiene`. Enforces strict non-null pointer and `PTRDIFF_MAX`
-  length checks, rejects overlapping buffers, catches Rust panics at the
-  `extern "C"` boundary (`STRFENCE_STATUS_INTERNAL_ERROR`), and keeps all
-  status/error outputs free of payload bytes. Build and test offline from the
-  checkout root with `cargo test --offline --manifest-path bindings/c/Cargo.toml`
-  and `cargo build --release --offline --manifest-path bindings/c/Cargo.toml`
-  (see `bindings/c/README.md`).
-- **Python (`bindings/python/`, crate `strfence-py`):** PyO3 (`0.29.3`)
-  extension (`strfence._strfence`, built with `maturin` or `cargo` against
-  `strfence = { path = "../.." }`, targeting Python 3.9–3.14) with PEP 561
-  typing metadata (`py.typed` and `__init__.pyi`). Accepts `str` (PEP 393
-  fast paths) and 1D C-contiguous byte buffers (`bytes`, `bytearray`,
-  `memoryview`, `array.array('B')`), releases the GIL (`py.detach`) during
-  native work, returns zero-copy `.slice(buf)` `memoryview` slices and
-  metadata-only `__repr__` values, rejects lone UTF-16 surrogates and invalid
-  UTF-8 fail-closed (`StrfenceUtf8Error`) without leaking payload bytes, and
-  exposes pull-based streaming (`Utf8StreamValidator`, `StreamClamper`,
-  `StreamChunker`) plus submodules `preview`, `utf16`, `json`, `csv`, `url`,
-  `xml`, `cstr`, and `hygiene` (see `bindings/python/README.md`).
+  suffix reservation, scalar-count clamping (`strfence_clamp_chars*`),
+  `strfence_floor_char_boundary`, stack-allocated `StrfenceChunkCursor`
+  iteration, opaque streaming handles (`StrfenceUtf8Validator`,
+  `StrfenceStreamClamper`, `StrfenceStreamChunker`), incremental encoded
+  writers (`StrfenceJsonWriter`, `StrfenceUrlWriter`, `StrfenceXmlWriter`,
+  `StrfenceCStrWriter`, `StrfenceBoundedWriter`), `preview`, `utf16`, `json`,
+  `csv`, `url`, `xml`, `cstr`, and `hygiene`. Every streaming handle and
+  writer can be built directly in caller-provided storage with the
+  `strfence_*_init` functions and `STRFENCE_*_STORAGE` macros, so `no_std`
+  and embedded consumers never need the heap-allocating `*_new`/`*_free`
+  pairs. Enforces strict non-null pointer and `PTRDIFF_MAX` length checks,
+  rejects overlapping buffers, catches Rust panics at the `extern "C"`
+  boundary (`STRFENCE_STATUS_INTERNAL_ERROR`), and keeps all status/error
+  outputs free of payload bytes. Build and test offline from the checkout
+  root with `cargo test --offline --manifest-path bindings/c/Cargo.toml`, run
+  the C smoke test on Linux, macOS, and Windows with
+  `python3 -EB dev/c_smoke.py`, and install the header and static library
+  with pkg-config and CMake package metadata through
+  `python3 -EB dev/install_c_bindings.py --prefix <dir> --verify` (see
+  `bindings/c/README.md`).
+- **Python (`bindings/python/`, crate `strfence-py`):** PyO3 (`0.29.3`,
+  locked `Cargo.lock`) extension (`strfence._strfence`, built with `maturin`
+  or `pip wheel` against `strfence = { path = "../.." }`, targeting CPython
+  3.9–3.14 including free-threaded 3.14t) with PEP 561 typing metadata
+  (`py.typed` and `__init__.pyi`) and license files inside every wheel.
+  Accepts `str` (PEP 393 fast paths) and 1D C-contiguous byte buffers
+  (`bytes`, `bytearray`, `memoryview`, `array.array('B')`), releases the GIL
+  (`py.detach`) during native work, returns zero-copy `.slice(buf)`
+  `memoryview` slices and metadata-only `__repr__` values, rejects lone
+  UTF-16 surrogates and invalid UTF-8 fail-closed (`StrfenceUtf8Error`)
+  without leaking payload bytes, and exposes pull-based streaming
+  (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`) whose chunking
+  APIs return `str` or `bytes` per call (`output="str" | "bytes"`) and lend a
+  caller-supplied `bytearray` as scratch space (`buffer=`) instead of
+  allocating,
+  `floor_char_boundary` and `truncate_chars*`, incremental writers
+  (`strfence.writer.JsonWriter`, `UrlWriter`, `XmlWriter`, `CStrWriter`,
+  `BoundedWriter`), `io` adapters (`strfence.io.clamp_reader`,
+  `read_utf8_stream`, and the file-object `ChunkWriter`), and submodules
+  `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`, and `hygiene`
+  with single-character predicates (see `bindings/python/README.md`). CI
+  builds real wheels from the checkout and from a standalone sdist for every
+  supported interpreter, installs them, and runs the test suite against the
+  installed package.
 
 ## Install from Git or a local checkout
 

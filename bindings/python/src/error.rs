@@ -57,12 +57,28 @@ create_exception!(
     "Raised when pushing, flushing, or finishing a stream that has already finished."
 );
 
+create_exception!(
+    strfence,
+    InputLimitExceededError,
+    StrfenceError,
+    "Raised when a reader stream exceeds the caller-supplied `max_input_bytes`; exposes `max_input_bytes`."
+);
+
+/// Builds an `InputLimitExceededError` carrying only the configured ceiling.
+pub fn input_limit_exceeded_to_py(py: Python<'_>, max_input_bytes: u64) -> PyErr {
+    let err = InputLimitExceededError::new_err((format!(
+        "input exceeds the {max_input_bytes}-byte limit"
+    ),));
+    let _ = err.value(py).setattr("max_input_bytes", max_input_bytes);
+    err
+}
+
 /// Builds a `StrfenceUtf8Error` with structured offset metadata and zero payload text.
 pub fn make_utf8_err(
     py: Python<'_>,
     valid_up_to: u64,
     error_len: Option<u8>,
-    chunks: Option<&[String]>,
+    chunks: Option<&Bound<'_, PyList>>,
 ) -> PyErr {
     let msg = match error_len {
         Some(len) => format!("invalid utf-8 sequence of {len} bytes from index {valid_up_to}"),
@@ -73,9 +89,7 @@ pub fn make_utf8_err(
     let _ = exc.setattr("valid_up_to", valid_up_to);
     let _ = exc.setattr("error_len", error_len);
     if let Some(emitted) = chunks {
-        if let Ok(list) = PyList::new(py, emitted) {
-            let _ = exc.setattr("chunks", list);
-        }
+        let _ = exc.setattr("chunks", emitted);
     } else {
         let _ = exc.setattr("chunks", PyList::empty(py));
     }
@@ -92,7 +106,7 @@ pub fn utf8_error_to_py(py: Python<'_>, err: core::str::Utf8Error) -> PyErr {
 pub fn stream_utf8_error_to_py(
     py: Python<'_>,
     err: StreamUtf8Error,
-    chunks: Option<&[String]>,
+    chunks: Option<&Bound<'_, PyList>>,
 ) -> PyErr {
     make_utf8_err(py, err.valid_up_to(), err.error_len(), chunks)
 }
@@ -126,7 +140,7 @@ pub fn chunk_error_to_py(py: Python<'_>, err: CoreChunkError) -> PyErr {
 pub fn stream_chunk_error_to_py(
     py: Python<'_>,
     err: StreamChunkError,
-    chunks: Option<&[String]>,
+    chunks: Option<&Bound<'_, PyList>>,
 ) -> PyErr {
     match err {
         StreamChunkError::BufferTooSmall { provided } => {
@@ -193,5 +207,9 @@ pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("BufferTooSmallError", py.get_type::<BufferTooSmallError>())?;
     m.add("StreamFinishedError", py.get_type::<StreamFinishedError>())?;
+    m.add(
+        "InputLimitExceededError",
+        py.get_type::<InputLimitExceededError>(),
+    )?;
     Ok(())
 }

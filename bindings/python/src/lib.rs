@@ -1,11 +1,25 @@
 //! Python extension bindings for `strfence`.
 
+// The ASCII fast path reads CPython's PEP 393 string representation and the byte
+// inputs rely on the buffer protocol; PyO3 exposes neither on PyPy, so fail at
+// build time with one clear message instead of an opaque `E0599` deep in `input.rs`.
+#[cfg(PyPy)]
+compile_error!(
+    "strfence's Python bindings target CPython 3.9-3.14 (including free-threaded builds); \
+     PyPy lacks the PEP 393 and buffer-protocol C APIs they rely on"
+);
+
 mod error;
 mod input;
+mod io;
 mod results;
 mod stream;
+mod writers;
 
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyString, PyTuple};
+use pyo3::wrap_pyfunction;
 use pyo3::wrap_pymodule;
 
 use input::{run_clamp, run_inspect, run_write_into};
@@ -14,7 +28,8 @@ use results::{
     EscapedWriteResult, NulSanitizedClampResult, NulSanitizedWriteResult, RetainedText,
     UrlClampResult, UrlWriteResult, Utf16ClampResult,
 };
-use stream::ChunkIterator;
+use stream::{BytesChunkIterator, ChunkCore, ChunkIterator, ChunkOutput};
+use strfence::hygiene::{BIDI_CONTROLS, LINE_SEPARATOR_CONTROLS};
 
 fn build_clamp_result(
     retained: RetainedText,
@@ -140,9 +155,84 @@ fn truncate_for_suffix(
     )
 }
 
+/// Returns a lossless chunk iterator over `data` whose chunks each fit within `max_bytes`
+/// (`str` chunks by default, `bytes` chunks with `output="bytes"`).
 #[pyfunction]
-fn chunk(py: Python<'_>, data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<ChunkIterator> {
-    ChunkIterator::from_input(py, data, max_bytes)
+#[pyo3(signature = (data, max_bytes, *, output = "str"))]
+fn chunk(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    max_bytes: usize,
+    output: &str,
+) -> PyResult<Py<PyAny>> {
+    let core = ChunkCore::from_input(py, data, max_bytes)?;
+    match ChunkOutput::parse(output)? {
+        ChunkOutput::Text => Ok(Py::new(py, ChunkIterator { core })?.into_any()),
+        ChunkOutput::Bytes => Ok(Py::new(py, BytesChunkIterator { core })?.into_any()),
+    }
+}
+
+/// Returns the largest byte offset `<= min(index, len(data))` that lies on a Unicode scalar
+/// boundary. Byte buffers are validated as strict UTF-8 in full before the boundary is computed.
+#[pyfunction]
+fn floor_char_boundary(py: Python<'_>, data: &Bound<'_, PyAny>, index: usize) -> PyResult<usize> {
+    run_inspect(
+        py,
+        data,
+        |s, _is_ascii| strfence::floor_char_boundary(s, index),
+        |bytes| {
+            let s = core::str::from_utf8(bytes)?;
+            Ok(strfence::floor_char_boundary(s, index))
+        },
+    )
+}
+
+/// Borrows the longest prefix of `data` containing at most `max_chars` Unicode scalar values.
+#[pyfunction]
+fn truncate_chars(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    max_chars: usize,
+) -> PyResult<ClampResult> {
+    run_clamp(
+        py,
+        data,
+        |s, _is_ascii| {
+            let res = strfence::clamp_str_chars(s, max_chars);
+            (res.text().len(), res.original_len(), ())
+        },
+        |bytes| {
+            let s = core::str::from_utf8(bytes)?;
+            let res = strfence::clamp_str_chars(s, max_chars);
+            Ok((res.text().len(), res.original_len(), ()))
+        },
+        build_clamp_result,
+    )
+}
+
+/// Borrows a prefix of at most `max_chars` scalars, reserving `suffix_chars` only when the
+/// input has more than `max_chars` scalars.
+#[pyfunction]
+fn truncate_chars_for_suffix(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    max_chars: usize,
+    suffix_chars: usize,
+) -> PyResult<ClampResult> {
+    run_clamp(
+        py,
+        data,
+        |s, _is_ascii| {
+            let res = strfence::clamp_str_chars_for_suffix(s, max_chars, suffix_chars);
+            (res.text().len(), res.original_len(), ())
+        },
+        |bytes| {
+            let s = core::str::from_utf8(bytes)?;
+            let res = strfence::clamp_str_chars_for_suffix(s, max_chars, suffix_chars);
+            Ok((res.text().len(), res.original_len(), ()))
+        },
+        build_clamp_result,
+    )
 }
 
 #[pymodule]
@@ -331,6 +421,9 @@ mod utf16 {
 #[pymodule]
 mod json {
     use super::*;
+
+    #[pymodule_export]
+    use crate::writers::JsonWriter;
 
     #[pyfunction]
     fn json_escaped_len(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
@@ -532,6 +625,9 @@ mod csv {
 mod url {
     use super::*;
 
+    #[pymodule_export]
+    use crate::writers::UrlWriter;
+
     #[pyfunction]
     fn percent_encoded_len(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
         run_inspect(
@@ -617,6 +713,9 @@ mod url {
 mod xml {
     use super::*;
 
+    #[pymodule_export]
+    use crate::writers::XmlWriter;
+
     #[pyfunction]
     fn xml_escaped_len(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
         run_inspect(
@@ -701,6 +800,9 @@ mod xml {
 #[pymodule]
 mod cstr {
     use super::*;
+
+    #[pymodule_export]
+    use crate::writers::CStrWriter;
 
     #[pyfunction]
     fn clamp_until_nul(
@@ -825,9 +927,74 @@ mod cstr {
     }
 }
 
+/// Extracts exactly one Unicode scalar from a one-character `str`.
+fn single_char(py: Python<'_>, ch: &Bound<'_, PyAny>) -> PyResult<char> {
+    let py_str = ch
+        .cast::<PyString>()
+        .map_err(|_| PyTypeError::new_err("expected a one-character str"))?;
+    let (_keep, view, _is_ascii) = input::extract_py_str_view(py, py_str)?;
+    // SAFETY: `_keep` stays alive for the rest of this function.
+    let s = unsafe { view.as_str() };
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(single), None) => Ok(single),
+        _ => Err(PyValueError::new_err("expected exactly one character")),
+    }
+}
+
 #[pymodule]
 mod hygiene {
     use super::*;
+
+    #[pymodule_init]
+    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        let py = m.py();
+        m.add(
+            "BIDI_CONTROLS",
+            PyTuple::new(
+                py,
+                BIDI_CONTROLS
+                    .iter()
+                    .map(|ch| ch.to_string())
+                    .collect::<Vec<_>>(),
+            )?,
+        )?;
+        m.add(
+            "LINE_SEPARATOR_CONTROLS",
+            PyTuple::new(
+                py,
+                LINE_SEPARATOR_CONTROLS
+                    .iter()
+                    .map(|ch| ch.to_string())
+                    .collect::<Vec<_>>(),
+            )?,
+        )?;
+        Ok(())
+    }
+
+    /// Returns `True` if `ch` is one of the 12 bidirectional formatting controls
+    /// covered by Trojan Source (`CVE-2021-42574`).
+    #[pyfunction]
+    fn is_bidi_control(py: Python<'_>, ch: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(strfence::hygiene::is_bidi_control(single_char(py, ch)?))
+    }
+
+    /// Returns `True` if `ch` is a potentially deceptive or terminal-affecting control
+    /// character (C0/C1 controls other than `\t`, `\n`, `\r`, DEL, or a bidi control).
+    #[pyfunction]
+    fn is_unsafe_display_control(py: Python<'_>, ch: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(strfence::hygiene::is_unsafe_display_control(single_char(
+            py, ch,
+        )?))
+    }
+
+    /// Returns `True` if `ch` is the Unicode line (`U+2028`) or paragraph (`U+2029`) separator.
+    #[pyfunction]
+    fn is_line_separator_control(py: Python<'_>, ch: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(strfence::hygiene::is_line_separator_control(single_char(
+            py, ch,
+        )?))
+    }
 
     #[pyfunction]
     fn contains_bidi_control(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -972,8 +1139,12 @@ fn _strfence(m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register_exceptions(m)?;
     results::register_results(m)?;
     stream::register_stream(m)?;
+    io::register_chunk_writer(m)?;
     m.add_function(wrap_pyfunction!(truncate, m)?)?;
     m.add_function(wrap_pyfunction!(truncate_for_suffix, m)?)?;
+    m.add_function(wrap_pyfunction!(truncate_chars, m)?)?;
+    m.add_function(wrap_pyfunction!(truncate_chars_for_suffix, m)?)?;
+    m.add_function(wrap_pyfunction!(floor_char_boundary, m)?)?;
     m.add_function(wrap_pyfunction!(chunk, m)?)?;
     m.add_wrapped(wrap_pymodule!(preview))?;
     m.add_wrapped(wrap_pymodule!(utf16))?;
@@ -983,6 +1154,8 @@ fn _strfence(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pymodule!(xml))?;
     m.add_wrapped(wrap_pymodule!(cstr))?;
     m.add_wrapped(wrap_pymodule!(hygiene))?;
+    m.add_wrapped(wrap_pymodule!(writers::writer))?;
+    m.add_wrapped(wrap_pymodule!(io::io_module))?;
     Ok(())
 }
 
@@ -1068,6 +1241,128 @@ try:
 except UnicodeEncodeError as exc:
     assert exc.object == ''
     assert 'SECRET' not in str(exc)
+",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn parity_writers_and_io_adapters_via_embedded_python() {
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_strfence").unwrap();
+            _strfence(&m).unwrap();
+
+            let locals = PyDict::new(py);
+            locals.set_item("m", m).unwrap();
+
+            py.run(
+                c"
+import io
+
+# Parity additions: floor_char_boundary, scalar clamping, hygiene predicates/constants.
+assert m.floor_char_boundary('café', 4) == 3
+assert m.floor_char_boundary('café', 5) == 5
+assert m.floor_char_boundary('café', 999) == 5
+assert m.floor_char_boundary(b'caf\\xc3\\xa9', 4) == 3
+assert m.floor_char_boundary(b'\\xf0\\x9f\\xa6\\x80', 2) == 0
+assert m.truncate_chars('aé€🦀z', 3).text == 'aé€'
+assert m.truncate_chars('aé€🦀z', 3).end == 6
+assert m.truncate_chars(b'a\\xc3\\xa9\\xe2\\x82\\xac\\xf0\\x9f\\xa6\\x80z', 3).text == 'aé€'
+assert m.truncate_chars('abc', 9).was_truncated is False
+assert m.truncate_chars_for_suffix('aé€🦀z', 4, 3).text == 'a'
+assert m.truncate_chars_for_suffix('aé€🦀z', 5, 3).text == 'aé€🦀z'
+assert m.truncate_chars_for_suffix('hello', 2, 5).text == ''
+assert m.hygiene.is_bidi_control('\\u202e') is True
+assert m.hygiene.is_bidi_control('\\u061c') is True
+assert m.hygiene.is_bidi_control('a') is False
+assert m.hygiene.is_unsafe_display_control('\\x1b') is True
+assert m.hygiene.is_unsafe_display_control('\\t') is False
+assert m.hygiene.is_line_separator_control('\\u2028') is True
+assert m.hygiene.is_line_separator_control('\\n') is False
+assert len(m.hygiene.BIDI_CONTROLS) == 12
+assert m.hygiene.BIDI_CONTROLS[0] == '\\u061c'
+assert m.hygiene.LINE_SEPARATOR_CONTROLS == ('\\u2028', '\\u2029')
+
+# Bytes output modes.
+assert list(m.chunk('café!', 4, output='bytes')) == [b'caf', b'\\xc3\\xa9!']
+assert list(m.chunk(b'caf\\xc3\\xa9!', 4)) == ['caf', 'é!']
+sc = m.StreamChunker(4)
+assert sc.push(b'caf\\xc3', output='bytes') == []
+assert sc.push(b'\\xa9!', output='bytes') == [b'caf']
+assert sc.finish(output='bytes') == [b'\\xc3\\xa9!']
+
+# Incremental encoded writers.
+w = m.json.JsonWriter(6)
+w.write('a')
+w.write('\\x00b')
+assert w.written_bytes == 1 and w.original_len == 3 and w.was_truncated
+r = w.finish()
+assert r.text == 'a' and r.bytes == b'a'
+assert r.retained_raw_bytes == 1 and r.dropped_bytes == 2
+try:
+    w.write('x')
+    assert False
+except m.StreamFinishedError:
+    pass
+
+w = m.writer.BoundedWriter(7, suffix='...')
+w.write('café')
+w.write(' world')
+r = w.finish()
+assert r.text == 'caf...' and r.suffix_applied and r.retained_prefix_bytes == 3
+
+w = m.url.UrlWriter(8)
+w.write('a ')
+w.write('é')
+assert w.finish().text == 'a%20'
+
+w = m.xml.XmlWriter(8)
+w.write('a&')
+w.write('🦀')
+assert w.finish().text == 'a&amp;'
+
+cw = m.cstr.CStrWriter(6, nul_sanitized=True)
+cw.write('a\\x00')
+cw.write('bc')
+assert cw.had_nul
+r = cw.finish()
+assert r.bytes_with_nul == b'a\\xef\\xbf\\xbdb\\x00'
+assert r.nul_terminated and r.had_nul and r.was_truncated
+
+cw = m.cstr.CStrWriter(8)
+cw.write('ab\\x00cd')
+r = cw.finish()
+assert r.bytes_with_nul == b'ab\\x00' and r.had_nul
+
+# io adapters.
+sink = io.BytesIO()
+w = m.ChunkWriter(sink, 4)
+assert w.write(b'caf\\xc3') == 4
+assert sink.getvalue() == b''
+assert w.write(b'\\xa9!') == 2
+assert sink.getvalue() == b'caf'
+w.finish()
+assert sink.getvalue() == b'caf\\xc3\\xa9!'
+assert w.closed
+try:
+    w.write(b'x')
+    assert False
+except ValueError:
+    pass
+
+out = m.io.clamp_reader(io.BytesIO(b'caf\\xc3\\xa9 world'), 4)
+assert out.text == 'caf' and out.original_len == 11 and out.dropped_bytes == 8
+assert m.io.read_utf8_stream(io.BytesIO('café'.encode()), 10) == 'café'
+try:
+    m.io.read_utf8_stream(io.BytesIO(b'abcdef'), 3)
+    assert False
+except m.InputLimitExceededError as exc:
+    assert exc.max_input_bytes == 3
+assert repr(out) == 'OwnedStreamClamp(retained_bytes=3, original_len=11, was_truncated=True)'
 ",
                 None,
                 Some(&locals),

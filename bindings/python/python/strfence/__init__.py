@@ -1,21 +1,28 @@
-"""Python bindings for strfence: strict UTF-8/UTF-16 clamping, previews, chunking, streaming, and wire budgets."""
+"""Python bindings for strfence: strict UTF-8/UTF-16 clamping, previews, chunking, streaming, wire budgets, and display hygiene."""
 
 import sys
 
 from . import _strfence
 from ._strfence import (
+    BoundedCStrResult,
+    BoundedWriteResult,
     BufferTooSmallError,
+    BytesChunkIterator,
     CStrWriteResult,
     CharacterTooWideError,
     ChunkError,
     ChunkIterator,
+    ChunkWriter,
     ClampResult,
     CsvClampResult,
     CsvWriteResult,
+    EncodedWriteResult,
     EscapedClampResult,
     EscapedWriteResult,
+    InputLimitExceededError,
     NulSanitizedClampResult,
     NulSanitizedWriteResult,
+    OwnedStreamClamp,
     StreamChunker,
     StreamClamper,
     StreamFinishedError,
@@ -29,13 +36,18 @@ from ._strfence import (
     chunk,
     csv,
     cstr,
+    floor_char_boundary,
     hygiene,
+    io,
     json,
     preview,
     truncate,
+    truncate_chars,
+    truncate_chars_for_suffix,
     truncate_for_suffix,
     url,
     utf16,
+    writer,
     xml,
 )
 
@@ -50,6 +62,8 @@ _SUBMODULES = {
     "xml": xml,
     "cstr": cstr,
     "hygiene": hygiene,
+    "writer": writer,
+    "io": io,
 }
 
 for _name, _mod in _SUBMODULES.items():
@@ -57,18 +71,25 @@ for _name, _mod in _SUBMODULES.items():
 
 __all__ = [
     "__version__",
+    "BoundedCStrResult",
+    "BoundedWriteResult",
     "BufferTooSmallError",
+    "BytesChunkIterator",
     "CStrWriteResult",
     "CharacterTooWideError",
     "ChunkError",
     "ChunkIterator",
+    "ChunkWriter",
     "ClampResult",
     "CsvClampResult",
     "CsvWriteResult",
+    "EncodedWriteResult",
     "EscapedClampResult",
     "EscapedWriteResult",
+    "InputLimitExceededError",
     "NulSanitizedClampResult",
     "NulSanitizedWriteResult",
+    "OwnedStreamClamp",
     "StreamChunker",
     "StreamClamper",
     "StreamFinishedError",
@@ -82,12 +103,17 @@ __all__ = [
     "chunk",
     "csv",
     "cstr",
+    "floor_char_boundary",
     "hygiene",
+    "io",
     "json",
     "preview",
     "truncate",
+    "truncate_chars",
+    "truncate_chars_for_suffix",
     "truncate_for_suffix",
     "url",
     "utf16",
+    "writer",
     "xml",
 ]

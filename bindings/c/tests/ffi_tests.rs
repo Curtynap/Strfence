@@ -924,3 +924,518 @@ fn preview_utf16_wire_cstr_and_hygiene_modules() {
     assert_eq!(m.byte_offset, 2);
     assert_eq!(m.codepoint, u32::from('\r'));
 }
+
+fn aligned_in_place_storage<const N: usize>() -> [u64; N] {
+    [0_u64; N]
+}
+
+#[test]
+fn floor_char_boundary_and_scalar_clamping_parity() {
+    let mut boundary = 0_usize;
+    let mut err = StrfenceUtf8Error::default();
+    let cafe = "café".as_bytes();
+    assert_eq!(
+        unsafe {
+            strfence_floor_char_boundary(cafe.as_ptr(), cafe.len(), 4, &mut boundary, &mut err)
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(boundary, 3);
+    assert_eq!(
+        unsafe {
+            strfence_floor_char_boundary(
+                cafe.as_ptr(),
+                cafe.len(),
+                usize::MAX,
+                &mut boundary,
+                &mut err,
+            )
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(boundary, 5);
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary(b"ok\xff".as_ptr(), 3, 1, &mut boundary, &mut err) },
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!(err.valid_up_to, 2);
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary(ptr::null(), 0, 1, &mut boundary, &mut err) },
+        StrfenceStatus::NullPointer
+    );
+
+    let scalars = "aé€🦀z".as_bytes();
+    assert_eq!(scalars.len(), 11);
+    let mut res = StrfenceClampResult::default();
+    assert_eq!(
+        unsafe { strfence_clamp_chars(scalars.as_ptr(), 11, 3, &mut res, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        res,
+        StrfenceClampResult {
+            retained_len: 6,
+            original_len: 11,
+            dropped_bytes: 5,
+            was_truncated: true
+        }
+    );
+    assert_eq!(
+        unsafe { strfence_clamp_chars(scalars.as_ptr(), 11, 0, &mut res, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(res.retained_len, 0);
+    assert_eq!(
+        unsafe { strfence_clamp_chars(scalars.as_ptr(), 11, 99, &mut res, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(res.retained_len, 11);
+    assert!(!res.was_truncated);
+    assert_eq!(
+        unsafe { strfence_clamp_chars_for_suffix(scalars.as_ptr(), 11, 4, 3, &mut res, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(res.retained_len, 1);
+    assert_eq!(
+        unsafe { strfence_clamp_chars_for_suffix(scalars.as_ptr(), 11, 5, 3, &mut res, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(res.retained_len, 11);
+    assert!(!res.was_truncated);
+    // `suffix_chars > max_chars` never panics; the prefix is simply empty.
+    assert_eq!(
+        unsafe { strfence_clamp_chars_for_suffix(scalars.as_ptr(), 11, 2, 5, &mut res, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(res.retained_len, 0);
+    assert!(res.was_truncated);
+    assert_eq!(
+        unsafe { strfence_clamp_chars(b"ok\xff".as_ptr(), 3, 1, &mut res, &mut err) },
+        StrfenceStatus::InvalidUtf8
+    );
+}
+
+#[test]
+fn in_place_streaming_handles_borrow_caller_buffers_without_heap_handles() {
+    let mut serr = StrfenceStreamUtf8Error::default();
+    let mut scerr = StrfenceStreamChunkError::default();
+
+    // Validator in a caller-owned, 8-byte-aligned slot.
+    let mut vstore = aligned_in_place_storage::<16>();
+    let vptr = vstore.as_mut_ptr().cast::<StrfenceUtf8Validator>();
+    assert_eq!(
+        strfence_utf8_validator_sizeof(),
+        size_of::<StrfenceUtf8Validator>()
+    );
+    assert!(size_of::<StrfenceUtf8Validator>() <= 128);
+    assert_eq!(
+        unsafe { strfence_utf8_validator_init(vptr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_utf8_validator_push(vptr, b"ok".as_ptr(), 2, &mut serr) },
+        StrfenceStatus::Ok
+    );
+    let mut total = 0;
+    assert_eq!(
+        unsafe { strfence_utf8_validator_finish(vptr, &mut total, &mut serr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(total, 2);
+    unsafe { strfence_utf8_validator_deinit(vptr) };
+
+    // Clamper borrowing a 3-byte caller prefix buffer: no library allocation at all.
+    let mut cstore = aligned_in_place_storage::<24>();
+    let cptr = cstore.as_mut_ptr().cast::<StrfenceStreamClamper>();
+    let mut prefix = [0xAA_u8; 3];
+    assert_eq!(
+        unsafe { strfence_stream_clamper_init(cptr, ptr::null_mut(), 3) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_init(cptr, prefix.as_mut_ptr(), usize::MAX) },
+        StrfenceStatus::LengthOverflow
+    );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_init(cptr, prefix.as_mut_ptr(), 3) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_push(cptr, "café".as_ptr(), 5, &mut serr) },
+        StrfenceStatus::Ok
+    );
+    let mut sres = StrfenceStreamClampResult::default();
+    assert_eq!(
+        unsafe { strfence_stream_clamper_finish(cptr, &mut sres, &mut serr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(sres.retained_len, 3);
+    assert_eq!(&prefix[..3], b"caf");
+    let mut dptr: *const u8 = ptr::null();
+    let mut dlen = 0;
+    assert_eq!(
+        unsafe { strfence_stream_clamper_data(cptr, &mut dptr, &mut dlen) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        dptr,
+        prefix.as_ptr(),
+        "data must point into the borrowed caller buffer"
+    );
+    assert_eq!(dlen, 3);
+    unsafe { strfence_stream_clamper_deinit(cptr) };
+    // The caller buffer is still solely owned by the caller after deinit.
+    prefix[0] = 1;
+    assert_eq!(prefix[0], 1);
+
+    // Heap-owning variant from caller storage still releases correctly.
+    let mut hstore = aligned_in_place_storage::<24>();
+    let hptr = hstore.as_mut_ptr().cast::<StrfenceStreamClamper>();
+    assert_eq!(
+        unsafe { strfence_stream_clamper_init_alloc(hptr, usize::MAX) },
+        StrfenceStatus::LengthOverflow
+    );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_init_alloc(hptr, 4) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_push(hptr, b"ok".as_ptr(), 2, &mut serr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_finish(hptr, &mut sres, &mut serr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(sres.retained_len, 2);
+    unsafe { strfence_stream_clamper_deinit(hptr) };
+
+    // Chunker borrowing a 4-byte caller chunk buffer in callback mode.
+    let mut kstore = aligned_in_place_storage::<24>();
+    let kptr = kstore.as_mut_ptr().cast::<StrfenceStreamChunker>();
+    let mut chunk_buf = [0_u8; 4];
+    assert_eq!(
+        unsafe { strfence_stream_chunker_init(kptr, chunk_buf.as_mut_ptr(), 3, &mut scerr) },
+        StrfenceStatus::BufferTooSmall
+    );
+    assert_eq!(scerr.provided_bytes, 3);
+    assert_eq!(
+        unsafe { strfence_stream_chunker_init(kptr, chunk_buf.as_mut_ptr(), 4, &mut scerr) },
+        StrfenceStatus::Ok
+    );
+    let mut acc = CollectedChunks::default();
+    let acc_ptr: *mut CollectedChunks = &mut acc;
+    let got = unsafe {
+        strfence_stream_chunker_push(
+            kptr,
+            "café!".as_ptr(),
+            6,
+            Some(record_chunk),
+            acc_ptr.cast(),
+            &mut scerr,
+        )
+    };
+    assert_eq!(got, StrfenceStatus::Ok);
+    let got = unsafe {
+        strfence_stream_chunker_finish(kptr, Some(record_chunk), acc_ptr.cast(), &mut scerr)
+    };
+    assert_eq!(got, StrfenceStatus::Ok);
+    assert_eq!(acc.data, "café!".as_bytes());
+    assert_eq!(acc.count, 2);
+    unsafe { strfence_stream_chunker_deinit(kptr) };
+
+    let mut status = StrfenceStatus::InternalError;
+    let mut hkstore = aligned_in_place_storage::<24>();
+    let hkptr = hkstore.as_mut_ptr().cast::<StrfenceStreamChunker>();
+    assert_eq!(
+        unsafe { strfence_stream_chunker_init_alloc(hkptr, 2, &mut status, &mut scerr) },
+        StrfenceStatus::BufferTooSmall
+    );
+    assert_eq!(status, StrfenceStatus::BufferTooSmall);
+    assert_eq!(
+        unsafe { strfence_stream_chunker_init_alloc(hkptr, usize::MAX, &mut status, &mut scerr) },
+        StrfenceStatus::LengthOverflow
+    );
+    assert_eq!(
+        unsafe { strfence_stream_chunker_init_alloc(hkptr, 4, &mut status, &mut scerr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(status, StrfenceStatus::Ok);
+    unsafe { strfence_stream_chunker_deinit(hkptr) };
+}
+
+#[derive(Default)]
+struct CollectedChunks {
+    data: Vec<u8>,
+    count: usize,
+}
+
+unsafe extern "C" fn record_chunk(
+    chunk: *const u8,
+    chunk_len: usize,
+    user_data: *mut core::ffi::c_void,
+) {
+    let acc = unsafe { &mut *user_data.cast::<CollectedChunks>() };
+    acc.data
+        .extend_from_slice(unsafe { core::slice::from_raw_parts(chunk, chunk_len) });
+    acc.count += 1;
+}
+
+#[test]
+fn in_place_encoded_writers_match_core_semantics() {
+    let mut err = StrfenceUtf8Error::default();
+    let mut n = 0_usize;
+    let mut b = false;
+
+    // JSON: invalid UTF-8 is rejected before any write; truncation latches and keeps counting.
+    let mut jstore = aligned_in_place_storage::<12>();
+    let jptr = jstore.as_mut_ptr().cast::<StrfenceJsonWriter>();
+    let mut dst = [0_u8; 8];
+    assert_eq!(
+        unsafe { strfence_json_writer_init(jptr, dst.as_mut_ptr(), dst.len()) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_json_writer_capacity(jptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 8);
+    assert_eq!(
+        unsafe { strfence_json_writer_write(jptr, b"a\"b".as_ptr(), 3, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_json_writer_written_bytes(jptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 4);
+    assert_eq!(
+        unsafe { strfence_json_writer_retained_raw_bytes(jptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 3);
+    assert_eq!(
+        unsafe { strfence_json_writer_write(jptr, b"x\xff".as_ptr(), 2, &mut err) },
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!(err.valid_up_to, 1);
+    assert_eq!(
+        unsafe { strfence_json_writer_written_bytes(jptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 4, "a failed write must not touch the buffer");
+    assert_eq!(
+        unsafe { strfence_json_writer_write(jptr, "🦀".as_ptr(), 4, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_json_writer_write(jptr, b"c".as_ptr(), 1, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_json_writer_was_truncated(jptr, &mut b) },
+        StrfenceStatus::Ok
+    );
+    assert!(b);
+    assert_eq!(
+        unsafe { strfence_json_writer_original_len(jptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 8);
+    let mut jr = StrfenceEncodedWriteResult::default();
+    assert_eq!(
+        unsafe { strfence_json_writer_finish(jptr, &mut jr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        jr,
+        StrfenceEncodedWriteResult {
+            written_bytes: 8,
+            retained_raw_bytes: 7,
+            original_len: 8,
+            dropped_bytes: 1,
+            was_truncated: true
+        }
+    );
+    assert_eq!(&dst, b"a\\\"b\xF0\x9F\xA6\x80");
+    assert_eq!(
+        unsafe { strfence_json_writer_init(jptr, ptr::null_mut(), 8) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_json_writer_init(ptr::null_mut(), dst.as_mut_ptr(), 8) },
+        StrfenceStatus::NullPointer
+    );
+
+    // URL
+    let mut ustore = aligned_in_place_storage::<12>();
+    let uptr = ustore.as_mut_ptr().cast::<StrfenceUrlWriter>();
+    let mut udst = [0_u8; 6];
+    assert_eq!(
+        unsafe { strfence_url_writer_init(uptr, udst.as_mut_ptr(), 6) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_url_writer_write(uptr, "a é".as_ptr(), 4, &mut err) },
+        StrfenceStatus::Ok
+    );
+    let mut ur = StrfenceEncodedWriteResult::default();
+    assert_eq!(
+        unsafe { strfence_url_writer_finish(uptr, &mut ur) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        (ur.written_bytes, ur.retained_raw_bytes, ur.original_len),
+        (4, 2, 4)
+    );
+    assert_eq!(&udst[..4], b"a%20");
+
+    // XML
+    let mut xstore = aligned_in_place_storage::<12>();
+    let xptr = xstore.as_mut_ptr().cast::<StrfenceXmlWriter>();
+    let mut xdst = [0_u8; 8];
+    assert_eq!(
+        unsafe { strfence_xml_writer_init(xptr, xdst.as_mut_ptr(), 8) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_xml_writer_write(xptr, "a&🦀".as_ptr(), 6, &mut err) },
+        StrfenceStatus::Ok
+    );
+    let mut xr = StrfenceEncodedWriteResult::default();
+    assert_eq!(
+        unsafe { strfence_xml_writer_finish(xptr, &mut xr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        (xr.written_bytes, xr.retained_raw_bytes, xr.dropped_bytes),
+        (6, 2, 4)
+    );
+    assert_eq!(&xdst[..6], b"a&amp;");
+
+    // C string: sanitized and until-NUL policies, trailing NUL written by finish.
+    let mut cstore = aligned_in_place_storage::<12>();
+    let cptr = cstore.as_mut_ptr().cast::<StrfenceCStrWriter>();
+    let mut cdst = [0_u8; 6];
+    assert_eq!(
+        unsafe { strfence_cstr_writer_init(cptr, cdst.as_mut_ptr(), 6, true) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_writer_payload_capacity(cptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 5);
+    let a_nul = [b'a', 0];
+    assert_eq!(
+        unsafe { strfence_cstr_writer_write(cptr, a_nul.as_ptr(), a_nul.len(), &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_writer_write(cptr, b"bc".as_ptr(), 2, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_writer_had_nul(cptr, &mut b) },
+        StrfenceStatus::Ok
+    );
+    assert!(b);
+    let mut cr = StrfenceBoundedCStrResult::default();
+    assert_eq!(
+        unsafe { strfence_cstr_writer_finish(cptr, &mut cr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        cr,
+        StrfenceBoundedCStrResult {
+            written_bytes: 5,
+            retained_raw_bytes: 3,
+            original_len: 4,
+            dropped_bytes: 1,
+            was_truncated: true,
+            nul_terminated: true,
+            had_nul: true,
+        }
+    );
+    assert_eq!(&cdst, b"a\xEF\xBF\xBDb\0");
+    assert_eq!(
+        unsafe { strfence_cstr_writer_init(cptr, cdst.as_mut_ptr(), 6, false) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_writer_write(cptr, b"ab\0cd".as_ptr(), 5, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_writer_finish(cptr, &mut cr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        (cr.written_bytes, cr.original_len, cr.had_nul),
+        (2, 5, true)
+    );
+    assert_eq!(&cdst[..3], b"ab\0");
+
+    // Bounded writer with suffix reservation; invalid suffix is rejected up front.
+    let mut bstore = aligned_in_place_storage::<12>();
+    let bptr = bstore.as_mut_ptr().cast::<StrfenceBoundedWriter>();
+    let mut bdst = [0_u8; 7];
+    assert_eq!(
+        unsafe {
+            strfence_bounded_writer_init(bptr, bdst.as_mut_ptr(), 7, b"...".as_ptr(), 3, &mut err)
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_bounded_writer_write(bptr, "café".as_ptr(), 5, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_bounded_writer_write(bptr, b" world".as_ptr(), 6, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_bounded_writer_original_len(bptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 11);
+    assert_eq!(
+        unsafe { strfence_bounded_writer_was_truncated(bptr, &mut b) },
+        StrfenceStatus::Ok
+    );
+    assert!(b);
+    let mut br = StrfenceBoundedWriteResult::default();
+    assert_eq!(
+        unsafe { strfence_bounded_writer_finish(bptr, &mut br) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        br,
+        StrfenceBoundedWriteResult {
+            written_bytes: 6,
+            retained_prefix_bytes: 3,
+            original_len: 11,
+            dropped_bytes: 8,
+            was_truncated: true,
+            suffix_applied: true,
+        }
+    );
+    assert_eq!(&bdst[..6], b"caf...");
+    assert_eq!(
+        unsafe {
+            strfence_bounded_writer_init(bptr, bdst.as_mut_ptr(), 7, b"\xff".as_ptr(), 1, &mut err)
+        },
+        StrfenceStatus::InvalidUtf8
+    );
+    // sizeof/alignof queries agree with the real layouts.
+    assert_eq!(
+        strfence_json_writer_sizeof(),
+        size_of::<StrfenceJsonWriter>()
+    );
+    assert_eq!(
+        strfence_bounded_writer_alignof(),
+        align_of::<StrfenceBoundedWriter>()
+    );
+    assert!(size_of::<StrfenceBoundedWriter>() <= 96);
+    assert!(align_of::<StrfenceCStrWriter>() <= 8);
+}

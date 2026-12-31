@@ -215,18 +215,23 @@ jobs:
         run: |
           cargo +${{ matrix.rust }} test --offline --manifest-path bindings/c/Cargo.toml
           cargo +${{ matrix.rust }} test --release --offline --manifest-path bindings/c/Cargo.toml
-          if [[ "$RUNNER_OS" != Windows ]]; then
-            cargo +${{ matrix.rust }} build --release --offline --manifest-path bindings/c/Cargo.toml
-            scratch=$(mktemp -d)
-            trap 'rm -r -- "$scratch"' EXIT
-            cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
-              -I bindings/c/include \
-              bindings/c/tests/c_smoke.c \
-              bindings/c/target/release/libstrfence_ffi.a \
-              -lpthread -ldl -lm \
-              -o "$scratch/c_smoke"
-            "$scratch/c_smoke"
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=python
           fi
+          "$py" -EB dev/c_smoke.py --toolchain '${{ matrix.rust }}'
+      - name: Install the C bindings and consume them through pkg-config and CMake
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=python
+          fi
+          requirements=--require-cmake
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            requirements="$requirements --require-pkg-config"
+          fi
+          # shellcheck disable=SC2086
+          "$py" -EB dev/install_c_bindings.py --prefix "$RUNNER_TEMP/strfence-install" --toolchain '${{ matrix.rust }}' --skip-build --verify $requirements
       - name: Verify the Windows benchmark with LF inputs
         if: runner.os == 'Windows'
         shell: pwsh
@@ -412,7 +417,7 @@ jobs:
 
   bindings-python:
     needs: privacy
-    name: Python bindings (${{ matrix.os }})
+    name: Python bindings (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -420,81 +425,82 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+        include:
+          - os: macos-latest
+            python: "3.14"
+          - os: windows-latest
+            python: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --component clippy
       - name: Configure PYO3_PYTHON
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            py_exe=$(python -c "import sys; print(sys.executable)")
-          else
-            py_exe=$(python3 -c "import sys; print(sys.executable)")
-          fi
+          py_exe=$(python -c "import sys; print(sys.executable)")
           printf 'PYO3_PYTHON=%s\n' "${py_exe%$'\r'}" >> "$GITHUB_ENV"
+      - name: Fetch the locked PyO3 dependency set
+        run: cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
       - name: Run Rust unit tests for Python bindings
-        run: cargo +stable test --no-default-features --manifest-path bindings/python/Cargo.toml
+        run: cargo +stable test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
       - name: Run Clippy on Python bindings
         run: |
           trap 'echo "Python bindings Clippy failed. Reproduce locally with: cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings" >&2' ERR
-          cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings >/dev/null 2>&1
-      - name: Build and test Python extension
+          cargo +stable clippy --locked --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings >/dev/null 2>&1
+      - name: Build a wheel from the checkout, install it, and test the installed package
         run: |
-          cargo +stable build --release --manifest-path bindings/python/Cargo.toml
-          py=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            py=python
+          set -euo pipefail
+          dist="$RUNNER_TEMP/wheel"
+          python -m pip wheel --no-deps --wheel-dir "$dist" ./bindings/python
+          python -EB dev/verify_wheel.py --wheel "$dist"/*.whl --tests bindings/python/tests
+      - name: Build an sdist and verify a wheel built from it installs standalone
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sdist"
+          python -m pip install 'maturin>=1.7,<2.0'
+          maturin sdist --out "$out" -m bindings/python/Cargo.toml
+          python -m pip wheel --no-deps --wheel-dir "$out/from-sdist" "$out"/strfence-*.tar.gz
+          python -EB dev/verify_wheel.py --wheel "$out"/from-sdist/*.whl --tests bindings/python/tests
+      - name: Check that verification left the checkout clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Wheel verification created untracked files or changed sources." >&2
+            git status --porcelain >&2
+            exit 1
           fi
-          "$py" -EB - <<'PY'
-          from pathlib import Path
-          import shutil
-          import subprocess
-          import sys
-          import sysconfig
-          import tempfile
 
-          repo = Path.cwd()
-          release_dir = repo / "bindings" / "python" / "target" / "release"
-          lib_names = {
-              "linux": "lib_strfence.so",
-              "darwin": "lib_strfence.dylib",
-              "win32": "_strfence.dll",
-          }
-          lib_name = lib_names.get(sys.platform)
-          if lib_name is None:
-              raise SystemExit(f"Unsupported platform: {sys.platform}")
-          built_lib = release_dir / lib_name
-          if not built_lib.is_file():
-              raise SystemExit(f"Missing built Python extension library: {built_lib}")
-
-          ext_suffix = sysconfig.get_config_var("EXT_SUFFIX")
-          if not ext_suffix:
-              raise SystemExit("sysconfig.get_config_var('EXT_SUFFIX') returned empty value")
-
-          with tempfile.TemporaryDirectory() as tmp:
-              stage = Path(tmp)
-              pkg_dir = stage / "strfence"
-              shutil.copytree(repo / "bindings" / "python" / "python" / "strfence", pkg_dir)
-              shutil.copy2(built_lib, pkg_dir / ("_strfence" + ext_suffix))
-              tests_dir = repo / "bindings" / "python" / "tests"
-              subprocess.run(
-                  [
-                      sys.executable,
-                      "-EB",
-                      "-m",
-                      "unittest",
-                      "discover",
-                      "-s",
-                      str(tests_dir),
-                      "-v",
-                  ],
-                  cwd=stage,
-                  check=True,
-              )
-          PY
+  sanitizers:
+    needs: privacy
+    name: Sanitizers (Miri and ASan on the C FFI crate, UBSan on the C smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and a pinned nightly with Miri
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly-2026-12-30 --profile minimal --component miri --component rust-src
+      - name: Run Miri over the C FFI tests
+        run: cargo +nightly-2026-12-30 miri test --offline --manifest-path bindings/c/Cargo.toml --target-dir target/miri
+      - name: Run AddressSanitizer over the C FFI tests
+        run: |
+          RUSTFLAGS="-Zsanitizer=address" cargo +nightly-2026-12-30 test --offline --manifest-path bindings/c/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir target/asan
+      - name: Run the C smoke test under UndefinedBehaviorSanitizer
+        run: |
+          cargo +stable build --release --offline --manifest-path bindings/c/Cargo.toml
+          python3 -EB dev/c_smoke.py --toolchain stable --compiler clang --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all" --skip-build
+      - name: Check that the sanitizer runs left the checkout clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Sanitizer runs created untracked files or changed sources." >&2
+            git status --porcelain >&2
+            exit 1
+          fi

@@ -140,8 +140,9 @@ cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.
 
 ### C99/C11 FFI bindings (`bindings/c`)
 
-Run the offline FFI Rust tests, formatter, Clippy, and (on POSIX hosts) the
-C11 smoke binary in a temporary directory:
+Run the offline FFI Rust tests, formatter, and Clippy, then build the release
+static library and run the C11 smoke test through the driver, which uses `cc`
+on POSIX hosts and MSVC through `vswhere` on Windows:
 
 ```sh
 cargo +stable test --offline --manifest-path bindings/c/Cargo.toml
@@ -151,39 +152,60 @@ cargo +1.85.0 test --release --offline --manifest-path bindings/c/Cargo.toml
 cargo +stable fmt --manifest-path bindings/c/Cargo.toml --check
 cargo +stable clippy --offline --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
 
-cargo +stable build --release --offline --manifest-path bindings/c/Cargo.toml
-scratch=$(mktemp -d)
-cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
-  -I bindings/c/include \
-  bindings/c/tests/c_smoke.c \
-  bindings/c/target/release/libstrfence_ffi.a \
-  -lpthread -ldl -lm \
-  -o "$scratch/c_smoke"
-"$scratch/c_smoke"
-rm -rf -- "$scratch"
+python3 -EB dev/c_smoke.py --toolchain stable
 ```
+
+Install the header and static library into a prefix together with pkg-config
+and CMake package metadata. With `--verify`, the same command then builds and
+runs the smoke test through `pkg-config` and `find_package(strfence CONFIG)` as
+a consumer would (using whichever of the two tools is installed):
+
+```sh
+prefix=$(mktemp -d)
+python3 -EB dev/install_c_bindings.py --prefix "$prefix" --toolchain stable --skip-build --verify
+rm -rf -- "$prefix"
+```
+
+The sanitizer job is advisory and needs the pinned nightly from
+`.github/workflows/ci.yml`; it covers the only `unsafe` code in the
+repository, the C FFI glue:
+
+```sh
+rustup toolchain install nightly-2026-12-30 --profile minimal --component miri --component rust-src
+cargo +nightly-2026-12-30 miri test --offline --manifest-path bindings/c/Cargo.toml --target-dir target/miri
+RUSTFLAGS="-Zsanitizer=address" cargo +nightly-2026-12-30 test --offline --manifest-path bindings/c/Cargo.toml --target aarch64-apple-darwin --target-dir target/asan
+python3 -EB dev/c_smoke.py --compiler clang --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all"
+```
+
+Use `--target x86_64-unknown-linux-gnu` for the AddressSanitizer run on Linux.
 
 ### Python bindings (`bindings/python`)
 
-Keep compiled extension artifacts out of the checkout by staging the package
-and built shared library in a temporary directory (see
-[bindings/python/README.md](bindings/python/README.md) for platform library
-filenames):
+Build a wheel from the checkout with the PEP 517 backend (`maturin` is fetched
+into the build isolation environment; nothing is installed globally), then let
+the verifier install it into a throwaway directory and run the `unittest` suite
+against the installed package. The sdist is standalone, so the same check works
+from a built sdist instead of the checkout:
 
 ```sh
 cargo +stable fmt --manifest-path bindings/python/Cargo.toml --check
-PYO3_PYTHON=$(command -v python3) cargo +stable test --no-default-features --manifest-path bindings/python/Cargo.toml
-PYO3_PYTHON=$(command -v python3) cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
-PYO3_PYTHON=$(command -v python3) cargo +stable build --release --manifest-path bindings/python/Cargo.toml
+cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
+PYO3_PYTHON=$(command -v python3) cargo +stable test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
+PYO3_PYTHON=$(command -v python3) cargo +stable clippy --locked --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
+
+scratch=$(mktemp -d)
+python3 -m pip wheel --no-deps --wheel-dir "$scratch/wheel" ./bindings/python
+python3 -EB dev/verify_wheel.py --wheel "$scratch"/wheel/*.whl --tests bindings/python/tests
+python3 -m pip install 'maturin>=1.7,<2.0'
+maturin sdist --out "$scratch/sdist" -m bindings/python/Cargo.toml
+python3 -m pip wheel --no-deps --wheel-dir "$scratch/from-sdist" "$scratch"/sdist/strfence-*.tar.gz
+python3 -EB dev/verify_wheel.py --wheel "$scratch"/from-sdist/*.whl --tests bindings/python/tests
+rm -rf -- "$scratch"
 ```
 
-On Windows, use `python` in place of `python3` and stage `_strfence.dll` as
-`"_strfence" + sysconfig.get_config_var("EXT_SUFFIX")` (`lib_strfence.so` on
-Linux, `lib_strfence.dylib` on macOS) before running
-`python -EB -m unittest discover -s bindings/python/tests -v`. Note that
-`bindings/python/Cargo.toml` references `strfence = { path = "../.." }`, so
-`maturin` / `pip install ./bindings/python` requires access to the repository
-root.
+On Windows, use `python` in place of `python3`. Keep compiled extension
+artifacts out of the checkout; `dev/verify_wheel.py` installs only into
+temporary directories and never stages files into `bindings/python/python`.
 
 ### Documentation, Python tests and repeatability
 

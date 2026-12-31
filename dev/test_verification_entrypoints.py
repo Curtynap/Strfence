@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,23 @@ def _env_with_rust_tools(extra=None):
         current = env.get("PATH", "")
         env["PATH"] = os.pathsep.join([*prepend, *([current] if current else [])])
     return env
+
+
+def _python_binding_job_names(workflow):
+    """Return every ``Python bindings (<os>, <python>)`` check name the workflow's matrix produces."""
+    job = workflow.split("\n  bindings-python:\n")[1].split("\n  lint:\n")[0]
+    match = re.search(r"matrix:\n\s+os: \[(.*?)\]\n\s+python: \[(.*?)\]", job)
+    if not match:
+        raise AssertionError("bindings-python matrix is not a plain os x python product")
+    unquote = lambda item: item.strip().strip("\"'")
+    names = {
+        f"Python bindings ({os_name}, {python})"
+        for os_name in map(unquote, match.group(1).split(","))
+        for python in map(unquote, match.group(2).split(","))
+    }
+    for os_name, python in re.findall(r"- os: (\"?[-\w]+\"?)\n\s+python: (\"?[.\w]+\"?)", job):
+        names.add(f"Python bindings ({unquote(os_name)}, {unquote(python)})")
+    return names
 
 
 class VerificationEntrypointTests(unittest.TestCase):
@@ -711,7 +729,32 @@ class VerificationEntrypointTests(unittest.TestCase):
                                "Test (ubuntu-latest, Rust 1.85.0)",
                                "Test (ubuntu-latest, Rust stable)",
                                "Test (windows-latest, Rust stable)",
-                               "Test (macos-latest, Rust stable)"])
+                               "Test (macos-latest, Rust stable)",
+                               "Python bindings (ubuntu-latest, 3.9)",
+                               "Python bindings (ubuntu-latest, 3.14)",
+                               "Python bindings (ubuntu-latest, 3.14t)",
+                               "Python bindings (macos-latest, 3.14)",
+                               "Python bindings (windows-latest, 3.14)"])
+        self.assertEqual(len({job["integration_id"] for job in settings["required_status_checks"]}), 1)
+        # Every required check must be a job the workflow can actually report; a check
+        # that never reports would wait forever. The in-between interpreter versions and
+        # the nightly sanitizer job stay advisory.
+        workflow = (DEV.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        templates = set(re.findall(r"^    name: (.+)$", workflow, re.MULTILINE))
+        python_jobs = _python_binding_job_names(workflow)
+        self.assertEqual(len(python_jobs), 9, python_jobs)
+        for context in [job["context"] for job in settings["required_status_checks"]]:
+            with self.subTest(context=context):
+                if context.startswith("Python bindings ("):
+                    self.assertIn(context, python_jobs)
+                elif context.startswith("Test ("):
+                    self.assertRegex(context, r"^Test \((ubuntu|macos|windows)-latest, Rust (stable|1\.85\.0)\)$")
+                else:
+                    self.assertIn(context, templates)
+        self.assertNotIn("Sanitizers", [job["context"] for job in settings["required_status_checks"]])
+        launch = (DEV.parent / "docs/launch.md").read_text(encoding="utf-8")
+        self.assertIn("require all eleven", launch)
+        self.assertNotIn("all six", launch)
         self.assertCountEqual(tags["conditions"]["ref_name"]["include"],
                               ["refs/tags/v*", "refs/tags/V*"])
         self.assertCountEqual([rule["type"] for rule in tags["rules"]], ["update", "deletion"])

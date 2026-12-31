@@ -7,6 +7,8 @@
 
 use core::cell::RefCell;
 use core::ffi::c_char;
+use core::fmt;
+use core::mem::{align_of, size_of};
 use core::panic::AssertUnwindSafe;
 use core::ptr;
 use core::str::Utf8Error;
@@ -37,26 +39,52 @@ use strfence::preview::{
 use strfence::stream::{
     StreamChunkError, StreamChunker, StreamClamper, StreamUtf8Error, Utf8StreamValidator,
 };
+use strfence::stream_encode::{
+    BoundedCStrWriter, BoundedJsonWriter, BoundedUrlWriter, BoundedXmlWriter,
+};
 use strfence::url::{
     UrlClampResult, UrlWriteResult, clamp_utf8_percent_encoded,
     clamp_utf8_percent_encoded_for_suffix, percent_encoded_len, write_percent_encoded_into,
 };
 use strfence::utf16::{Utf16ClampResult, clamp_utf8_utf16, clamp_utf8_utf16_for_suffix, utf16_len};
+use strfence::writer::BoundedWriter;
 use strfence::xml::{
     XmlClampResult, XmlWriteResult, clamp_utf8_xml_escaped, clamp_utf8_xml_escaped_for_suffix,
     write_xml_escaped_into, xml_escaped_len,
 };
-use strfence::{ChunkError, ClampResult, chunk_utf8, clamp_utf8_for_suffix, truncate_utf8};
+use strfence::{
+    ChunkError, ClampResult, chunk_utf8, clamp_str_chars, clamp_str_chars_for_suffix,
+    clamp_utf8_for_suffix, floor_char_boundary, truncate_utf8,
+};
 
 const VERSION_CSTR: &[u8] = b"0.0.4\0";
 static EMPTY_BYTES: [u8; 1] = [0];
 const CHUNK_CURSOR_MAGIC: u64 = 0x5354_5246_4348_4B31;
 
+/// Minimum byte size of caller-provided storage for an in-place `StrfenceUtf8Validator`.
+/// Mirrors `STRFENCE_UTF8_VALIDATOR_SIZE` in `strfence.h`; a unit test pins the real layout.
+pub const UTF8_VALIDATOR_STORAGE_SIZE: usize = 128;
+/// Minimum alignment of caller-provided storage for an in-place `StrfenceUtf8Validator`.
+pub const UTF8_VALIDATOR_STORAGE_ALIGN: usize = 8;
+/// Minimum byte size of caller-provided storage for an in-place `StrfenceStreamClamper`.
+pub const STREAM_CLAMPER_STORAGE_SIZE: usize = 192;
+/// Minimum alignment of caller-provided storage for an in-place `StrfenceStreamClamper`.
+pub const STREAM_CLAMPER_STORAGE_ALIGN: usize = 8;
+/// Minimum byte size of caller-provided storage for an in-place `StrfenceStreamChunker`.
+pub const STREAM_CHUNKER_STORAGE_SIZE: usize = 192;
+/// Minimum alignment of caller-provided storage for an in-place `StrfenceStreamChunker`.
+pub const STREAM_CHUNKER_STORAGE_ALIGN: usize = 8;
+/// Minimum byte size of caller-provided storage for any in-place encoded writer.
+pub const WRITER_STORAGE_SIZE: usize = 96;
+/// Minimum alignment of caller-provided storage for any in-place encoded writer.
+pub const WRITER_STORAGE_ALIGN: usize = 8;
+
 /// Status codes returned by C FFI entrypoints.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StrfenceStatus {
     /// Operation succeeded.
+    #[default]
     Ok = 0,
     /// A required pointer parameter was null.
     NullPointer = 1,
@@ -517,7 +545,7 @@ where
         if let Err(s) = check_out_ptr(out_result) {
             return s;
         }
-        let bytes = match unsafe { raw_slice::<'a>(input, input_len) } {
+        let bytes = match unsafe { raw_slice(input, input_len) } {
             Ok(b) => b,
             Err(s) => return s,
         };
@@ -548,7 +576,7 @@ where
         if let Err(s) = check_out_ptr(out_result) {
             return s;
         }
-        let bytes = match unsafe { raw_slice::<'a>(input, input_len) } {
+        let bytes = match unsafe { raw_slice(input, input_len) } {
             Ok(b) => b,
             Err(s) => return s,
         };
@@ -581,7 +609,7 @@ where
         if let Err(s) = check_out_ptr(out_result) {
             return s;
         }
-        let bytes = match unsafe { raw_slice::<'a>(input, input_len) } {
+        let bytes = match unsafe { raw_slice(input, input_len) } {
             Ok(b) => b,
             Err(s) => return s,
         };
@@ -907,6 +935,74 @@ pub unsafe extern "C" fn strfence_chunk_cursor_next(
     })
 }
 
+/// Validates `input` as strict UTF-8 and returns the largest scalar-boundary offset `<= index`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_boundary` must be
+/// non-null and aligned; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_floor_char_boundary(
+    input: *const u8,
+    input_len: usize,
+    index: usize,
+    out_boundary: *mut usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_str_query(input, input_len, out_boundary, out_error, |text| {
+            floor_char_boundary(text, index)
+        })
+    }
+}
+
+/// Validates `input` and clamps to at most `max_chars` Unicode scalar values.
+///
+/// `retained_len` in `out_result` is the UTF-8 byte length of the retained prefix.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_clamp_chars(
+    input: *const u8,
+    input_len: usize,
+    max_chars: usize,
+    out_result: *mut StrfenceClampResult,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_clamp_op(input, input_len, out_result, out_error, |bytes| {
+            core::str::from_utf8(bytes).map(|text| clamp_str_chars(text, max_chars))
+        })
+    }
+}
+
+/// Validates `input` and clamps to at most `max_chars` scalars, reserving `suffix_chars`
+/// only when the input has more than `max_chars` scalars.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_clamp_chars_for_suffix(
+    input: *const u8,
+    input_len: usize,
+    max_chars: usize,
+    suffix_chars: usize,
+    out_result: *mut StrfenceClampResult,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_clamp_op(input, input_len, out_result, out_error, |bytes| {
+            core::str::from_utf8(bytes)
+                .map(|text| clamp_str_chars_for_suffix(text, max_chars, suffix_chars))
+        })
+    }
+}
+
 // -------------------------------------------------------------------------- //
 // Streaming: Utf8StreamValidator                                             //
 // -------------------------------------------------------------------------- //
@@ -917,23 +1013,154 @@ struct ValidatorInner {
     finished: Option<Result<u64, StreamUtf8Error>>,
 }
 
+/// Result of finalizing an in-place JSON-, URL-, or XML-encoded writer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrfenceEncodedWriteResult {
+    pub written_bytes: usize,
+    pub retained_raw_bytes: usize,
+    pub original_len: usize,
+    pub dropped_bytes: usize,
+    pub was_truncated: bool,
+}
+
+/// Result of finalizing an in-place bounded UTF-8 writer with optional suffix.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrfenceBoundedWriteResult {
+    pub written_bytes: usize,
+    pub retained_prefix_bytes: usize,
+    pub original_len: usize,
+    pub dropped_bytes: usize,
+    pub was_truncated: bool,
+    pub suffix_applied: bool,
+}
+
+/// Result of finalizing an in-place NUL-terminated C-FFI writer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrfenceBoundedCStrResult {
+    pub written_bytes: usize,
+    pub retained_raw_bytes: usize,
+    pub original_len: usize,
+    pub dropped_bytes: usize,
+    pub was_truncated: bool,
+    pub nul_terminated: bool,
+    pub had_nul: bool,
+}
+
+/// In-place bounded JSON-escaping writer (`core::fmt::Write`) over a caller buffer.
+pub struct StrfenceJsonWriter {
+    inner: BoundedJsonWriter<'static>,
+}
+
+/// In-place bounded RFC 3986 percent-encoding writer over a caller buffer.
+pub struct StrfenceUrlWriter {
+    inner: BoundedUrlWriter<'static>,
+}
+
+/// In-place bounded XML/HTML-escaping writer over a caller buffer.
+pub struct StrfenceXmlWriter {
+    inner: BoundedXmlWriter<'static>,
+}
+
+/// In-place bounded NUL-terminated C-FFI writer over a caller buffer.
+pub struct StrfenceCStrWriter {
+    inner: BoundedCStrWriter<'static>,
+}
+
+/// In-place bounded UTF-8 writer with an optional truncation suffix over a caller buffer.
+pub struct StrfenceBoundedWriter {
+    inner: BoundedWriter<'static, 'static>,
+}
+
 /// Opaque handle for incremental UTF-8 validation.
 pub struct StrfenceUtf8Validator {
     inner: RefCell<ValidatorInner>,
+}
+
+/// Checks that caller-provided storage is non-null and sufficiently aligned for `T`.
+fn check_in_place_storage<T>(storage: *mut T) -> Result<(), StrfenceStatus> {
+    if storage.is_null() {
+        return Err(StrfenceStatus::NullPointer);
+    }
+    if !storage.is_aligned() {
+        return Err(StrfenceStatus::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// Byte size of an in-place `StrfenceUtf8Validator` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_utf8_validator_sizeof() -> usize {
+    size_of::<StrfenceUtf8Validator>()
+}
+
+/// Required alignment of an in-place `StrfenceUtf8Validator` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_utf8_validator_alignof() -> usize {
+    align_of::<StrfenceUtf8Validator>()
+}
+
+/// Initializes an incremental UTF-8 validator directly in caller-provided storage
+/// (at least `STRFENCE_UTF8_VALIDATOR_SIZE` bytes, aligned to `STRFENCE_UTF8_VALIDATOR_ALIGN`),
+/// performing no heap allocation. Release it with [`strfence_utf8_validator_deinit`].
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size until deinit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_utf8_validator_init(
+    storage: *mut StrfenceUtf8Validator,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(storage) {
+            return s;
+        }
+        let handle = StrfenceUtf8Validator {
+            inner: RefCell::new(ValidatorInner {
+                validator: Some(Utf8StreamValidator::new()),
+                total_bytes: 0,
+                finished: None,
+            }),
+        };
+        // SAFETY: `storage` is non-null and aligned; caller guarantees writable storage.
+        unsafe { storage.write(handle) };
+        StrfenceStatus::Ok
+    })
+}
+
+/// Releases a validator created by [`strfence_utf8_validator_init`]. Null is a no-op.
+///
+/// # Safety
+///
+/// `storage` must be null or a handle initialized by `strfence_utf8_validator_init` that has
+/// not yet been released, and must not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_utf8_validator_deinit(storage: *mut StrfenceUtf8Validator) {
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if !storage.is_null() && storage.is_aligned() {
+            // SAFETY: Caller guarantees a live in-place handle; no other reference remains.
+            unsafe { ptr::drop_in_place(storage) };
+        }
+    }));
 }
 
 /// Creates a new incremental UTF-8 stream validator. Returns null on allocation failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn strfence_utf8_validator_new() -> *mut StrfenceUtf8Validator {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
-        Box::into_raw(Box::new(StrfenceUtf8Validator {
-            inner: RefCell::new(ValidatorInner {
-                validator: Some(Utf8StreamValidator::new()),
-                total_bytes: 0,
-                finished: None,
-            }),
-        }))
+        let mut storage = Box::<StrfenceUtf8Validator>::new_uninit();
+        // SAFETY: The fresh `Box` provides valid, aligned, writable storage.
+        let status = unsafe { strfence_utf8_validator_init(storage.as_mut_ptr()) };
+        if status == StrfenceStatus::Ok {
+            // SAFETY: `strfence_utf8_validator_init` succeeded, so `storage` is initialized.
+            Some(Box::into_raw(unsafe { storage.assume_init() }))
+        } else {
+            None
+        }
     }))
+    .unwrap_or(None)
     .unwrap_or(ptr::null_mut())
 }
 
@@ -1084,6 +1311,9 @@ pub unsafe extern "C" fn strfence_utf8_validator_total_bytes(
 
 struct ClamperInner {
     raw_slice: *mut [u8],
+    /// `true` when `raw_slice` was allocated by the library and must be freed on drop;
+    /// `false` when the caller supplied the prefix buffer (in-place constructors).
+    owns_buffer: bool,
     clamper: Option<StreamClamper<'static>>,
     max_bytes: usize,
     total_bytes: u64,
@@ -1092,13 +1322,13 @@ struct ClamperInner {
 
 impl Drop for ClamperInner {
     fn drop(&mut self) {
-        // Drop `StreamClamper<'static>` before freeing `raw_slice`.
+        // Drop `StreamClamper<'static>` before touching `raw_slice`.
         self.clamper = None;
-        if !self.raw_slice.is_null() {
+        if self.owns_buffer && !self.raw_slice.is_null() {
             // SAFETY: `raw_slice` came from `Box::into_raw` and is no longer borrowed.
             drop(unsafe { Box::from_raw(self.raw_slice) });
-            self.raw_slice = ptr::slice_from_raw_parts_mut(ptr::null_mut(), 0);
         }
+        self.raw_slice = ptr::slice_from_raw_parts_mut(ptr::null_mut(), 0);
     }
 }
 
@@ -1107,27 +1337,160 @@ pub struct StrfenceStreamClamper {
     inner: RefCell<ClamperInner>,
 }
 
-/// Creates a streaming UTF-8 clamper retaining at most `max_bytes` bytes.
-#[unsafe(no_mangle)]
-pub extern "C" fn strfence_stream_clamper_new(max_bytes: usize) -> *mut StrfenceStreamClamper {
-    std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let Some(raw_slice) = alloc_boxed_slice(max_bytes) else {
-            return ptr::null_mut();
-        };
-        // SAFETY: `raw_slice` is uniquely owned and stays alive until `ClamperInner::drop`
-        // runs after `self.clamper` is set to `None`.
-        let buf: &'static mut [u8] = unsafe { &mut *raw_slice };
-        let clamper = StreamClamper::new(buf);
-        Box::into_raw(Box::new(StrfenceStreamClamper {
+/// Shared in-place constructor body for `StrfenceStreamClamper`.
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size; `raw_slice` must
+/// be a uniquely writable slice that outlives the handle; `owns_buffer` must be `true` only when
+/// `raw_slice` came from [`alloc_boxed_slice`].
+unsafe fn clamper_init_with_buffer(
+    storage: *mut StrfenceStreamClamper,
+    raw_slice: *mut [u8],
+    owns_buffer: bool,
+) -> Result<(), StrfenceStatus> {
+    check_in_place_storage(storage)?;
+    let max_bytes = raw_slice.len();
+    // SAFETY: `raw_slice` is uniquely owned and stays alive until `ClamperInner::drop`
+    // runs after `clamper` is set to `None`.
+    let buf: &'static mut [u8] = unsafe { &mut *raw_slice };
+    let clamper = StreamClamper::new(buf);
+    // SAFETY: `storage` is valid for writes; the handle moves the `'static` borrow along
+    // with it, and the caller keeps both storage and buffer alive until `*_deinit`.
+    unsafe {
+        storage.write(StrfenceStreamClamper {
             inner: RefCell::new(ClamperInner {
                 raw_slice,
+                owns_buffer,
                 clamper: Some(clamper),
                 max_bytes,
                 total_bytes: 0,
                 finished: None,
             }),
-        }))
+        })
+    };
+    Ok(())
+}
+
+/// Byte size of an in-place `StrfenceStreamClamper` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_stream_clamper_sizeof() -> usize {
+    size_of::<StrfenceStreamClamper>()
+}
+
+/// Required alignment of an in-place `StrfenceStreamClamper` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_stream_clamper_alignof() -> usize {
+    align_of::<StrfenceStreamClamper>()
+}
+
+/// Initializes a streaming UTF-8 clamper directly in caller-provided storage, borrowing
+/// `prefix_buf` as the prefix buffer. Performs no heap allocation. `prefix_buf` must remain
+/// valid and unmodified until `strfence_stream_clamper_deinit`; its length is the prefix cap.
+///
+/// Returns `STRFENCE_STATUS_NULL_POINTER`, `STRFENCE_STATUS_INVALID_ARGUMENT` (misaligned
+/// storage), or `STRFENCE_STATUS_LENGTH_OVERFLOW`.
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size; `prefix_buf` must
+/// be non-null, uniquely writable for `prefix_buf_len` bytes, and must outlive the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_stream_clamper_init(
+    storage: *mut StrfenceStreamClamper,
+    prefix_buf: *mut u8,
+    prefix_buf_len: usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(storage) {
+            return s;
+        }
+        if prefix_buf.is_null() {
+            return StrfenceStatus::NullPointer;
+        }
+        if prefix_buf_len > isize::MAX as usize
+            || prefix_buf.addr().checked_add(prefix_buf_len).is_none()
+        {
+            return StrfenceStatus::LengthOverflow;
+        }
+        let raw_slice = ptr::slice_from_raw_parts_mut(prefix_buf, prefix_buf_len);
+        // SAFETY: `storage` checked above; `raw_slice` is unique for `prefix_buf_len` bytes
+        // and is not owned by the library.
+        match unsafe { clamper_init_with_buffer(storage, raw_slice, false) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Initializes a streaming UTF-8 clamper directly in caller-provided storage, allocating an
+/// owned `max_bytes` prefix buffer on the heap. Release it with
+/// [`strfence_stream_clamper_deinit`]. Returns `STRFENCE_STATUS_LENGTH_OVERFLOW` when
+/// `max_bytes > PTRDIFF_MAX` or `STRFENCE_STATUS_INTERNAL_ERROR` on allocation failure.
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size until deinit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_stream_clamper_init_alloc(
+    storage: *mut StrfenceStreamClamper,
+    max_bytes: usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(storage) {
+            return s;
+        }
+        let Some(raw_slice) = alloc_boxed_slice(max_bytes) else {
+            return if max_bytes > isize::MAX as usize {
+                StrfenceStatus::LengthOverflow
+            } else {
+                StrfenceStatus::InternalError
+            };
+        };
+        // SAFETY: `storage` checked above; `raw_slice` came from `alloc_boxed_slice`.
+        match unsafe { clamper_init_with_buffer(storage, raw_slice, true) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => {
+                // SAFETY: The handle was not written, so `raw_slice` is unaliased.
+                drop(unsafe { Box::from_raw(raw_slice) });
+                s
+            }
+        }
+    })
+}
+
+/// Releases a clamper created by `strfence_stream_clamper_init` or `strfence_stream_clamper_init_alloc`.
+/// Null is a no-op. Call this before freeing a caller-supplied prefix buffer.
+///
+/// # Safety
+///
+/// `storage` must be null or a handle initialized by the in-place constructors that has not
+/// yet been released, and must not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_stream_clamper_deinit(storage: *mut StrfenceStreamClamper) {
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if !storage.is_null() && storage.is_aligned() {
+            // SAFETY: Caller guarantees a live in-place handle; no other reference remains.
+            unsafe { ptr::drop_in_place(storage) };
+        }
+    }));
+}
+
+/// Creates a streaming UTF-8 clamper retaining at most `max_bytes` bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_stream_clamper_new(max_bytes: usize) -> *mut StrfenceStreamClamper {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut storage = Box::<StrfenceStreamClamper>::new_uninit();
+        // SAFETY: The fresh `Box` provides valid, aligned, writable storage.
+        let status = unsafe { strfence_stream_clamper_init_alloc(storage.as_mut_ptr(), max_bytes) };
+        if status == StrfenceStatus::Ok {
+            // SAFETY: `strfence_stream_clamper_init_alloc` succeeded, so `storage` is initialized.
+            Some(Box::into_raw(unsafe { storage.assume_init() }))
+        } else {
+            None
+        }
     }))
+    .unwrap_or(None)
     .unwrap_or(ptr::null_mut())
 }
 
@@ -1424,6 +1787,9 @@ pub unsafe extern "C" fn strfence_stream_clamper_copy(
 
 struct ChunkerInner {
     raw_slice: *mut [u8],
+    /// `true` when `raw_slice` was allocated by the library and must be freed on drop;
+    /// `false` when the caller supplied the chunk buffer (in-place constructors).
+    owns_buffer: bool,
     chunker: Option<StreamChunker<'static>>,
     max_bytes: usize,
     total_bytes: u64,
@@ -1435,17 +1801,191 @@ struct ChunkerInner {
 impl Drop for ChunkerInner {
     fn drop(&mut self) {
         self.chunker = None;
-        if !self.raw_slice.is_null() {
+        if self.owns_buffer && !self.raw_slice.is_null() {
             // SAFETY: `raw_slice` came from `Box::into_raw` and is no longer borrowed.
             drop(unsafe { Box::from_raw(self.raw_slice) });
-            self.raw_slice = ptr::slice_from_raw_parts_mut(ptr::null_mut(), 0);
         }
+        self.raw_slice = ptr::slice_from_raw_parts_mut(ptr::null_mut(), 0);
+        self.queued_chunks = VecDeque::new();
+        self.current_pulled = None;
+        self.recovered = None;
     }
 }
 
 /// Opaque handle for lossless streaming UTF-8 chunking.
 pub struct StrfenceStreamChunker {
     inner: RefCell<ChunkerInner>,
+}
+
+/// Shared in-place constructor body for `StrfenceStreamChunker`.
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size; `raw_slice` must
+/// be a uniquely writable slice that outlives the handle; `owns_buffer` must be `true` only when
+/// `raw_slice` came from [`alloc_boxed_slice`].
+unsafe fn chunker_init_with_buffer(
+    storage: *mut StrfenceStreamChunker,
+    raw_slice: *mut [u8],
+    owns_buffer: bool,
+) -> Result<usize, StreamChunkError> {
+    let max_bytes = raw_slice.len();
+    // SAFETY: `raw_slice` is uniquely owned until `ChunkerInner::drop` after `chunker = None`.
+    let buf: &'static mut [u8] = unsafe { &mut *raw_slice };
+    match StreamChunker::new(buf) {
+        Ok(chunker) => {
+            // SAFETY: `storage` is valid for writes; the `'static` borrow moves with the
+            // handle, and the caller keeps storage and buffer alive until `*_deinit`.
+            unsafe {
+                storage.write(StrfenceStreamChunker {
+                    inner: RefCell::new(ChunkerInner {
+                        raw_slice,
+                        owns_buffer,
+                        chunker: Some(chunker),
+                        max_bytes,
+                        total_bytes: 0,
+                        queued_chunks: VecDeque::new(),
+                        current_pulled: None,
+                        recovered: None,
+                    }),
+                })
+            };
+            Ok(max_bytes)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Byte size of an in-place `StrfenceStreamChunker` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_stream_chunker_sizeof() -> usize {
+    size_of::<StrfenceStreamChunker>()
+}
+
+/// Required alignment of an in-place `StrfenceStreamChunker` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_stream_chunker_alignof() -> usize {
+    align_of::<StrfenceStreamChunker>()
+}
+
+/// Initializes a streaming lossless UTF-8 chunker directly in caller-provided storage, borrowing
+/// `chunk_buf` (at least 4 bytes) as the chunk buffer. Performs no heap allocation in callback
+/// mode (`cb != NULL`); pull mode still queues copies. `chunk_buf` must remain valid and
+/// unmodified until `strfence_stream_chunker_deinit`.
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size; `chunk_buf` must
+/// be non-null and uniquely writable for `chunk_buf_len` bytes, outliving the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_stream_chunker_init(
+    storage: *mut StrfenceStreamChunker,
+    chunk_buf: *mut u8,
+    chunk_buf_len: usize,
+    out_error: *mut StrfenceStreamChunkError,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = unsafe { clear_optional(out_error) } {
+            return s;
+        }
+        if let Err(s) = check_in_place_storage(storage) {
+            return s;
+        }
+        if chunk_buf.is_null() {
+            return StrfenceStatus::NullPointer;
+        }
+        if chunk_buf_len > isize::MAX as usize
+            || chunk_buf.addr().checked_add(chunk_buf_len).is_none()
+        {
+            return StrfenceStatus::LengthOverflow;
+        }
+        let raw_slice = ptr::slice_from_raw_parts_mut(chunk_buf, chunk_buf_len);
+        // SAFETY: `storage` and `chunk_buf` checked above; the slice is not library-owned.
+        match unsafe { chunker_init_with_buffer(storage, raw_slice, false) } {
+            Ok(_) => StrfenceStatus::Ok,
+            Err(err) => unsafe { record_stream_chunk_error(out_error, err) },
+        }
+    })
+}
+
+/// Initializes a streaming lossless UTF-8 chunker directly in caller-provided storage,
+/// allocating an owned `max_bytes` (>= 4) chunk buffer on the heap. Release it with
+/// [`strfence_stream_chunker_deinit`].
+///
+/// Returns the status (also written to `out_status`): `STRFENCE_STATUS_BUFFER_TOO_SMALL` when
+/// `max_bytes < 4`, `STRFENCE_STATUS_LENGTH_OVERFLOW` when `max_bytes > PTRDIFF_MAX`, or
+/// `STRFENCE_STATUS_INTERNAL_ERROR` on allocation failure.
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size until deinit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_stream_chunker_init_alloc(
+    storage: *mut StrfenceStreamChunker,
+    max_bytes: usize,
+    out_status: *mut StrfenceStatus,
+    out_error: *mut StrfenceStreamChunkError,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = unsafe { clear_optional(out_status) } {
+            if !out_status.is_null() && out_status.is_aligned() {
+                // SAFETY: Checked non-null and aligned.
+                unsafe { out_status.write(s) };
+            }
+            return s;
+        }
+        if let Err(s) = unsafe { clear_optional(out_error) } {
+            if !out_status.is_null() && out_status.is_aligned() {
+                // SAFETY: Checked non-null and aligned.
+                unsafe { out_status.write(s) };
+            }
+            return s;
+        }
+        let status = (|| {
+            if let Err(s) = check_in_place_storage(storage) {
+                return s;
+            }
+            let Some(raw_slice) = alloc_boxed_slice(max_bytes) else {
+                return if max_bytes > isize::MAX as usize {
+                    StrfenceStatus::LengthOverflow
+                } else {
+                    StrfenceStatus::InternalError
+                };
+            };
+            // SAFETY: `storage` checked above; `raw_slice` came from `alloc_boxed_slice`.
+            match unsafe { chunker_init_with_buffer(storage, raw_slice, true) } {
+                Ok(_) => StrfenceStatus::Ok,
+                Err(err) => {
+                    // SAFETY: The handle was not written, so `raw_slice` is unaliased.
+                    drop(unsafe { Box::from_raw(raw_slice) });
+                    unsafe { record_stream_chunk_error(out_error, err) }
+                }
+            }
+        })();
+        if !out_status.is_null() && out_status.is_aligned() {
+            // SAFETY: Checked non-null and aligned.
+            unsafe { out_status.write(status) };
+        }
+        status
+    })
+}
+
+/// Releases a chunker created by `strfence_stream_chunker_init` or
+/// `strfence_stream_chunker_init_alloc`. Null is a no-op. Call this before freeing a
+/// caller-supplied chunk buffer.
+///
+/// # Safety
+///
+/// `storage` must be null or a handle initialized by the in-place constructors that has not
+/// yet been released, is not executing a callback, and must not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_stream_chunker_deinit(storage: *mut StrfenceStreamChunker) {
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if !storage.is_null() && storage.is_aligned() {
+            // SAFETY: Caller guarantees a live in-place handle; no other reference remains.
+            unsafe { ptr::drop_in_place(storage) };
+        }
+    }));
 }
 
 /// Creates a streaming lossless UTF-8 chunker with chunk limit `max_bytes` (>= 4).
@@ -1459,83 +1999,32 @@ pub unsafe extern "C" fn strfence_stream_chunker_new(
     out_status: *mut StrfenceStatus,
     out_error: *mut StrfenceStreamChunkError,
 ) -> *mut StrfenceStreamChunker {
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        if let Err(s) = unsafe { clear_optional(out_error) } {
-            if !out_status.is_null() && out_status.is_aligned() {
-                // SAFETY: Checked non-null and aligned.
-                unsafe { out_status.write(s) };
-            }
-            return ptr::null_mut();
-        }
-        if !out_status.is_null() && !out_status.is_aligned() {
-            return ptr::null_mut();
-        }
-        if max_bytes < 4 {
-            let status = unsafe {
-                record_stream_chunk_error(
-                    out_error,
-                    StreamChunkError::BufferTooSmall {
-                        provided: max_bytes,
-                    },
-                )
-            };
-            if !out_status.is_null() {
-                // SAFETY: Checked non-null and aligned above.
-                unsafe { out_status.write(status) };
-            }
-            return ptr::null_mut();
-        }
-        let Some(raw_slice) = alloc_boxed_slice(max_bytes) else {
-            if !out_status.is_null() {
-                let s = if max_bytes > isize::MAX as usize {
-                    StrfenceStatus::LengthOverflow
-                } else {
-                    StrfenceStatus::InternalError
-                };
-                // SAFETY: Checked non-null and aligned above.
-                unsafe { out_status.write(s) };
-            }
-            return ptr::null_mut();
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut storage = Box::<StrfenceStreamChunker>::new_uninit();
+        // SAFETY: The fresh `Box` provides valid, aligned, writable storage.
+        let status = unsafe {
+            strfence_stream_chunker_init_alloc(
+                storage.as_mut_ptr(),
+                max_bytes,
+                out_status,
+                out_error,
+            )
         };
-        // SAFETY: `raw_slice` is uniquely owned until `ChunkerInner::drop` after `chunker = None`.
-        let buf: &'static mut [u8] = unsafe { &mut *raw_slice };
-        match StreamChunker::new(buf) {
-            Ok(chunker) => {
-                if !out_status.is_null() {
-                    // SAFETY: Checked non-null and aligned above.
-                    unsafe { out_status.write(StrfenceStatus::Ok) };
-                }
-                Box::into_raw(Box::new(StrfenceStreamChunker {
-                    inner: RefCell::new(ChunkerInner {
-                        raw_slice,
-                        chunker: Some(chunker),
-                        max_bytes,
-                        total_bytes: 0,
-                        queued_chunks: VecDeque::new(),
-                        current_pulled: None,
-                        recovered: None,
-                    }),
-                }))
-            }
-            Err(err) => {
-                // SAFETY: `StreamChunker::new` failed so `raw_slice` is unaliased.
-                drop(unsafe { Box::from_raw(raw_slice) });
-                let status = unsafe { record_stream_chunk_error(out_error, err) };
-                if !out_status.is_null() {
-                    // SAFETY: Checked non-null and aligned above.
-                    unsafe { out_status.write(status) };
-                }
-                ptr::null_mut()
-            }
+        if status == StrfenceStatus::Ok {
+            // SAFETY: `strfence_stream_chunker_init_alloc` succeeded, so `storage` is initialized.
+            Some(Box::into_raw(unsafe { storage.assume_init() }))
+        } else {
+            None
         }
-    }));
-    res.unwrap_or_else(|_| {
+    }))
+    .unwrap_or_else(|_| {
         if !out_status.is_null() && out_status.is_aligned() {
             // SAFETY: Checked non-null and aligned.
             unsafe { out_status.write(StrfenceStatus::InternalError) };
         }
-        ptr::null_mut()
+        None
     })
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Frees a [`StrfenceStreamChunker`]. Null is a safe no-op.
@@ -1790,9 +2279,13 @@ pub unsafe extern "C" fn strfence_stream_chunker_next_chunk(
             return StrfenceStatus::InvalidArgument;
         };
         if let Some(chunk) = inner.queued_chunks.pop_front() {
-            let ptr = chunk.as_ptr();
-            let len = chunk.len();
             inner.current_pulled = Some(chunk);
+            // Export the pointer derived from the stored reference: writing through `inner`
+            // retags the borrow stack, so a pointer taken from `chunk` before the store
+            // would be invalid by the time the caller dereferences it (Stacked Borrows).
+            let current = inner.current_pulled.as_deref().unwrap_or_default();
+            let ptr = current.as_ptr();
+            let len = current.len();
             if let Err(s) = unsafe { write_out(out_ptr, ptr) } {
                 return s;
             }
@@ -1855,9 +2348,11 @@ pub unsafe extern "C" fn strfence_stream_chunker_recover(
             .recover()
             .map(|s| s.as_bytes().to_vec().into_boxed_slice());
         if let Some(buf) = recovered {
-            let ptr = buf.as_ptr();
-            let len = buf.len();
             inner.recovered = Some(buf);
+            // See `strfence_stream_chunker_next_chunk`: derive the pointer after the store.
+            let stored = inner.recovered.as_deref().unwrap_or_default();
+            let ptr = stored.as_ptr();
+            let len = stored.len();
             if let Err(s) = unsafe { write_out(out_ptr, ptr) } {
                 return s;
             }
@@ -2800,6 +3295,720 @@ pub unsafe extern "C" fn strfence_cstr_write_nul_sanitized(
 }
 
 // -------------------------------------------------------------------------- //
+// In-place Streaming Encoded Writers (zero heap allocation)                  //
+// -------------------------------------------------------------------------- //
+
+/// Checks an in-place writer pointer and a caller destination buffer for `*_writer_init`.
+fn check_writer_buffer<W>(
+    writer: *mut W,
+    dst: *mut u8,
+    dst_len: usize,
+) -> Result<(), StrfenceStatus> {
+    check_in_place_storage(writer)?;
+    if dst.is_null() {
+        return Err(StrfenceStatus::NullPointer);
+    }
+    if dst_len > isize::MAX as usize || dst.addr().checked_add(dst_len).is_none() {
+        return Err(StrfenceStatus::LengthOverflow);
+    }
+    Ok(())
+}
+
+/// Validates `input` completely before handing it to an in-place writer, so a failed write
+/// leaves the writer untouched.
+unsafe fn writer_write<W: fmt::Write>(
+    writer: *mut W,
+    input: *const u8,
+    input_len: usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = unsafe { clear_optional(out_error) } {
+            return s;
+        }
+        if let Err(s) = check_in_place_storage(writer) {
+            return s;
+        }
+        let bytes = match unsafe { raw_slice(input, input_len) } {
+            Ok(b) => b,
+            Err(s) => return s,
+        };
+        let text = match core::str::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(err) => return unsafe { record_utf8_error(out_error, err) },
+        };
+        // SAFETY: Caller guarantees an initialized writer; `write_str` only touches its buffer.
+        match unsafe { (*writer).write_str(text) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(_) => StrfenceStatus::InternalError,
+        }
+    })
+}
+
+/// Moves an initialized in-place writer out of caller storage for `finish`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; afterwards the storage is uninitialized.
+unsafe fn writer_take<W>(writer: *mut W) -> Result<W, StrfenceStatus> {
+    check_in_place_storage(writer)?;
+    // SAFETY: Caller guarantees an initialized writer that is not used again.
+    Ok(unsafe { ptr::read(writer) })
+}
+
+macro_rules! encoded_writer {
+    (
+        $handle:ident, $core:ty,
+        sizeof: $sizeof:ident, alignof: $alignof:ident, init: $init:ident,
+        capacity: $capacity:ident, written: $written:ident, retained: $retained:ident,
+        original: $original:ident, truncated: $truncated:ident, write: $write:ident, finish: $finish:ident,
+        $what:literal
+    ) => {
+        #[doc = concat!("Byte size of an in-place `", stringify!($handle), "`.")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $sizeof() -> usize {
+            size_of::<$handle>()
+        }
+
+        #[doc = concat!("Required alignment of an in-place `", stringify!($handle), "`.")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $alignof() -> usize {
+            align_of::<$handle>()
+        }
+
+        #[doc = concat!("Initializes an in-place ", $what, " over `dst` (at most `dst_len` bytes) in caller-provided storage. Performs no heap allocation. `dst` must remain valid and unmodified until `", stringify!($finish), "`.")]
+        ///
+        /// # Safety
+        ///
+        /// `writer` must be non-null, aligned, and writable for the full handle size; `dst` must
+        /// be non-null and uniquely writable for `dst_len` bytes, outliving the writer.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $init(writer: *mut $handle, dst: *mut u8, dst_len: usize) -> StrfenceStatus {
+            ffi_guard(|| {
+                if let Err(s) = check_writer_buffer(writer, dst, dst_len) {
+                    return s;
+                }
+                let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
+                // SAFETY: `dst` is unique for `dst_len` bytes and outlives the handle.
+                let buf: &'static mut [u8] = unsafe { &mut *raw };
+                let inner = <$core>::new(buf);
+                // SAFETY: `writer` checked above; the `'static` borrow moves into the handle.
+                unsafe { writer.write($handle { inner }) };
+                StrfenceStatus::Ok
+            })
+        }
+
+        /// Returns the total encoded byte capacity of `writer`.
+        ///
+        /// # Safety
+        ///
+        /// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $capacity(writer: *const $handle, out: *mut usize) -> StrfenceStatus {
+            ffi_guard(|| {
+                if let Err(s) = check_in_place_storage(writer as *mut $handle) { return s; }
+                if let Err(s) = check_out_ptr(out) { return s; }
+                // SAFETY: Caller guarantees an initialized writer.
+                match unsafe { write_out(out, (*writer).inner.capacity()) } {
+                    Ok(()) => StrfenceStatus::Ok,
+                    Err(s) => s,
+                }
+            })
+        }
+
+        /// Returns the encoded bytes written so far.
+        ///
+        /// # Safety
+        ///
+        /// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $written(writer: *const $handle, out: *mut usize) -> StrfenceStatus {
+            ffi_guard(|| {
+                if let Err(s) = check_in_place_storage(writer as *mut $handle) { return s; }
+                if let Err(s) = check_out_ptr(out) { return s; }
+                // SAFETY: Caller guarantees an initialized writer.
+                match unsafe { write_out(out, (*writer).inner.written_bytes()) } {
+                    Ok(()) => StrfenceStatus::Ok,
+                    Err(s) => s,
+                }
+            })
+        }
+
+        /// Returns the raw unencoded input bytes represented by the output written so far.
+        ///
+        /// # Safety
+        ///
+        /// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $retained(writer: *const $handle, out: *mut usize) -> StrfenceStatus {
+            ffi_guard(|| {
+                if let Err(s) = check_in_place_storage(writer as *mut $handle) { return s; }
+                if let Err(s) = check_out_ptr(out) { return s; }
+                // SAFETY: Caller guarantees an initialized writer.
+                match unsafe { write_out(out, (*writer).inner.retained_raw_bytes()) } {
+                    Ok(()) => StrfenceStatus::Ok,
+                    Err(s) => s,
+                }
+            })
+        }
+
+        /// Returns the total raw bytes passed to `writer`, including dropped bytes.
+        ///
+        /// # Safety
+        ///
+        /// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $original(writer: *const $handle, out: *mut usize) -> StrfenceStatus {
+            ffi_guard(|| {
+                if let Err(s) = check_in_place_storage(writer as *mut $handle) { return s; }
+                if let Err(s) = check_out_ptr(out) { return s; }
+                // SAFETY: Caller guarantees an initialized writer.
+                match unsafe { write_out(out, (*writer).inner.original_len()) } {
+                    Ok(()) => StrfenceStatus::Ok,
+                    Err(s) => s,
+                }
+            })
+        }
+
+        /// Returns whether encoded output has exceeded the writer capacity.
+        ///
+        /// # Safety
+        ///
+        /// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $truncated(writer: *const $handle, out: *mut bool) -> StrfenceStatus {
+            ffi_guard(|| {
+                if let Err(s) = check_in_place_storage(writer as *mut $handle) { return s; }
+                if let Err(s) = check_out_ptr(out) { return s; }
+                // SAFETY: Caller guarantees an initialized writer.
+                match unsafe { write_out(out, (*writer).inner.was_truncated()) } {
+                    Ok(()) => StrfenceStatus::Ok,
+                    Err(s) => s,
+                }
+            })
+        }
+
+        #[doc = concat!("Validates `input` as UTF-8 completely, then encodes it into `writer` without splitting a scalar or escape sequence.")]
+        ///
+        /// # Safety
+        ///
+        /// `writer` must point to an initialized writer; `input` must be non-null and readable
+        /// for `input_len` bytes; `out_error` may be null.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $write(
+            writer: *mut $handle,
+            input: *const u8,
+            input_len: usize,
+            out_error: *mut StrfenceUtf8Error,
+        ) -> StrfenceStatus {
+            // SAFETY: `writer` is checked inside; `inner` is the single field of the handle.
+            unsafe {
+                let core_ptr: *mut $core = ptr::addr_of_mut!((*writer).inner);
+                writer_write(core_ptr, input, input_len, out_error)
+            }
+        }
+
+        #[doc = concat!("Finalizes `writer` and writes the summary to `out_result`. The storage may be reused afterwards.")]
+        ///
+        /// # Safety
+        ///
+        /// `writer` must point to an initialized writer that is not used again; `out_result`
+        /// must be non-null and aligned.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $finish(
+            writer: *mut $handle,
+            out_result: *mut StrfenceEncodedWriteResult,
+        ) -> StrfenceStatus {
+            ffi_guard(|| {
+                if let Err(s) = check_out_ptr(out_result) { return s; }
+                let handle = match unsafe { writer_take(writer) } { Ok(h) => h, Err(s) => return s };
+                let res = handle.inner.finish();
+                let mapped = StrfenceEncodedWriteResult {
+                    written_bytes: res.written_bytes(),
+                    retained_raw_bytes: res.retained_raw_bytes(),
+                    original_len: res.original_len(),
+                    dropped_bytes: res.dropped_bytes(),
+                    was_truncated: res.was_truncated(),
+                };
+                match unsafe { write_out(out_result, mapped) } { Ok(()) => StrfenceStatus::Ok, Err(s) => s }
+            })
+        }
+    };
+}
+
+encoded_writer!(
+    StrfenceJsonWriter, BoundedJsonWriter<'static>,
+    sizeof: strfence_json_writer_sizeof, alignof: strfence_json_writer_alignof, init: strfence_json_writer_init,
+    capacity: strfence_json_writer_capacity, written: strfence_json_writer_written_bytes,
+    retained: strfence_json_writer_retained_raw_bytes, original: strfence_json_writer_original_len,
+    truncated: strfence_json_writer_was_truncated, write: strfence_json_writer_write, finish: strfence_json_writer_finish,
+    "RFC 8259 JSON-escaping writer"
+);
+encoded_writer!(
+    StrfenceUrlWriter, BoundedUrlWriter<'static>,
+    sizeof: strfence_url_writer_sizeof, alignof: strfence_url_writer_alignof, init: strfence_url_writer_init,
+    capacity: strfence_url_writer_capacity, written: strfence_url_writer_written_bytes,
+    retained: strfence_url_writer_retained_raw_bytes, original: strfence_url_writer_original_len,
+    truncated: strfence_url_writer_was_truncated, write: strfence_url_writer_write, finish: strfence_url_writer_finish,
+    "RFC 3986 percent-encoding writer"
+);
+encoded_writer!(
+    StrfenceXmlWriter, BoundedXmlWriter<'static>,
+    sizeof: strfence_xml_writer_sizeof, alignof: strfence_xml_writer_alignof, init: strfence_xml_writer_init,
+    capacity: strfence_xml_writer_capacity, written: strfence_xml_writer_written_bytes,
+    retained: strfence_xml_writer_retained_raw_bytes, original: strfence_xml_writer_original_len,
+    truncated: strfence_xml_writer_was_truncated, write: strfence_xml_writer_write, finish: strfence_xml_writer_finish,
+    "XML/HTML-escaping writer"
+);
+
+/// Byte size of an in-place `StrfenceCStrWriter`.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_cstr_writer_sizeof() -> usize {
+    size_of::<StrfenceCStrWriter>()
+}
+
+/// Required alignment of an in-place `StrfenceCStrWriter`.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_cstr_writer_alignof() -> usize {
+    align_of::<StrfenceCStrWriter>()
+}
+
+/// Initializes an in-place NUL-terminated C-FFI writer over `dst` in caller-provided storage,
+/// reserving one trailing `\0` byte whenever `dst_len > 0`. `nul_sanitized` selects U+FFFD
+/// replacement of interior `\0` instead of stopping before it. Performs no heap allocation.
+///
+/// # Safety
+///
+/// `writer` must be non-null, aligned, and writable for the full handle size; `dst` must be
+/// non-null and uniquely writable for `dst_len` bytes, outliving the writer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_init(
+    writer: *mut StrfenceCStrWriter,
+    dst: *mut u8,
+    dst_len: usize,
+    nul_sanitized: bool,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_writer_buffer(writer, dst, dst_len) {
+            return s;
+        }
+        let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
+        // SAFETY: `dst` is unique for `dst_len` bytes and outlives the handle.
+        let buf: &'static mut [u8] = unsafe { &mut *raw };
+        let inner = if nul_sanitized {
+            BoundedCStrWriter::nul_sanitized(buf)
+        } else {
+            BoundedCStrWriter::until_nul(buf)
+        };
+        // SAFETY: `writer` checked above; the `'static` borrow moves into the handle.
+        unsafe { writer.write(StrfenceCStrWriter { inner }) };
+        StrfenceStatus::Ok
+    })
+}
+
+/// Returns the total byte capacity of `writer`, including the reserved trailing `\0`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_capacity(
+    writer: *const StrfenceCStrWriter,
+    out: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.capacity()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Returns the payload bytes written so far, excluding the trailing `\0`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_written_bytes(
+    writer: *const StrfenceCStrWriter,
+    out: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.written_bytes()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Returns the raw input bytes represented by the payload written so far.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_retained_raw_bytes(
+    writer: *const StrfenceCStrWriter,
+    out: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.retained_raw_bytes()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Returns the total raw bytes passed to `writer`, including dropped bytes.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_original_len(
+    writer: *const StrfenceCStrWriter,
+    out: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.original_len()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Returns whether payload capacity or an interior `\0` has truncated `writer`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_was_truncated(
+    writer: *const StrfenceCStrWriter,
+    out: *mut bool,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.was_truncated()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Returns the payload capacity (`dst_len - 1`) of `writer`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_payload_capacity(
+    writer: *const StrfenceCStrWriter,
+    out: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.payload_capacity()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Returns whether an interior `\0` has been encountered by `writer`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_had_nul(
+    writer: *const StrfenceCStrWriter,
+    out: *mut bool,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.had_nul()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Validates `input` as UTF-8 completely, then writes it into the C-FFI `writer`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `input` must be non-null and readable for
+/// `input_len` bytes; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_write(
+    writer: *mut StrfenceCStrWriter,
+    input: *const u8,
+    input_len: usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    // SAFETY: `writer` is checked inside; `inner` is the single field of the handle.
+    unsafe {
+        writer_write(
+            ptr::addr_of_mut!((*writer).inner),
+            input,
+            input_len,
+            out_error,
+        )
+    }
+}
+
+/// Finalizes `writer`, writing the trailing `\0` when `dst_len > 0`, and reports the summary.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer that is not used again; `out_result` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_finish(
+    writer: *mut StrfenceCStrWriter,
+    out_result: *mut StrfenceBoundedCStrResult,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_out_ptr(out_result) {
+            return s;
+        }
+        let handle = match unsafe { writer_take(writer) } {
+            Ok(h) => h,
+            Err(s) => return s,
+        };
+        let res = handle.inner.finish();
+        let mapped = StrfenceBoundedCStrResult {
+            written_bytes: res.written_bytes(),
+            retained_raw_bytes: res.retained_raw_bytes(),
+            original_len: res.original_len(),
+            dropped_bytes: res.dropped_bytes(),
+            was_truncated: res.was_truncated(),
+            nul_terminated: res.nul_terminated(),
+            had_nul: res.had_nul(),
+        };
+        match unsafe { write_out(out_result, mapped) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Byte size of an in-place `StrfenceBoundedWriter`.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_bounded_writer_sizeof() -> usize {
+    size_of::<StrfenceBoundedWriter>()
+}
+
+/// Required alignment of an in-place `StrfenceBoundedWriter`.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_bounded_writer_alignof() -> usize {
+    align_of::<StrfenceBoundedWriter>()
+}
+
+/// Initializes an in-place bounded UTF-8 writer over `dst` in caller-provided storage with an
+/// optional truncation `suffix` (appended only when output overflows `dst_len`). Performs no
+/// heap allocation. `dst` and `suffix` must remain valid and unmodified until
+/// `strfence_bounded_writer_finish`.
+///
+/// # Safety
+///
+/// `writer` must be non-null, aligned, and writable for the full handle size; `dst` must be
+/// non-null and uniquely writable for `dst_len` bytes; `suffix` must be non-null, readable for
+/// `suffix_len` bytes, and outlive the writer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_bounded_writer_init(
+    writer: *mut StrfenceBoundedWriter,
+    dst: *mut u8,
+    dst_len: usize,
+    suffix: *const u8,
+    suffix_len: usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = unsafe { clear_optional(out_error) } {
+            return s;
+        }
+        if let Err(s) = check_writer_buffer(writer, dst, dst_len) {
+            return s;
+        }
+        let suffix_bytes = match unsafe { raw_slice(suffix, suffix_len) } {
+            Ok(b) => b,
+            Err(s) => return s,
+        };
+        let suffix_str = match core::str::from_utf8(suffix_bytes) {
+            Ok(t) => t,
+            Err(err) => return unsafe { record_utf8_error(out_error, err) },
+        };
+        let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
+        // SAFETY: `dst` is unique for `dst_len` bytes and outlives the handle.
+        let buf: &'static mut [u8] = unsafe { &mut *raw };
+        // SAFETY: `suffix_str` is valid UTF-8 and the caller keeps it alive until finish.
+        let suffix_static: &'static str = unsafe { &*(suffix_str as *const str) };
+        let inner = BoundedWriter::with_suffix(buf, suffix_static);
+        // SAFETY: `writer` checked above; the `'static` borrows move into the handle.
+        unsafe { writer.write(StrfenceBoundedWriter { inner }) };
+        StrfenceStatus::Ok
+    })
+}
+
+/// Validates `input` as UTF-8 completely, then writes it into the bounded `writer`.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `input` must be non-null and readable for
+/// `input_len` bytes; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_bounded_writer_write(
+    writer: *mut StrfenceBoundedWriter,
+    input: *const u8,
+    input_len: usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    // SAFETY: `writer` is checked inside; `inner` is the single field of the handle.
+    unsafe {
+        writer_write(
+            ptr::addr_of_mut!((*writer).inner),
+            input,
+            input_len,
+            out_error,
+        )
+    }
+}
+
+/// Returns the total raw bytes passed to `writer`, including dropped bytes.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_bounded_writer_original_len(
+    writer: *const StrfenceBoundedWriter,
+    out: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.original_len()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Returns whether formatted output has exceeded the writer capacity.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_bounded_writer_was_truncated(
+    writer: *const StrfenceBoundedWriter,
+    out: *mut bool,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.was_truncated()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Finalizes `writer`, appending the suffix when applicable, and reports the summary.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer that is not used again; `out_result` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_bounded_writer_finish(
+    writer: *mut StrfenceBoundedWriter,
+    out_result: *mut StrfenceBoundedWriteResult,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_out_ptr(out_result) {
+            return s;
+        }
+        let handle = match unsafe { writer_take(writer) } {
+            Ok(h) => h,
+            Err(s) => return s,
+        };
+        let res = handle.inner.finish();
+        let mapped = StrfenceBoundedWriteResult {
+            written_bytes: res.written_bytes(),
+            retained_prefix_bytes: res.retained_prefix_bytes(),
+            original_len: res.original_len(),
+            dropped_bytes: res.dropped_bytes(),
+            was_truncated: res.was_truncated(),
+            suffix_applied: res.suffix_applied(),
+        };
+        match unsafe { write_out(out_result, mapped) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+// -------------------------------------------------------------------------- //
 // Display Hygiene                                                            //
 // -------------------------------------------------------------------------- //
 
@@ -3001,6 +4210,69 @@ mod tests {
     fn ffi_guard_catches_unexpected_panic_without_unwinding() {
         let status = ffi_guard(|| panic!("synthetic boundary panic"));
         assert_eq!(status, StrfenceStatus::InternalError);
+    }
+
+    #[test]
+    fn in_place_storage_constants_bound_every_layout_on_this_target() {
+        // The header's STRFENCE_*_SIZE / STRFENCE_*_ALIGN macros are lower bounds that must
+        // hold on every target; this pins them against the real layouts compiled here.
+        assert!(size_of::<StrfenceUtf8Validator>() <= UTF8_VALIDATOR_STORAGE_SIZE);
+        assert!(align_of::<StrfenceUtf8Validator>() <= UTF8_VALIDATOR_STORAGE_ALIGN);
+        assert!(size_of::<StrfenceStreamClamper>() <= STREAM_CLAMPER_STORAGE_SIZE);
+        assert!(align_of::<StrfenceStreamClamper>() <= STREAM_CLAMPER_STORAGE_ALIGN);
+        assert!(size_of::<StrfenceStreamChunker>() <= STREAM_CHUNKER_STORAGE_SIZE);
+        assert!(align_of::<StrfenceStreamChunker>() <= STREAM_CHUNKER_STORAGE_ALIGN);
+        for handle_size in [
+            size_of::<StrfenceJsonWriter>(),
+            size_of::<StrfenceUrlWriter>(),
+            size_of::<StrfenceXmlWriter>(),
+            size_of::<StrfenceCStrWriter>(),
+            size_of::<StrfenceBoundedWriter>(),
+        ] {
+            assert!(handle_size <= WRITER_STORAGE_SIZE);
+        }
+        for handle_align in [
+            align_of::<StrfenceJsonWriter>(),
+            align_of::<StrfenceUrlWriter>(),
+            align_of::<StrfenceXmlWriter>(),
+            align_of::<StrfenceCStrWriter>(),
+            align_of::<StrfenceBoundedWriter>(),
+        ] {
+            assert!(handle_align <= WRITER_STORAGE_ALIGN);
+        }
+    }
+
+    #[test]
+    fn in_place_validator_lifecycle_never_allocates_handles() {
+        // 8-byte-aligned caller storage, exactly as `STRFENCE_UTF8_VALIDATOR_STORAGE` provides.
+        let mut storage = [0_u64; UTF8_VALIDATOR_STORAGE_SIZE / 8];
+        let ptr = storage.as_mut_ptr().cast::<StrfenceUtf8Validator>();
+        assert!(size_of_val(&storage) >= size_of::<StrfenceUtf8Validator>());
+        // Misaligned storage is rejected before anything is written.
+        assert_eq!(
+            unsafe { strfence_utf8_validator_init(ptr.byte_add(1)) },
+            StrfenceStatus::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { strfence_utf8_validator_init(core::ptr::null_mut()) },
+            StrfenceStatus::NullPointer
+        );
+        assert_eq!(
+            unsafe { strfence_utf8_validator_init(ptr) },
+            StrfenceStatus::Ok
+        );
+        let mut total = 0;
+        assert_eq!(
+            unsafe { strfence_utf8_validator_push(ptr, b"ok".as_ptr(), 2, core::ptr::null_mut()) },
+            StrfenceStatus::Ok
+        );
+        assert_eq!(
+            unsafe { strfence_utf8_validator_finish(ptr, &mut total, core::ptr::null_mut()) },
+            StrfenceStatus::Ok
+        );
+        assert_eq!(total, 2);
+        unsafe { strfence_utf8_validator_deinit(ptr) };
+        unsafe { strfence_utf8_validator_deinit(core::ptr::null_mut()) };
     }
 
     #[test]

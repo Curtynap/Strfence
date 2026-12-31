@@ -1,8 +1,10 @@
 # Strfence C99/C11 FFI Bindings (`strfence-ffi`)
 
 Standalone C/C++ FFI wrapper over [`strfence`](../../README.md), exposing
-strict UTF-8 truncation, suffix-reserved clamping, lossless chunking,
-incremental streaming validation/clamping/chunking, line/word previews,
+strict UTF-8 truncation, suffix-reserved and scalar-count clamping,
+`floor_char_boundary`, lossless chunking, incremental streaming
+validation/clamping/chunking, bounded and encoded `Write` adapters
+(`BoundedWriter`, JSON, URL, XML, NUL-fenced C strings), line/word previews,
 UTF-16 code-unit budgets, RFC 8259 JSON / RFC 4180 CSV / RFC 3986 URL /
 XML/HTML budgets, C-FFI NUL handling, and display hygiene inspection.
 
@@ -16,10 +18,41 @@ cargo build --release --offline --manifest-path bindings/c/Cargo.toml
 
 This builds `libstrfence_ffi.a` (`staticlib`), `libstrfence_ffi.dylib`/`.so`
 (`cdylib`), and `libstrfence_ffi.rlib` under `bindings/c/target/release/`.
+The crate depends only on the core `strfence` crate and builds offline.
+
+## Installing into a prefix (pkg-config and CMake)
+
+`dev/install_c_bindings.py` copies the header and static library into a
+prefix and generates pkg-config and CMake package metadata next to them:
+
+```sh
+python3 -EB dev/install_c_bindings.py --prefix "$HOME/strfence" --toolchain stable --verify
+```
+
+| Installed file | Consumer entry point |
+| --- | --- |
+| `include/strfence.h` | `#include <strfence.h>` |
+| `lib/libstrfence_ffi.a` (`strfence_ffi.lib` on Windows) | `pkg-config --static --libs strfence` or `strfence::strfence` |
+| `lib/pkgconfig/strfence.pc` | `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig pkg-config --cflags --libs strfence` |
+| `lib/cmake/strfence/strfenceConfig.cmake` | `find_package(strfence CONFIG REQUIRED)` with `CMAKE_PREFIX_PATH=<prefix>` |
+
+`--libdir` selects another directory relative to the prefix; CMake only
+searches `lib` and `lib64` by default, so any other value must be passed as
+`-Dstrfence_DIR=<prefix>/<libdir>/cmake/strfence`. `--verify` builds and runs
+the C smoke test through both `pkg-config` and CMake against the fresh prefix
+using [`dev/c-consumer/CMakeLists.txt`](../../dev/c-consumer/CMakeLists.txt),
+the reference CMake consumer.
 
 ## Compiling and Running the C Smoke Test
 
-On macOS / Linux (linking the static library):
+`dev/c_smoke.py` builds the release static library and compiles the smoke
+test with `cc` on Linux and macOS or MSVC through `vswhere` on Windows:
+
+```sh
+python3 -EB dev/c_smoke.py --toolchain stable
+```
+
+Manually on macOS / Linux (linking the static library):
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
@@ -29,6 +62,55 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
   -lpthread -ldl -lm \
   -o /tmp/strfence_c_smoke && /tmp/strfence_c_smoke
 ```
+
+The header and smoke test compile as strict C99, C11, C17, C++17, and C++20
+with warnings promoted to errors.
+
+## In-place handles (no heap allocation)
+
+Every opaque streaming handle and writer can be constructed directly in
+caller-provided storage, so `no_std`, embedded, and allocator-free consumers
+never need the heap-allocating `*_new`/`*_free` pairs. Declare storage with
+the matching macro, initialize it in place, and release it with `*_deinit`:
+
+```c
+#include "strfence.h"
+
+STRFENCE_STREAM_CLAMPER_STORAGE(store);           /* aligned uninitialized bytes */
+STRFENCE_WRITER_STORAGE(json_store);
+uint8_t prefix[32];
+uint8_t json_out[64];
+
+StrfenceStreamClamper *clamper = (StrfenceStreamClamper *)store;
+StrfenceJsonWriter *json = (StrfenceJsonWriter *)json_store;
+StrfenceStreamUtf8Error stream_err;
+StrfenceUtf8Error err;
+StrfenceEncodedWriteResult json_result;
+
+strfence_stream_clamper_init(clamper, prefix, sizeof(prefix));   /* borrows `prefix`; init_alloc uses a heap buffer instead */
+strfence_stream_clamper_deinit(clamper);                         /* `deinit(NULL)` is a no-op */
+
+strfence_json_writer_init(json, json_out, sizeof(json_out));
+strfence_json_writer_write(json, (const uint8_t *)"a\"b", 3, &err);
+strfence_json_writer_finish(json, &json_result);
+```
+
+| Handle | Storage macro | In-place constructor | Release |
+| --- | --- | --- | --- |
+| `StrfenceUtf8Validator` | `STRFENCE_UTF8_VALIDATOR_STORAGE` | `strfence_utf8_validator_init` | `strfence_utf8_validator_deinit` |
+| `StrfenceStreamClamper` | `STRFENCE_STREAM_CLAMPER_STORAGE` | `strfence_stream_clamper_init(storage, prefix_buf, len)` (borrows the buffer) or `strfence_stream_clamper_init_alloc(storage, max_bytes)` | `strfence_stream_clamper_deinit` |
+| `StrfenceStreamChunker` | `STRFENCE_STREAM_CHUNKER_STORAGE` | `strfence_stream_chunker_init(storage, chunk_buf, len, out_error)` or `strfence_stream_chunker_init_alloc(storage, max_bytes, out_status, out_error)` | `strfence_stream_chunker_deinit` |
+| `StrfenceJsonWriter`, `StrfenceUrlWriter`, `StrfenceXmlWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_<kind>_writer_init(writer, dst, dst_len)` | none needed |
+| `StrfenceCStrWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_cstr_writer_init(writer, dst, dst_len, nul_sanitized)` | none needed |
+| `StrfenceBoundedWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_bounded_writer_init(writer, dst, dst_len, suffix, suffix_len, out_error)` | none needed |
+
+The `STRFENCE_*_SIZE` / `STRFENCE_*_ALIGN` constants are lower bounds that
+hold on every supported target; `strfence_*_sizeof()` and
+`strfence_*_alignof()` report the exact values at runtime. Storage must be
+aligned to the reported alignment (`STRFENCE_STATUS_INVALID_ARGUMENT`
+otherwise), caller-borrowed buffers must outlive the handle and stay
+unmodified while borrowed, and `deinit` must receive the same pointer that
+was initialized — never pass such handles to `*_free`.
 
 ## Contracts & Safety
 
@@ -44,7 +126,7 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
 - **Unwind & privacy safety:** All FFI entrypoints catch unexpected Rust panics
   at the `extern "C"` boundary (`STRFENCE_STATUS_INTERNAL_ERROR`) and never
   include input payload bytes in diagnostics or status strings.
-- **Opaque handle lifecycles:**
+- **Opaque heap handle lifecycles:**
   - `strfence_utf8_validator_new` / `strfence_utf8_validator_free`
   - `strfence_stream_clamper_new` / `strfence_stream_clamper_free`
   - `strfence_stream_chunker_new` / `strfence_stream_chunker_free`
@@ -58,5 +140,10 @@ cargo +1.85.0 test --offline --manifest-path bindings/c/Cargo.toml
 cargo +stable test --offline --manifest-path bindings/c/Cargo.toml
 cargo +stable clippy --offline --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
 cargo +stable fmt --manifest-path bindings/c/Cargo.toml --check
+python3 -EB dev/c_smoke.py --toolchain stable
 python3 -EB dev/privacy.py --worktree
 ```
+
+CI runs the Rust FFI tests, the C smoke test through the driver, and the
+install plus pkg-config/CMake consumer verification on Linux, macOS, and
+Windows for both supported toolchains.

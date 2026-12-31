@@ -1,6 +1,6 @@
 # Strfence Python Bindings
 
-Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../README.md) library via PyO3.
+Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../README.md) library via PyO3 (`0.29.3`, locked in `Cargo.lock`), supporting CPython 3.9–3.14 including free-threaded 3.14t on Linux, macOS, and Windows.
 
 ## Highlights
 
@@ -9,55 +9,87 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 - **Fail-closed strict UTF-8 & privacy:**
   - Unpaired UTF-16 surrogates in `str` raise a payload-free `UnicodeEncodeError`.
   - Invalid UTF-8 in byte buffers raises `StrfenceUtf8Error` (a `ValueError` subclass) exposing `.valid_up_to: int` and `.error_len: int | None` without leaking input bytes in exception messages.
-  - All result, iterator, and stream `__repr__()` implementations emit metadata only.
-- **PEP 561 typing:** Ships `py.typed` and `__init__.pyi` type stubs for static type checkers.
+  - All result, iterator, writer, and stream `__repr__()` implementations emit metadata only.
+- **PEP 561 typing:** Ships `py.typed` and `__init__.pyi` type stubs for static type checkers; a unit test keeps the stub in parity with the compiled module.
 - **Zero-copy byte slicing:** Result objects expose `.end` (UTF-8 byte boundary offset), `.text`, `.original_len`, `.was_truncated`, `.dropped_bytes`, and `.slice(buf)` returning a zero-copy `memoryview`.
-- **Pull-based streaming:** `Utf8StreamValidator`, `StreamClamper`, and `StreamChunker` (`push(data) -> list[str]`, `flush() -> list[str]`, `finish() -> list[str]`, `recover()`, `total_bytes`) avoid per-chunk Python callback GIL roundtrips.
+- **Pull-based streaming:** `Utf8StreamValidator`, `StreamClamper`, and `StreamChunker` (`push`, `flush`, `finish`, `recover`, `total_bytes`) avoid per-chunk Python callback GIL roundtrips. `StreamChunker` and `chunk()` emit `str` by default or `bytes` with `output="bytes"`, so pipelines that write to sockets or files never pay a decode. `StreamChunker(max_bytes, buffer=bytearray(...))` and `ChunkWriter(sink, max_bytes, buffer=...)` borrow caller-managed scratch space instead of allocating it.
+- **Incremental writers:** `strfence.writer.BoundedWriter`, and `strfence.json.JsonWriter`, `strfence.url.UrlWriter`, `strfence.xml.XmlWriter`, `strfence.cstr.CStrWriter` mirror the Rust `core::fmt::Write` adapters: feed text in pieces, then `finish()` returns the encoded bytes and byte-accounting metadata (`EncodedWriteResult`, `BoundedWriteResult`, `BoundedCStrResult`).
+- **`io` adapters:** `strfence.io.clamp_reader(reader, max_prefix_bytes, max_input_bytes=None)` and `strfence.io.read_utf8_stream(reader, max_input_bytes)` read any `read()`-style object in bounded chunks, and `strfence.io.ChunkWriter` is a file-like object (`.write` returns the chunk count, `.flush`, `.finish`, `.recover`, `.close`, context manager) that pushes lossless UTF-8 chunks of at most `max_bytes` to any binary sink.
+
+## Known limitations
+
+- **Non-ASCII `str` inputs convert through CPython's UTF-8 cache.** PEP 393
+  does not store non-ASCII strings as UTF-8, so the first use of such a string
+  encodes it once and CPython caches the UTF-8 form on the object. ASCII `str`
+  and byte buffers (`bytes`, `bytearray`, `memoryview`) are read in place.
+- **`StreamChunker` working memory is `O(max_bytes)` from construction.** The
+  default constructor allocates a zeroed `max_bytes` buffer up front. To
+  avoid that allocation, lend a `bytearray` instead:
+  `StreamChunker(max_bytes, buffer=bytearray(...))` (and
+  `ChunkWriter(sink, max_bytes, buffer=...)`) borrow its first `max_bytes`
+  bytes as scratch without copying or allocating. While borrowed the
+  `bytearray` stays alive, is zeroed initially, has unspecified contents
+  afterwards, and raises `BufferError` on any resize until the chunker is
+  garbage-collected; give each chunker its own buffer, and do not write to it
+  from other threads while the chunker is alive.
+- **CPython only.** Wheels target CPython 3.9–3.14 including free-threaded
+  3.14t. PyPy is unsupported: the bindings read CPython's PEP 393 string
+  representation and use the buffer protocol, which PyO3 does not provide on
+  PyPy, so a PyPy build stops at compile time with an explicit message.
+- **Fail-closed by design.** There are no lossy modes: no
+  `errors="replace"`, `"ignore"`, or `"surrogateescape"` policy flags.
+  Invalid UTF-8 raises `StrfenceUtf8Error` and lone surrogates raise
+  `UnicodeEncodeError`; decode lossily in Python first if you need those
+  semantics. The wire budgets follow their RFCs rather than the stdlib
+  defaults: `json` never escapes non-ASCII (`ensure_ascii=False`), `url`
+  percent-encodes `/` (there is no `safe=`), and `xml` escapes `'` as `&#39;`
+  (not `&#x27;`).
 
 ## Modules
 
-- Top-level: `truncate`, `truncate_for_suffix`, `chunk`, `Utf8StreamValidator`, `StreamClamper`, `StreamChunker`
+- Top-level: `truncate`, `truncate_for_suffix`, `truncate_chars`, `truncate_chars_for_suffix`, `floor_char_boundary`, `chunk` (`ChunkIterator` / `BytesChunkIterator`), `Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, `ChunkWriter`, and the result types `ClampResult`, `EncodedWriteResult`, `BoundedWriteResult`, `BoundedCStrResult`, `OwnedStreamClamp`
 - `strfence.preview`: `clamp_lines`, `clamp_lines_for_suffix`, `clamp_max_lines`, `clamp_words`, `clamp_words_for_suffix`
 - `strfence.utf16`: `utf16_len`, `clamp_utf16`, `clamp_utf16_for_suffix`
-- `strfence.json`: `json_escaped_len`, `clamp_json`, `clamp_json_for_suffix`, `write_json_into`
+- `strfence.json`: `json_escaped_len`, `clamp_json`, `clamp_json_for_suffix`, `write_json_into`, `JsonWriter`
 - `strfence.csv`: `needs_csv_quoting`, `csv_field_len`, `clamp_csv`, `clamp_csv_for_suffix`, `write_csv_into`
-- `strfence.url`: `percent_encoded_len`, `clamp_url`, `clamp_url_for_suffix`, `write_url_into`
-- `strfence.xml`: `xml_escaped_len`, `clamp_xml`, `clamp_xml_for_suffix`, `write_xml_into`
-- `strfence.cstr`: `clamp_until_nul`, `clamp_nul_sanitized`, `clamp_nul_sanitized_for_suffix`, `write_cstr_prefix`, `write_nul_sanitized`
-- `strfence.hygiene`: `contains_bidi_control`, `first_bidi_control`, `contains_unsafe_display_control`, `first_unsafe_display_control`, `contains_line_separator_control`, `first_line_separator_control`, `contains_bare_cr`, `first_bare_cr`
+- `strfence.url`: `percent_encoded_len`, `clamp_url`, `clamp_url_for_suffix`, `write_url_into`, `UrlWriter`
+- `strfence.xml`: `xml_escaped_len`, `clamp_xml`, `clamp_xml_for_suffix`, `write_xml_into`, `XmlWriter`
+- `strfence.cstr`: `clamp_until_nul`, `clamp_nul_sanitized`, `clamp_nul_sanitized_for_suffix`, `write_cstr_prefix`, `write_nul_sanitized`, `CStrWriter`
+- `strfence.hygiene`: `contains_bidi_control`, `first_bidi_control`, `contains_unsafe_display_control`, `first_unsafe_display_control`, `contains_line_separator_control`, `first_line_separator_control`, `contains_bare_cr`, `first_bare_cr`, the single-character predicates `is_bidi_control`, `is_unsafe_display_control`, `is_line_separator_control`, and the `BIDI_CONTROLS` / `LINE_SEPARATOR_CONTROLS` tuples
+- `strfence.writer`: `BoundedWriter`
+- `strfence.io`: `clamp_reader`, `read_utf8_stream`, `ChunkWriter`
 
 ## Building and Testing Locally
 
-`bindings/python/Cargo.toml` depends on the core crate via `strfence = { path = "../.." }`, so building or installing with `maturin` or `pip install ./bindings/python` must run from a checkout with access to the repository root (not from an isolated copy of `bindings/python/`).
+`bindings/python/Cargo.toml` depends on the core crate via `strfence = { path = "../.." }`, so building with `cargo` must run from a checkout with access to the repository root. The PEP 517 build and the sdist stand alone: `pip wheel ./bindings/python` fetches `maturin` into the build environment, and the sdist produced by `maturin sdist -m bindings/python/Cargo.toml` bundles the core crate, so it builds without the repository root.
 
-Build the release extension against `/usr/bin/python3` and run the `unittest` suite inside a temporary staging directory (keeping the checkout free of compiled binaries):
+Build a wheel from the checkout and verify it by installing it into a temporary directory and running the `unittest` suite against the installed package (nothing is staged into the checkout):
 
 ```sh
-PYO3_PYTHON=/usr/bin/python3 cargo +stable build --release --offline --manifest-path bindings/python/Cargo.toml
-
-ws=$(pwd)
-ext_name=$(/usr/bin/python3 -c 'import sysconfig; print("_strfence" + sysconfig.get_config_var("EXT_SUFFIX"))')
-stage=$(mktemp -d)
-cp -R bindings/python/python/strfence "$stage/strfence"
-cp bindings/python/target/release/lib_strfence.dylib "$stage/strfence/$ext_name"
-
-(cd "$stage" && /usr/bin/python3 -EB -m unittest discover -s "$ws/bindings/python/tests" -v)
-rm -rf "$stage"
+scratch=$(mktemp -d)
+cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
+python3 -m pip wheel --no-deps --wheel-dir "$scratch/wheel" ./bindings/python
+python3 -EB dev/verify_wheel.py --wheel "$scratch"/wheel/*.whl --tests bindings/python/tests
+rm -rf -- "$scratch"
 ```
 
-Note that copying `bindings/python/python/strfence` stages `__init__.py`, `__init__.pyi`, and `py.typed`. On Linux, replace `lib_strfence.dylib` with `lib_strfence.so`. On Windows, copy `bindings/python/target/release/_strfence.dll` to `"$stage/strfence/_strfence$EXT_SUFFIX"` (using `sysconfig.get_config_var("EXT_SUFFIX")`).
+Pass `--python /path/to/python` to run the installed-package suite against another interpreter. `dev/verify_wheel.py` checks the archive (one extension module, empty `py.typed`, stub, `RECORD` entries, both license files, `Requires-Python: >=3.9`) before installing.
 
 Run the Rust checks:
 
 ```sh
-cargo +stable test --offline --no-default-features --manifest-path bindings/python/Cargo.toml
-cargo +stable clippy --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
+cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
+PYO3_PYTHON=$(command -v python3) cargo +stable test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
+PYO3_PYTHON=$(command -v python3) cargo +stable clippy --locked --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
 cargo +stable fmt --manifest-path bindings/python/Cargo.toml --check
 ```
+
+CI builds wheels from the checkout and from the sdist for CPython 3.9–3.14 and 3.14t on Linux plus 3.14 on macOS and Windows, installs them with `pip`, and runs the suite with `-X dev`.
 
 ## Quick Example
 
 ```python
+import io
 import strfence
 
 res = strfence.truncate(b"caf\xc3\xa9!", 4)
@@ -65,7 +97,25 @@ assert res.text == "caf"
 assert res.end == 3
 assert res.was_truncated
 
-buf = bytearray(16)
-written = strfence.json.write_json_into(buf, 'a"b\n')
-assert bytes(written.slice(buf)) == b'a\\"b\\n'
+for piece in strfence.chunk("aé€", 3, output="bytes"):
+    assert isinstance(piece, bytes)
+
+writer = strfence.json.JsonWriter(16)
+writer.write('a"')
+writer.write("b\n")
+result = writer.finish()            # EncodedWriteResult: b'a\\"b\\n'
+assert result.written_bytes == 6 and not result.was_truncated
+
+with strfence.io.ChunkWriter(io.BytesIO(), max_bytes=8) as sink:
+    sink.write(b"caf\xc3\xa9!")      # binary sink: returns 6, the bytes accepted
+    sink.finish()
+
+# Lend caller-managed scratch space instead of letting the chunker allocate:
+# the bytearray cannot be resized (BufferError) until the chunker is garbage-collected.
+scratch = bytearray(4096)
+chunker = strfence.StreamChunker(4096, buffer=scratch)
+assert chunker.borrows_buffer
+
+clamped = strfence.io.clamp_reader(io.BytesIO(b"caf\xc3\xa9 ok"), 4)
+assert clamped.text == "caf" and clamped.was_truncated
 ```

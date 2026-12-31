@@ -223,22 +223,53 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   out-parameters (`out_error`, `out_status`) on entry, guards every
   `extern "C"` boundary against panics (`STRFENCE_STATUS_INTERNAL_ERROR`), and
   exposes stack-allocated `StrfenceChunkCursor` iteration alongside opaque
-  heap-backed stream handles (`StrfenceUtf8Validator`, `StrfenceStreamClamper`,
-  `StrfenceStreamChunker`) with safe `*_free(NULL)` no-ops.
-- **`bindings/python/` (`strfence-py`):** PyO3 (`0.29.3`) `cdylib`/`rlib`
+  stream handles (`StrfenceUtf8Validator`, `StrfenceStreamClamper`,
+  `StrfenceStreamChunker`) and incremental encoded writers
+  (`StrfenceJsonWriter`, `StrfenceUrlWriter`, `StrfenceXmlWriter`,
+  `StrfenceCStrWriter`, `StrfenceBoundedWriter`) with safe `*_free(NULL)`
+  no-ops. Every handle and writer also has a heap-free in-place constructor
+  (`strfence_*_init`) that builds it directly inside storage declared with the
+  `STRFENCE_*_STORAGE(name)` macros and borrows a caller-provided working
+  buffer; such handles are released with `*_deinit` instead of `*_free`, and
+  the `STRFENCE_*_SIZE`/`_ALIGN` constants are target-independent lower
+  bounds with `strfence_*_sizeof()`/`alignof()` reporting exact values.
+  `strfence_floor_char_boundary` and `strfence_clamp_chars*` mirror the
+  core scalar-boundary helpers. `dev/install_c_bindings.py` installs the
+  header and static library with pkg-config (`strfence.pc`) and CMake
+  (`strfenceConfig.cmake`, imported target `strfence::strfence`) metadata,
+  and `--verify` builds and runs the C smoke test through both as a consumer.
+- **`bindings/python/` (`strfence-py`):** PyO3 (`0.29.3`, locked) `cdylib`/`rlib`
   wrapper exposing the `strfence` Python package (`strfence._strfence` plus
-  submodules `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`, and
-  `hygiene`, with `.pyi` stubs and `py.typed`). It accepts `str` (via PEP 393
-  ASCII/UTF-8 fast paths) and 1D C-contiguous byte buffers (`bytes`,
-  `bytearray`, `memoryview`, `array.array('B')`), releases the GIL (`py.detach`)
-  across validation, clamping, writing, and streaming pushes, retains large
-  immutable `bytes` prefixes without copying (`BYTES_BORROW_THRESHOLD = 4096`),
-  exposes zero-copy `.slice(buf)` `memoryview` slicing, rejects unpaired
-  UTF-16 surrogates with a payload-free `UnicodeEncodeError` (empty `.object`)
-  and invalid UTF-8 with `StrfenceUtf8Error`, emits metadata-only `__repr__`
-  strings across all wrapper types, and provides pull-based streaming
-  (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`) to avoid per-chunk
-  Python callback GIL roundtrips.
+  submodules `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`,
+  `hygiene`, `writer`, and `io`, with `.pyi` stubs and `py.typed`). It
+  accepts `str` (via PEP 393 ASCII/UTF-8 fast paths) and 1D C-contiguous
+  byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`),
+  releases the GIL (`py.detach`) across validation, clamping, writing, and
+  streaming pushes, retains large immutable `bytes` prefixes without copying
+  (`BYTES_BORROW_THRESHOLD = 4096`), exposes zero-copy `.slice(buf)`
+  `memoryview` slicing, rejects unpaired UTF-16 surrogates with a
+  payload-free `UnicodeEncodeError` (empty `.object`) and invalid UTF-8 with
+  `StrfenceUtf8Error`, emits metadata-only `__repr__` strings across all
+  wrapper types, and provides pull-based streaming (`Utf8StreamValidator`,
+  `StreamClamper`, `StreamChunker`) to avoid per-chunk Python callback GIL
+  roundtrips. `StreamChunker` and `chunk()` take a per-call `output="bytes"`
+  to emit undecoded `bytes`; `StreamChunker(max_bytes, buffer=bytearray(...))`
+  and the matching `ChunkWriter` parameter borrow the first `max_bytes` bytes
+  of a caller's `bytearray` as the chunker's scratch buffer under a held
+  buffer export (the export keeps the storage alive and forbids resizing, so
+  the `'static` borrow stays valid until the chunker is dropped);
+  `floor_char_boundary` and `truncate_chars*`
+  mirror the core scalar helpers; `strfence.writer` and the per-encoding
+  submodules expose incremental writers (`JsonWriter`, `UrlWriter`,
+  `XmlWriter`, `CStrWriter`, `BoundedWriter`) whose `finish()` returns the
+  encoded bytes plus `EncodedWriteResult`/`BoundedWriteResult`/
+  `BoundedCStrResult` byte accounting; and `strfence.io` adapts any
+  `read(n)`/`write(b)` object (`clamp_reader`, `read_utf8_stream`, and the
+  file-like `ChunkWriter`) with bounded reads and an `InputLimitExceededError`
+  guard. `dev/verify_wheel.py` installs a built wheel into a temporary
+  directory and runs the suite against the installed package; the wheel carries
+  `py.typed`, the stub, and both license files, and the sdist bundles the
+  core crate so it builds without the repository root.
 
 ## Byte budgets in applications
 
@@ -461,18 +492,35 @@ and Windows (`stable`) with pinned Python `3.14`:
   `cargo doc` with `RUSTDOCFLAGS="-D warnings"`.
 - **C99/C11 FFI verification (`bindings/c`):** runs offline debug and
   `--release` `bindings/c` tests across all four core `Test` matrix entries,
-  and on Linux/macOS builds the `--release --offline` static library and
-  compiles and runs `bindings/c/tests/c_smoke.c` with
-  `cc -std=c11 -Wall -Wextra -Wpedantic -Werror` in a temporary directory.
+  then on every operating system builds the `--release --offline` static
+  library through `dev/c_smoke.py` and compiles and runs
+  `bindings/c/tests/c_smoke.c` in a temporary directory (`cc -std=c11 -Wall
+  -Wextra -Wpedantic -Werror` on Linux/macOS, `cl /std:c11 /W4 /WX /MD`
+  inside the Visual Studio developer environment located through `vswhere`
+  on Windows). `dev/install_c_bindings.py --verify` then installs the header
+  and static library with pkg-config and CMake metadata into a temporary
+  prefix and builds and runs the same smoke test through
+  `pkg-config --cflags/--static --libs` and
+  `find_package(strfence CONFIG REQUIRED)` (`dev/c-consumer`).
 - **Python bindings (`bindings-python` job):** runs separately from the 6
-  offline core jobs across `ubuntu-latest`, `macos-latest`, and
-  `windows-latest` on Rust `stable` and Python `3.14` (allowing online `pyo3`
-  resolution), configures `PYO3_PYTHON`, runs
-  `cargo +stable test --no-default-features --manifest-path bindings/python/Cargo.toml`
-  and Clippy (`-D warnings`), builds the `--release` shared library, stages
-  `bindings/python/python/strfence` and `"_strfence" + sysconfig.get_config_var("EXT_SUFFIX")`
-  into a temporary directory, and executes
-  `unittest discover -s bindings/python/tests -v`.
+  offline core jobs on Rust `stable` across `ubuntu-latest` with CPython
+  `3.9`–`3.14` and free-threaded `3.14t` plus `macos-latest` and
+  `windows-latest` on `3.14`. Each entry fetches the locked PyO3 dependency
+  set (`cargo +stable fetch --locked`), configures `PYO3_PYTHON`, runs
+  `cargo +stable test --locked --offline --no-default-features` and Clippy
+  (`-D warnings`), builds a real wheel from the checkout with
+  `pip wheel ./bindings/python`, and hands it to `dev/verify_wheel.py`, which
+  inspects the archive (single extension module, empty `py.typed`, stub,
+  `RECORD`, both license files, `Requires-Python: >=3.9`), installs it with
+  `pip --target` into a temporary directory, and runs
+  `unittest discover -s bindings/python/tests` with `-X dev` against the
+  installed package. The `ubuntu-latest`/`3.14` entry additionally builds an
+  sdist with `maturin sdist`, builds a wheel from that sdist alone, and
+  verifies it the same way, proving the sdist is standalone.
+- **Sanitizers (advisory `sanitizers` job):** on `ubuntu-latest` with a pinned
+  nightly toolchain, runs Miri over the `bindings/c` FFI test suite and
+  AddressSanitizer over the same tests, and runs the C smoke test with
+  UndefinedBehaviorSanitizer. The job is deliberately not a required check.
 - **2-run showcase repeatability:** runs `dev/run_showcase.py` twice into fresh
   output directories across Linux, macOS, and Windows and asserts byte-for-byte
   equality of the complete output trees.

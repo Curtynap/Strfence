@@ -22,15 +22,94 @@
   `__repr__`, pull-based streaming (`Utf8StreamValidator`, `StreamClamper`,
   `StreamChunker`), and submodules `preview`, `utf16`, `json`, `csv`, `url`,
   `xml`, `cstr`, and `hygiene`.
+- **`bindings/c/` in-place handles and writers:** Every opaque streaming
+  handle and encoded writer can now be built directly in caller-provided
+  storage with `strfence_utf8_validator_init`,
+  `strfence_stream_clamper_init`/`_init_alloc`,
+  `strfence_stream_chunker_init`/`_init_alloc`, `strfence_json_writer_init`,
+  `strfence_url_writer_init`, `strfence_xml_writer_init`,
+  `strfence_cstr_writer_init`, and `strfence_bounded_writer_init`, using the
+  `STRFENCE_*_STORAGE(name)` macros and the target-independent
+  `STRFENCE_*_SIZE`/`_ALIGN` lower bounds with `strfence_*_sizeof()` and
+  `strfence_*_alignof()` queries; in-place handles are released with the
+  matching `*_deinit` and perform no heap allocation when the caller supplies
+  the working buffer. Adds `strfence_floor_char_boundary`,
+  `strfence_clamp_chars`, and `strfence_clamp_chars_for_suffix`, and the
+  `StrfenceEncodedWriteResult`, `StrfenceBoundedWriteResult`, and
+  `StrfenceBoundedCStrResult` types. The header keeps undefined macros out of
+  `#if` expressions and prefers `__declspec(align)` under MSVC so it stays
+  clean at `/W4 /WX`. Derives the pointers exported by
+  `strfence_stream_chunker_next_chunk` and `strfence_stream_chunker_recover`
+  after storing the chunk, fixing a Stacked-Borrows violation reported by
+  Miri (the bytes were always valid; the borrow was not).
+- **`bindings/c/` installation:** `dev/install_c_bindings.py` installs
+  `strfence.h` and the static library into a prefix together with pkg-config
+  (`bindings/c/strfence.pc.in`, `Libs.private` from
+  `rustc --print native-static-libs`) and CMake
+  (`bindings/c/cmake/strfenceConfig.cmake.in`, imported target
+  `strfence::strfence`, and `strfenceConfigVersion.cmake.in`) metadata;
+  `--verify` builds and runs the C smoke test through both as a consumer of
+  the fresh prefix (`dev/c-consumer/CMakeLists.txt`).
+- **`bindings/c/` smoke test on every platform:** `dev/c_smoke.py` builds the
+  release library and compiles and runs the smoke test with `cc` on POSIX
+  hosts and MSVC through `vswhere` and `vcvars64` on Windows, linking the
+  extra system libraries the Rust `staticlib` needs; `--compiler` and
+  `--extra-flags` support sanitizer runs.
+- **`bindings/python/` API additions:** Adds `io` adapters
+  (`strfence.io.clamp_reader`, `read_utf8_stream` with bounded reads and an
+  `InputLimitExceededError` guard, and the file-like `ChunkWriter` that
+  pushes lossless chunks to any binary `write(b)` sink), incremental writers
+  (`strfence.writer.BoundedWriter`, `JsonWriter`, `UrlWriter`, `XmlWriter`,
+  and `CStrWriter` with `EncodedWriteResult`, `BoundedWriteResult`, and
+  `BoundedCStrResult` byte accounting), `output="bytes"` on `chunk()` and
+  every `StreamChunker` method (`BytesChunkIterator`), a `buffer=bytearray(...)`
+  parameter on `StreamChunker` and `ChunkWriter` that borrows the first
+  `max_bytes` bytes of a caller's `bytearray` as scratch space instead of
+  allocating (a held buffer export keeps it alive and makes every resize raise
+  `BufferError` until the chunker is collected; `borrows_buffer` reports the
+  mode), `floor_char_boundary`,
+  `truncate_chars`, `truncate_chars_for_suffix`, the hygiene
+  single-character predicates `is_bidi_control`, `is_unsafe_display_control`,
+  and `is_line_separator_control` with the `BIDI_CONTROLS` and
+  `LINE_SEPARATOR_CONTROLS` tuples, and `OwnedStreamClamp`. The `.pyi` stub
+  covers every new name with overloads and is kept in parity by a unit test.
+- **`bindings/python/` packaging:** Commits `Cargo.lock` so CI fetches the
+  locked PyO3 dependency set (`cargo fetch --locked`) instead of resolving
+  online, ships `LICENSE-MIT` and `LICENSE-APACHE` copies declared through
+  `license-files` so checkout-built wheels carry both licenses, and adds
+  `dev/verify_wheel.py`, which inspects a built wheel (one extension module,
+  empty `py.typed`, stub, `RECORD`, licenses, `Requires-Python: >=3.9`),
+  installs it into a temporary directory, and runs the suite against the
+  installed package. The sdist bundles the core crate and builds standalone.
+  Wheels are verified on CPython 3.9–3.14 and free-threaded 3.14t; PyPy is
+  unsupported (PyO3 exposes neither PEP 393 string data nor the buffer
+  protocol there), and a PyPy build now stops with an explicit `compile_error!`
+  instead of an opaque missing-method error.
 
 ### CI and documentation
 
-- Run offline `bindings/c` debug/release tests, C11 smoke tests (on Linux and
-  macOS), and Clippy/rustfmt checks plus `bindings/python` rustfmt checks in
-  the offline CI jobs, add a separate cross-platform `bindings-python` job
-  (`ubuntu-latest`, `macos-latest`, `windows-latest`, Python 3.14), and document
-  both bindings across `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and
-  `docs/architecture.md`.
+- Run offline `bindings/c` debug/release tests, the C11 smoke test through
+  `dev/c_smoke.py`, and the install plus pkg-config/CMake consumer
+  verification on Linux, macOS, and Windows for both toolchains; replace the
+  staged-library `bindings-python` job with a nine-entry matrix
+  (`ubuntu-latest` on CPython 3.9–3.14 and free-threaded 3.14t plus
+  `macos-latest` and `windows-latest` on 3.14) that fetches the locked
+  dependency set, runs Clippy, builds real wheels from the checkout and (on
+  one entry) from a standalone sdist, and verifies each with
+  `dev/verify_wheel.py`; and add an advisory `sanitizers` job on a pinned
+  nightly (Miri and AddressSanitizer over the C FFI tests, UBSan over the C
+  smoke test) that is deliberately not a required check.
+- `dev/rulesets/integration.json` and `docs/launch.md` now require eleven
+  checks: the previous six plus `Python bindings (ubuntu-latest, 3.9)`,
+  `(ubuntu-latest, 3.14)`, `(ubuntu-latest, 3.14t)`, `(macos-latest, 3.14)`,
+  and `(windows-latest, 3.14)`; `test_verification_entrypoints.py` checks
+  that every required context is a job the workflow can report.
+- `dev/benchmark_strfence.py` tolerates `EPIPE` when closing a child's stdin
+  after the child exited without draining it, removing a transient
+  `BrokenPipeError` in the A/B parity harness under parallel test runs.
+- Document both bindings across `README.md`, `CONTRIBUTING.md`,
+  `CHANGELOG.md`, `docs/architecture.md`, `dev/README.md`, and the
+  per-binding READMEs.
 
 ## V0.0.004 · 2026-12-31
 

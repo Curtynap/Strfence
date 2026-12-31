@@ -239,6 +239,219 @@ int main(void) {
         assert(hm.found && hm.byte_offset == 2 && hm.codepoint == '\r');
     }
 
+
+    /* Core parity additions: floor_char_boundary & scalar-count clamping */
+    {
+        StrfenceUtf8Error err;
+        size_t boundary = 0;
+        const uint8_t cafe[] = "caf\xC3\xA9";
+        assert(strfence_floor_char_boundary(cafe, 5, 4, &boundary, &err) == STRFENCE_STATUS_OK);
+        assert(boundary == 3);
+        assert(strfence_floor_char_boundary(cafe, 5, 99, &boundary, &err) == STRFENCE_STATUS_OK);
+        assert(boundary == 5);
+        assert(strfence_floor_char_boundary(cafe, 5, 0, &boundary, &err) == STRFENCE_STATUS_OK);
+        assert(boundary == 0);
+        const uint8_t crab[] = "\xF0\x9F\xA6\x80";
+        assert(strfence_floor_char_boundary(crab, 4, 2, &boundary, &err) == STRFENCE_STATUS_OK);
+        assert(boundary == 0);
+        const uint8_t bad[] = { 'o', 'k', 0xFF };
+        assert(strfence_floor_char_boundary(bad, 3, 1, &boundary, &err) == STRFENCE_STATUS_INVALID_UTF8);
+        assert(err.valid_up_to == 2);
+        assert(strfence_floor_char_boundary(NULL, 0, 1, &boundary, &err) == STRFENCE_STATUS_NULL_POINTER);
+
+        StrfenceClampResult cr;
+        const uint8_t scalars[] = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\xA6\x80z";
+        assert(strfence_clamp_chars(scalars, 11, 3, &cr, &err) == STRFENCE_STATUS_OK);
+        assert(cr.retained_len == 6 && cr.original_len == 11 && cr.dropped_bytes == 5 && cr.was_truncated);
+        assert(strfence_clamp_chars(scalars, 11, 0, &cr, &err) == STRFENCE_STATUS_OK);
+        assert(cr.retained_len == 0);
+        assert(strfence_clamp_chars(scalars, 11, 99, &cr, &err) == STRFENCE_STATUS_OK);
+        assert(cr.retained_len == 11 && !cr.was_truncated);
+        assert(strfence_clamp_chars_for_suffix(scalars, 11, 4, 3, &cr, &err) == STRFENCE_STATUS_OK);
+        assert(cr.retained_len == 1 && cr.was_truncated);
+        assert(strfence_clamp_chars_for_suffix(scalars, 11, 5, 3, &cr, &err) == STRFENCE_STATUS_OK);
+        assert(cr.retained_len == 11 && !cr.was_truncated);
+        assert(strfence_clamp_chars_for_suffix(scalars, 11, 2, 5, &cr, &err) == STRFENCE_STATUS_OK);
+        assert(cr.retained_len == 0 && cr.was_truncated);
+        assert(strfence_clamp_chars(bad, 3, 1, &cr, &err) == STRFENCE_STATUS_INVALID_UTF8);
+    }
+
+    /* In-place handles: caller storage + caller buffers, no heap allocation */
+    {
+        assert(strfence_utf8_validator_sizeof() <= STRFENCE_UTF8_VALIDATOR_SIZE);
+        assert(strfence_utf8_validator_alignof() <= STRFENCE_UTF8_VALIDATOR_ALIGN);
+        STRFENCE_UTF8_VALIDATOR_STORAGE(vstore);
+        StrfenceUtf8Validator *val = (StrfenceUtf8Validator *)vstore;
+        assert(strfence_utf8_validator_init(NULL) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_utf8_validator_init(val) == STRFENCE_STATUS_OK);
+        uint64_t total = 0;
+        StrfenceStreamUtf8Error serr;
+        assert(strfence_utf8_validator_push(val, (const uint8_t *)"ok\xF0\x9F\xA6\x80", 6, &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_utf8_validator_finish(val, &total, &serr) == STRFENCE_STATUS_OK);
+        assert(total == 6);
+        strfence_utf8_validator_deinit(val);
+        strfence_utf8_validator_deinit(NULL);
+
+        assert(strfence_stream_clamper_sizeof() <= STRFENCE_STREAM_CLAMPER_SIZE);
+        assert(strfence_stream_clamper_alignof() <= STRFENCE_STREAM_CLAMPER_ALIGN);
+        uint8_t prefix[4];
+        STRFENCE_STREAM_CLAMPER_STORAGE(cstore);
+        StrfenceStreamClamper *cl = (StrfenceStreamClamper *)cstore;
+        assert(strfence_stream_clamper_init(cl, NULL, 3) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_stream_clamper_init(cl, prefix, SIZE_MAX) == STRFENCE_STATUS_LENGTH_OVERFLOW);
+        assert(strfence_stream_clamper_init(cl, prefix, 3) == STRFENCE_STATUS_OK);
+        size_t cap = 0;
+        assert(strfence_stream_clamper_max_bytes(cl, &cap) == STRFENCE_STATUS_OK);
+        assert(cap == 3);
+        assert(strfence_stream_clamper_push(cl, (const uint8_t *)"caf\xC3\xA9", 5, &serr) == STRFENCE_STATUS_OK);
+        StrfenceStreamClampResult sres;
+        assert(strfence_stream_clamper_finish(cl, &sres, &serr) == STRFENCE_STATUS_OK);
+        assert(sres.retained_len == 3 && sres.original_len == 5 && memcmp(prefix, "caf", 3) == 0);
+        const uint8_t *dptr = NULL;
+        size_t dlen = 0;
+        assert(strfence_stream_clamper_data(cl, &dptr, &dlen) == STRFENCE_STATUS_OK);
+        assert(dptr == prefix && dlen == 3);
+        strfence_stream_clamper_deinit(cl);
+        strfence_stream_clamper_deinit(NULL);
+
+        STRFENCE_STREAM_CLAMPER_STORAGE(hstore);
+        StrfenceStreamClamper *hc = (StrfenceStreamClamper *)hstore;
+        assert(strfence_stream_clamper_init_alloc(NULL, 4) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_stream_clamper_init_alloc(hc, SIZE_MAX) == STRFENCE_STATUS_LENGTH_OVERFLOW);
+        assert(strfence_stream_clamper_init_alloc(hc, 4) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(hc, (const uint8_t *)"ok", 2, &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_finish(hc, &sres, &serr) == STRFENCE_STATUS_OK);
+        assert(sres.retained_len == 2);
+        strfence_stream_clamper_deinit(hc);
+
+        assert(strfence_stream_chunker_sizeof() <= STRFENCE_STREAM_CHUNKER_SIZE);
+        assert(strfence_stream_chunker_alignof() <= STRFENCE_STREAM_CHUNKER_ALIGN);
+        uint8_t chunk_buf[4];
+        STRFENCE_STREAM_CHUNKER_STORAGE(kstore);
+        StrfenceStreamChunker *ck = (StrfenceStreamChunker *)kstore;
+        StrfenceStreamChunkError scerr;
+        assert(strfence_stream_chunker_init(ck, chunk_buf, 3, &scerr) == STRFENCE_STATUS_BUFFER_TOO_SMALL);
+        assert(scerr.provided_bytes == 3);
+        assert(strfence_stream_chunker_init(NULL, chunk_buf, 4, &scerr) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_stream_chunker_init(ck, chunk_buf, sizeof(chunk_buf), &scerr) == STRFENCE_STATUS_OK);
+        ChunkCollect acc;
+        memset(&acc, 0, sizeof(acc));
+        assert(strfence_stream_chunker_push(ck, (const uint8_t *)"caf\xC3\xA9!", 6, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_chunker_finish(ck, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
+        assert(acc.count == 2 && acc.len == 6 && memcmp(acc.buf, "caf\xC3\xA9!", 6) == 0);
+        strfence_stream_chunker_deinit(ck);
+
+        StrfenceStatus st = STRFENCE_STATUS_INTERNAL_ERROR;
+        STRFENCE_STREAM_CHUNKER_STORAGE(hkstore);
+        StrfenceStreamChunker *hk = (StrfenceStreamChunker *)hkstore;
+        assert(strfence_stream_chunker_init_alloc(hk, 2, &st, &scerr) == STRFENCE_STATUS_BUFFER_TOO_SMALL);
+        assert(st == STRFENCE_STATUS_BUFFER_TOO_SMALL && scerr.provided_bytes == 2);
+        assert(strfence_stream_chunker_init_alloc(hk, SIZE_MAX, &st, &scerr) == STRFENCE_STATUS_LENGTH_OVERFLOW);
+        assert(strfence_stream_chunker_init_alloc(hk, 4, &st, &scerr) == STRFENCE_STATUS_OK && st == STRFENCE_STATUS_OK);
+        memset(&acc, 0, sizeof(acc));
+        assert(strfence_stream_chunker_push(hk, (const uint8_t *)"abcd", 4, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
+        assert(acc.count == 1 && acc.len == 4);
+        strfence_stream_chunker_deinit(hk);
+    }
+
+    /* In-place streaming encoded writers (no heap allocation) */
+    {
+        StrfenceUtf8Error err;
+        size_t n = 0;
+        bool b = false;
+        assert(strfence_json_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_json_writer_alignof() <= STRFENCE_WRITER_ALIGN);
+        assert(strfence_url_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_xml_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_cstr_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_bounded_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+
+        uint8_t dst[8];
+        STRFENCE_WRITER_STORAGE(jstore);
+        StrfenceJsonWriter *jw = (StrfenceJsonWriter *)jstore;
+        assert(strfence_json_writer_init(NULL, dst, sizeof(dst)) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_json_writer_init(jw, NULL, sizeof(dst)) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_json_writer_init(jw, dst, sizeof(dst)) == STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_capacity(jw, &n) == STRFENCE_STATUS_OK && n == sizeof(dst));
+        assert(strfence_json_writer_write(jw, (const uint8_t *)"a\"b", 3, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_written_bytes(jw, &n) == STRFENCE_STATUS_OK && n == 4);
+        assert(strfence_json_writer_retained_raw_bytes(jw, &n) == STRFENCE_STATUS_OK && n == 3);
+        const uint8_t bad[] = { 'x', 0xFF };
+        assert(strfence_json_writer_write(jw, bad, 2, &err) == STRFENCE_STATUS_INVALID_UTF8);
+        assert(err.valid_up_to == 1);
+        assert(strfence_json_writer_written_bytes(jw, &n) == STRFENCE_STATUS_OK && n == 4);
+        assert(strfence_json_writer_write(jw, (const uint8_t *)"\xF0\x9F\xA6\x80", 4, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_write(jw, (const uint8_t *)"c", 1, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_was_truncated(jw, &b) == STRFENCE_STATUS_OK && b);
+        assert(strfence_json_writer_original_len(jw, &n) == STRFENCE_STATUS_OK && n == 8);
+        StrfenceEncodedWriteResult jr;
+        assert(strfence_json_writer_finish(jw, &jr) == STRFENCE_STATUS_OK);
+        assert(jr.written_bytes == 8 && jr.retained_raw_bytes == 7 && jr.original_len == 8 && jr.dropped_bytes == 1 && jr.was_truncated);
+        assert(memcmp(dst, "a\\\"b\xF0\x9F\xA6\x80", 8) == 0);
+
+        uint8_t udst[6];
+        STRFENCE_WRITER_STORAGE(ustore);
+        StrfenceUrlWriter *uw = (StrfenceUrlWriter *)ustore;
+        assert(strfence_url_writer_init(uw, udst, sizeof(udst)) == STRFENCE_STATUS_OK);
+        assert(strfence_url_writer_write(uw, (const uint8_t *)"a \xC3\xA9", 4, &err) == STRFENCE_STATUS_OK);
+        StrfenceEncodedWriteResult ur;
+        assert(strfence_url_writer_finish(uw, &ur) == STRFENCE_STATUS_OK);
+        assert(ur.written_bytes == 4 && ur.retained_raw_bytes == 2 && ur.original_len == 4 && ur.was_truncated);
+        assert(memcmp(udst, "a%20", 4) == 0);
+
+        uint8_t xdst[8];
+        STRFENCE_WRITER_STORAGE(xstore);
+        StrfenceXmlWriter *xw = (StrfenceXmlWriter *)xstore;
+        assert(strfence_xml_writer_init(xw, xdst, sizeof(xdst)) == STRFENCE_STATUS_OK);
+        assert(strfence_xml_writer_write(xw, (const uint8_t *)"a&\xF0\x9F\xA6\x80", 6, &err) == STRFENCE_STATUS_OK);
+        StrfenceEncodedWriteResult xr;
+        assert(strfence_xml_writer_finish(xw, &xr) == STRFENCE_STATUS_OK);
+        assert(xr.written_bytes == 6 && xr.retained_raw_bytes == 2 && xr.dropped_bytes == 4);
+        assert(memcmp(xdst, "a&amp;", 6) == 0);
+
+        uint8_t cdst[6];
+        STRFENCE_WRITER_STORAGE(cstore);
+        StrfenceCStrWriter *cw = (StrfenceCStrWriter *)cstore;
+        assert(strfence_cstr_writer_init(cw, cdst, sizeof(cdst), true) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_payload_capacity(cw, &n) == STRFENCE_STATUS_OK && n == 5);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"a\0", 2, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"bc", 2, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_had_nul(cw, &b) == STRFENCE_STATUS_OK && b);
+        StrfenceBoundedCStrResult cr;
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 5 && cr.retained_raw_bytes == 3 && cr.original_len == 4 && cr.dropped_bytes == 1);
+        assert(cr.nul_terminated && cr.had_nul && cr.was_truncated);
+        assert(memcmp(cdst, "a\xEF\xBF\xBD" "b\0", 6) == 0);
+
+        assert(strfence_cstr_writer_init(cw, cdst, sizeof(cdst), false) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"ab\0cd", 5, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 2 && cr.original_len == 5 && cr.had_nul);
+        assert(memcmp(cdst, "ab\0", 3) == 0);
+
+        uint8_t bdst[7];
+        STRFENCE_WRITER_STORAGE(bstore);
+        StrfenceBoundedWriter *bw = (StrfenceBoundedWriter *)bstore;
+        assert(strfence_bounded_writer_init(bw, bdst, sizeof(bdst), (const uint8_t *)"...", 3, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_write(bw, (const uint8_t *)"caf\xC3\xA9", 5, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_write(bw, (const uint8_t *)" world", 6, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_original_len(bw, &n) == STRFENCE_STATUS_OK && n == 11);
+        assert(strfence_bounded_writer_was_truncated(bw, &b) == STRFENCE_STATUS_OK && b);
+        StrfenceBoundedWriteResult br;
+        assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_OK);
+        assert(br.written_bytes == 6 && br.retained_prefix_bytes == 3 && br.original_len == 11 && br.dropped_bytes == 8);
+        assert(br.was_truncated && br.suffix_applied);
+        assert(memcmp(bdst, "caf...", 6) == 0);
+
+        /* An invalid suffix is rejected before the writer is initialized. */
+        const uint8_t bad_suffix[] = { '.', 0xFF };
+        assert(strfence_bounded_writer_init(bw, bdst, sizeof(bdst), bad_suffix, 2, &err) == STRFENCE_STATUS_INVALID_UTF8);
+        assert(strfence_bounded_writer_init(bw, bdst, sizeof(bdst), (const uint8_t *)"", 0, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_write(bw, (const uint8_t *)"hello", 5, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_OK);
+        assert(br.written_bytes == 5 && !br.suffix_applied && !br.was_truncated);
+    }
+
     printf("strfence C smoke test passed\n");
     return 0;
 }

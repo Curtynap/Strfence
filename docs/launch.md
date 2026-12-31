@@ -27,8 +27,12 @@ The following checks do not change visibility.
    Review warnings, verify known obsolete objects are inaccessible from the
    destination and confirm no outside contact details are exposed.
 5. Configure checks and protections in the destination. The
-   [integration rules](../dev/rulesets/integration.json) require all six
-   successful GitHub Actions checks and block deletion and force pushes.
+   [integration rules](../dev/rulesets/integration.json) require all eleven
+   successful GitHub Actions checks (the four Rust test matrix jobs, the
+   Python bindings jobs for CPython 3.9, 3.14, and free-threaded 3.14 on
+   Linux plus 3.14 on macOS and Windows, "Privacy and history", and "Format
+   and lint") and block deletion and force pushes. The nightly sanitizer
+   job is advisory and deliberately not required.
    The [release tag rules](../dev/rulesets/releases.json) block updates and
    deletion for both tag spellings. Import them as repository rulesets,
    check the actual job names and verify enforcement on the destination.

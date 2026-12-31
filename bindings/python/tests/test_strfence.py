@@ -2,7 +2,9 @@
 
 import array
 import ast
+import gc
 import inspect
+import io
 from pathlib import Path
 import threading
 import unittest
@@ -11,10 +13,12 @@ import strfence
 import strfence.csv
 import strfence.cstr
 import strfence.hygiene
+import strfence.io
 import strfence.json
 import strfence.preview
 import strfence.url
 import strfence.utf16
+import strfence.writer
 import strfence.xml
 
 
@@ -731,6 +735,8 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             strfence.cstr.clamp_nul_sanitized_for_suffix(f"{CANARY}\x00x", 12, 3),
             strfence.cstr.write_nul_sanitized(dst, CANARY),
             strfence.chunk(CANARY, 8),
+            strfence.truncate_chars(CANARY, 8),
+            strfence.truncate_chars_for_suffix(CANARY, 8, 2),
         ]
 
         validator = strfence.Utf8StreamValidator()
@@ -740,6 +746,37 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
         chunker = strfence.StreamChunker(8)
         chunker.push(CANARY.encode("utf-8"))
         objects.extend([validator, clamper, chunker, clamper.finish()])
+
+        json_writer = strfence.json.JsonWriter(16)
+        json_writer.write(CANARY)
+        url_writer = strfence.url.UrlWriter(16)
+        url_writer.write(CANARY)
+        xml_writer = strfence.xml.XmlWriter(16)
+        xml_writer.write(CANARY)
+        cstr_writer = strfence.cstr.CStrWriter(16)
+        cstr_writer.write(CANARY)
+        bounded = strfence.writer.BoundedWriter(16, suffix="...")
+        bounded.write(CANARY)
+        sink = io.BytesIO()
+        chunk_writer = strfence.ChunkWriter(sink, 8)
+        chunk_writer.write(CANARY.encode("utf-8"))
+        objects.extend(
+            [
+                json_writer,
+                url_writer,
+                xml_writer,
+                cstr_writer,
+                bounded,
+                chunk_writer,
+                json_writer.finish(),
+                url_writer.finish(),
+                xml_writer.finish(),
+                cstr_writer.finish(),
+                bounded.finish(),
+                strfence.io.clamp_reader(io.BytesIO(CANARY.encode("utf-8")), 8),
+            ]
+        )
+        chunk_writer.finish()
 
         for obj in objects:
             r = repr(obj)
@@ -783,11 +820,23 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
 
         for name in strfence.__all__:
             self.assertIn(name, top_defs, f"missing {name} in __init__.pyi")
+        self.assertEqual(sorted(strfence.__all__), sorted(set(strfence.__all__)))
 
-        for fname in ("truncate", "truncate_for_suffix", "chunk"):
-            stub_args = [a.arg for a in top_defs[fname].args.args]
+        def stub_args(fn_node):
+            # Overloads share a name; the runtime signature matches every overload's parameters.
+            return [a.arg for a in fn_node.args.args]
+
+        for fname in (
+            "truncate",
+            "truncate_for_suffix",
+            "truncate_chars",
+            "truncate_chars_for_suffix",
+            "floor_char_boundary",
+            "chunk",
+        ):
+            stub_params = stub_args(top_defs[fname])
             rt_args = list(inspect.signature(getattr(strfence, fname)).parameters.keys())
-            self.assertEqual(stub_args, rt_args, fname)
+            self.assertEqual(stub_params, rt_args, fname)
 
         for exc_name, base_cls in (
             ("StrfenceError", ValueError),
@@ -797,6 +846,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             ("CharacterTooWideError", strfence.ChunkError),
             ("BufferTooSmallError", strfence.StrfenceError),
             ("StreamFinishedError", strfence.StrfenceError),
+            ("InputLimitExceededError", strfence.StrfenceError),
         ):
             self.assertTrue(issubclass(getattr(strfence, exc_name), base_cls), exc_name)
 
@@ -809,28 +859,39 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "xml",
             "cstr",
             "hygiene",
+            "writer",
+            "io",
         )
+        nested_classes = []
         for sub_name in submodules:
             sub_mod = getattr(strfence, sub_name)
             stub_cls = top_defs[sub_name]
             self.assertIsInstance(stub_cls, ast.ClassDef)
-            stub_methods = {
-                n.name: n
-                for n in stub_cls.body
-                if isinstance(n, ast.FunctionDef)
+            stub_entries = {}
+            for n in stub_cls.body:
+                if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
+                    stub_entries[n.name] = n
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    stub_entries[n.target.id] = n
+            runtime_entries = {
+                k: v for k, v in vars(sub_mod).items() if not k.startswith("_")
             }
-            runtime_funcs = {
-                k: v
-                for k, v in vars(sub_mod).items()
-                if not k.startswith("_")
-            }
-            self.assertEqual(set(stub_methods), set(runtime_funcs), sub_name)
-            for fname, rfunc in runtime_funcs.items():
-                stub_args = [a.arg for a in stub_methods[fname].args.args]
-                rt_args = list(inspect.signature(rfunc).parameters.keys())
-                self.assertEqual(stub_args, rt_args, f"{sub_name}.{fname}")
+            self.assertEqual(set(stub_entries), set(runtime_entries), sub_name)
+            for name, runtime_val in runtime_entries.items():
+                stub_node = stub_entries[name]
+                if isinstance(runtime_val, type):
+                    self.assertIsInstance(stub_node, ast.ClassDef, f"{sub_name}.{name}")
+                    nested_classes.append((f"{sub_name}.{name}", runtime_val, stub_node))
+                    continue
+                if callable(runtime_val):
+                    self.assertIsInstance(stub_node, ast.FunctionDef, f"{sub_name}.{name}")
+                    stub_params = stub_args(stub_node)
+                    rt_args = list(inspect.signature(runtime_val).parameters.keys())
+                    self.assertEqual(stub_params, rt_args, f"{sub_name}.{name}")
+                else:
+                    self.assertIsInstance(stub_node, ast.AnnAssign, f"{sub_name}.{name}")
 
-        for cls_name in (
+        top_classes = (
             "ClampResult",
             "EscapedClampResult",
             "CsvClampResult",
@@ -842,13 +903,23 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "CStrWriteResult",
             "NulSanitizedClampResult",
             "NulSanitizedWriteResult",
+            "EncodedWriteResult",
+            "BoundedWriteResult",
+            "BoundedCStrResult",
+            "OwnedStreamClamp",
             "ChunkIterator",
+            "BytesChunkIterator",
             "Utf8StreamValidator",
             "StreamClamper",
             "StreamChunker",
-        ):
-            stub_cls = top_defs[cls_name]
-            rt_cls = getattr(strfence, cls_name)
+        )
+        class_checks = [(name, getattr(strfence, name), top_defs[name]) for name in top_classes]
+        # The sink writer lives in `strfence.io` and is re-exported at the top level.
+        self.assertIs(strfence.ChunkWriter, strfence.io.ChunkWriter)
+        self.assertIsInstance(top_defs["ChunkWriter"], ast.AnnAssign)
+        self.assertIn("ChunkWriter", {n.name for n in top_defs["io"].body if isinstance(n, ast.ClassDef)})
+        class_checks.extend(nested_classes)
+        for qualname, rt_cls, stub_cls in class_checks:
             stub_members = {
                 n.name
                 for n in stub_cls.body
@@ -857,12 +928,590 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             rt_members = {
                 k
                 for k in vars(rt_cls)
-                if not k.startswith("_") or k in ("__iter__", "__next__", "__repr__", "__eq__")
+                if not k.startswith("_")
+                or k
+                in ("__iter__", "__next__", "__repr__", "__eq__", "__str__", "__enter__", "__exit__")
             }
             self.assertTrue(
                 stub_members.issubset(rt_members),
-                f"{cls_name}: stub members {stub_members - rt_members} missing at runtime",
+                f"{qualname}: stub members {stub_members - rt_members} missing at runtime",
             )
+
+
+class TestParityAdditions(unittest.TestCase):
+    def test_floor_char_boundary(self):
+        for payload in ("café!", b"caf\xc3\xa9!", bytearray(b"caf\xc3\xa9!")):
+            self.assertEqual(strfence.floor_char_boundary(payload, 0), 0)
+            self.assertEqual(strfence.floor_char_boundary(payload, 3), 3)
+            self.assertEqual(strfence.floor_char_boundary(payload, 4), 3)
+            self.assertEqual(strfence.floor_char_boundary(payload, 5), 5)
+            self.assertEqual(strfence.floor_char_boundary(payload, 99), 6)
+        self.assertEqual(strfence.floor_char_boundary("\U0001f980", 2), 0)
+        self.assertEqual(strfence.floor_char_boundary("", 7), 0)
+        # Byte buffers are validated in full, matching `truncate`'s fail-closed contract.
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            strfence.floor_char_boundary(b"caf\xc3\xa9\xff", 4)
+        self.assertEqual(ctx.exception.valid_up_to, 5)
+        with self.assertRaises(OverflowError):
+            strfence.floor_char_boundary("abc", -1)
+
+    def test_truncate_chars_and_suffix(self):
+        res = strfence.truncate_chars("aé€🦀z", 3)
+        self.assertEqual(res.text, "aé€")
+        self.assertEqual(res.end, 6)
+        self.assertEqual(res.original_len, 11)
+        self.assertTrue(res.was_truncated)
+        self.assertEqual(res.dropped_bytes, 5)
+
+        res = strfence.truncate_chars(b"a\xc3\xa9\xe2\x82\xac\xf0\x9f\xa6\x80z", 3)
+        self.assertEqual(res.text, "aé€")
+        self.assertEqual(res.end, 6)
+        res = strfence.truncate_chars(bytearray(b"hello"), 3)
+        self.assertEqual(res.text, "hel")
+        self.assertEqual(bytes(res.slice(b"hello")), b"hel")
+
+        fit = strfence.truncate_chars("abc", 9)
+        self.assertEqual(fit.text, "abc")
+        self.assertFalse(fit.was_truncated)
+        self.assertEqual(strfence.truncate_chars("abc", 0).text, "")
+
+        self.assertEqual(strfence.truncate_chars_for_suffix("aé€🦀z", 4, 3).text, "a")
+        self.assertEqual(
+            strfence.truncate_chars_for_suffix("aé€🦀z", 5, 3).text, "aé€🦀z"
+        )
+        self.assertFalse(
+            strfence.truncate_chars_for_suffix("aé€🦀z", 5, 3).was_truncated
+        )
+        self.assertEqual(strfence.truncate_chars_for_suffix("hello", 2, 5).text, "")
+        self.assertEqual(
+            strfence.truncate_chars_for_suffix(b"hello", 2, 5).text, ""
+        )
+
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            strfence.truncate_chars(b"ok\xff", 1)
+
+    def test_hygiene_predicates_and_constants(self):
+        hyg = strfence.hygiene
+        for ch in ("\u202a", "\u202e", "\u202c", "\u061c", "\u200e", "\u2066", "\u2069"):
+            self.assertTrue(hyg.is_bidi_control(ch), ch)
+        for ch in ("a", "\n", "\x1b", "\u2028"):
+            self.assertFalse(hyg.is_bidi_control(ch), ch)
+        self.assertEqual(len(hyg.BIDI_CONTROLS), 12)
+        for ch in hyg.BIDI_CONTROLS:
+            self.assertTrue(hyg.is_bidi_control(ch))
+        self.assertEqual(
+            sorted(hyg.BIDI_CONTROLS),
+            sorted(["\u061c", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c",
+                    "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"]),
+        )
+        self.assertEqual(hyg.LINE_SEPARATOR_CONTROLS, ("\u2028", "\u2029"))
+
+        self.assertTrue(hyg.is_unsafe_display_control("\x00"))
+        self.assertTrue(hyg.is_unsafe_display_control("\x7f"))
+        self.assertTrue(hyg.is_unsafe_display_control("\x9f"))
+        self.assertTrue(hyg.is_unsafe_display_control("\u202e"))
+        self.assertFalse(hyg.is_unsafe_display_control("\t"))
+        self.assertFalse(hyg.is_unsafe_display_control("\n"))
+        self.assertFalse(hyg.is_unsafe_display_control("\r"))
+        self.assertFalse(hyg.is_unsafe_display_control("\u2028"))
+
+        self.assertTrue(hyg.is_line_separator_control("\u2028"))
+        self.assertTrue(hyg.is_line_separator_control("\u2029"))
+        self.assertFalse(hyg.is_line_separator_control("\n"))
+
+        for bad in ("", "ab"):
+            with self.assertRaises(ValueError):
+                hyg.is_bidi_control(bad)
+        with self.assertRaises(TypeError):
+            hyg.is_bidi_control(0x202E)
+        with self.assertRaises(UnicodeEncodeError) as ctx:
+            hyg.is_bidi_control("\ud800")
+        self.assertNotIn("\ud800", str(ctx.exception))
+
+    def test_bytes_output_modes(self):
+        self.assertEqual(list(strfence.chunk("café!", 4)), ["caf", "é!"])
+        self.assertEqual(
+            list(strfence.chunk("café!", 4, output="bytes")), [b"caf", b"\xc3\xa9!"]
+        )
+        self.assertEqual(
+            list(strfence.chunk(b"caf\xc3\xa9!", 4, output="bytes")),
+            [b"caf", b"\xc3\xa9!"],
+        )
+        self.assertEqual(list(strfence.chunk(bytearray(b"abcdef"), 2, output="bytes")),
+                         [b"ab", b"cd", b"ef"])
+        self.assertIsInstance(strfence.chunk("abc", 1, output="bytes"),
+                              strfence.BytesChunkIterator)
+        with self.assertRaises(ValueError):
+            strfence.chunk("abc", 1, output="ints")
+        self.assertEqual(repr(strfence.chunk("abc", 1, output="bytes")),
+                         "BytesChunkIterator(remaining_bytes=3, limit=1)")
+
+        sc = strfence.StreamChunker(4)
+        self.assertEqual(sc.push(b"caf\xc3", output="bytes"), [])
+        self.assertEqual(sc.push(b"\xa9!", output="bytes"), [b"caf"])
+        self.assertEqual(sc.finish(output="bytes"), [b"\xc3\xa9!"])
+        sc = strfence.StreamChunker(4)
+        self.assertEqual(sc.push(b"caf\xc3"), [])
+        self.assertEqual(sc.push(b"\xa9!"), ["caf"])
+        self.assertEqual(sc.flush(), ["é!"])
+        self.assertEqual(sc.finish(), [])
+        with self.assertRaises(ValueError):
+            strfence.StreamChunker(4).push(b"", output="bits")
+
+        # Chunks emitted before a malformed byte are attached to the error in the
+        # requested output type, and `total_bytes` matches the valid prefix length.
+        sc = strfence.StreamChunker(4)
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            sc.push(b"abcdef\xff", output="bytes")
+        self.assertEqual(ctx.exception.chunks, [b"abcd"])
+        self.assertEqual(sc.recover(output="bytes"), b"ef")
+        self.assertEqual(sc.recover(), None)
+
+
+class TestIncrementalWriters(unittest.TestCase):
+    def test_json_writer_matches_single_shot(self):
+        w = strfence.json.JsonWriter(6)
+        self.assertEqual(w.capacity, 6)
+        self.assertEqual(w.written_bytes, 0)
+        self.assertFalse(w.was_truncated)
+        w.write("a")
+        w.write("\x00b")
+        self.assertEqual(w.written_bytes, 1)
+        self.assertEqual(w.retained_raw_bytes, 1)
+        self.assertEqual(w.original_len, 3)
+        self.assertTrue(w.was_truncated)
+        res = w.finish()
+        self.assertEqual(res.text, "a")
+        self.assertEqual(res.bytes, b"a")
+        self.assertEqual(res.written_bytes, 1)
+        self.assertEqual(res.end, 1)
+        self.assertEqual(res.dropped_bytes, 2)
+        with self.assertRaises(strfence.StreamFinishedError):
+            w.write("x")
+        with self.assertRaises(strfence.StreamFinishedError):
+            w.finish()
+
+        # Incremental output across arbitrary splits equals the single-shot writer.
+        text = 'msg="café"\n\u2028\x1b'
+        for cap in (4, 7, 12, 64):
+            single = bytearray(cap)
+            expected_cap = strfence.json.write_json_into(single, text)
+            w = strfence.json.JsonWriter(cap)
+            for piece in ("msg=", '"café"', "\n", "\u2028\x1b"):
+                w.write(piece)
+                w.write(b"")  # empty writes never latch truncation
+            res = w.finish()
+            self.assertEqual(res.bytes, bytes(expected_cap.slice(single)), cap)
+            self.assertEqual(res.retained_raw_bytes, expected_cap.raw_prefix_len)
+            self.assertEqual(res.original_len, expected_cap.original_len)
+            self.assertEqual(res.was_truncated, expected_cap.was_truncated)
+
+    def test_url_xml_and_bounded_writers(self):
+        w = strfence.url.UrlWriter(8)
+        w.write("a ")
+        w.write("é")
+        res = w.finish()
+        self.assertEqual(res.text, "a%20")
+        self.assertEqual(res.retained_raw_bytes, 2)
+        self.assertEqual(res.original_len, 4)
+        self.assertEqual(res.dropped_bytes, 2)
+        self.assertTrue(res.was_truncated)
+
+        w = strfence.xml.XmlWriter(8)
+        w.write("a&")
+        w.write("🦀")
+        res = w.finish()
+        self.assertEqual(res.text, "a&amp;")
+        self.assertEqual(res.written_bytes, 6)
+        self.assertTrue(res.was_truncated)
+
+        # Byte input is validated before anything is written (atomic failure).
+        w = strfence.xml.XmlWriter(16)
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            w.write(b"a\xff")
+        self.assertEqual(w.written_bytes, 0)
+        self.assertEqual(w.original_len, 0)
+        with self.assertRaises(UnicodeEncodeError):
+            w.write("a\ud800")
+        w.write(b"<ok>")
+        self.assertEqual(w.finish().text, "&lt;ok&gt;")
+
+        w = strfence.writer.BoundedWriter(7, suffix="...")
+        self.assertEqual(w.suffix, "...")
+        self.assertEqual(w.capacity, 7)
+        w.write("café")
+        w.write(" world")
+        self.assertEqual(w.original_len, 11)
+        self.assertTrue(w.was_truncated)
+        res = w.finish()
+        self.assertEqual(res.text, "caf...")
+        self.assertEqual(res.bytes, b"caf...")
+        self.assertEqual(res.written_bytes, 6)
+        self.assertEqual(res.retained_prefix_bytes, 3)
+        self.assertEqual(res.dropped_bytes, 8)
+        self.assertTrue(res.suffix_applied)
+
+        # Suffix omitted when everything fits; applied only once output overflows.
+        w = strfence.writer.BoundedWriter(8, suffix="…")
+        w.write("hello")
+        res = w.finish()
+        self.assertEqual(res.text, "hello")
+        self.assertFalse(res.suffix_applied)
+        self.assertFalse(res.was_truncated)
+        self.assertEqual(res.original_len, 5)
+
+        # Suffix longer than the buffer is dropped without panicking.
+        w = strfence.writer.BoundedWriter(2, suffix=".....")
+        w.write("abcdef")
+        res = w.finish()
+        self.assertEqual(res.text, "")
+        self.assertFalse(res.suffix_applied)
+        self.assertTrue(res.was_truncated)
+
+        # Zero capacity is legal and immediately truncates on the first non-empty write.
+        w = strfence.writer.BoundedWriter(0)
+        w.write("")
+        w.write("x")
+        res = w.finish()
+        self.assertEqual(res.bytes, b"")
+        self.assertEqual(res.original_len, 1)
+        with self.assertRaises(OverflowError):
+            strfence.writer.BoundedWriter(-1)
+
+    def test_cstr_writer(self):
+        w = strfence.cstr.CStrWriter(6, nul_sanitized=True)
+        self.assertTrue(w.nul_sanitized)
+        self.assertEqual(w.payload_capacity, 5)
+        w.write("a\x00")
+        w.write("bc")
+        self.assertTrue(w.had_nul)
+        res = w.finish()
+        self.assertEqual(res.text, "a\ufffdb")
+        self.assertEqual(res.bytes, b"a\xef\xbf\xbdb")
+        self.assertEqual(res.bytes_with_nul, b"a\xef\xbf\xbdb\x00")
+        self.assertTrue(res.nul_terminated)
+        self.assertTrue(res.had_nul)
+        self.assertTrue(res.was_truncated)
+        self.assertEqual(res.original_len, 4)
+        self.assertEqual(res.retained_raw_bytes, 3)
+        self.assertEqual(res.dropped_bytes, 1)
+
+        w = strfence.cstr.CStrWriter(8)
+        self.assertFalse(w.nul_sanitized)
+        w.write("ab\x00cd")
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"ab\x00")
+        self.assertTrue(res.had_nul)
+        self.assertEqual(res.original_len, 5)
+
+        # Zero capacity: no terminator, nothing written, no panic.
+        w = strfence.cstr.CStrWriter(0)
+        w.write("x")
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"")
+        self.assertFalse(res.nul_terminated)
+        self.assertTrue(res.was_truncated)
+
+
+class TestIoAdapters(unittest.TestCase):
+    def test_chunk_writer_forwards_complete_chunks(self):
+        sink = io.BytesIO()
+        w = strfence.ChunkWriter(sink, 4)
+        self.assertTrue(w.writable())
+        self.assertFalse(w.closed)
+        self.assertEqual(w.max_bytes, 4)
+        self.assertEqual(w.write(b"caf\xc3"), 4)
+        self.assertEqual(sink.getvalue(), b"")
+        self.assertEqual(w.write(b"\xa9!"), 2)
+        self.assertEqual(sink.getvalue(), b"caf")
+        w.flush()
+        self.assertEqual(sink.getvalue(), b"caf\xc3\xa9!")
+        self.assertEqual(w.total_bytes, 6)
+        w.finish()
+        self.assertTrue(w.closed)
+        self.assertEqual(sink.getvalue(), b"caf\xc3\xa9!")
+        with self.assertRaises(ValueError):
+            w.write(b"x")
+        w.close()  # idempotent
+
+        with strfence.ChunkWriter(io.BytesIO(), 4) as ctx:
+            self.assertIs(ctx, ctx)
+            ctx.write(b"ok")
+        self.assertTrue(ctx.closed)
+
+        with self.assertRaises(strfence.BufferTooSmallError):
+            strfence.ChunkWriter(io.BytesIO(), 3)
+        with self.assertRaises(TypeError):
+            strfence.ChunkWriter(object(), 4)
+
+    def test_chunk_writer_fail_closed_and_recover(self):
+        sink = io.BytesIO()
+        w = strfence.ChunkWriter(sink, 4)
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            w.write(b"abcdef\xff")
+        self.assertEqual(ctx.exception.valid_up_to, 6)
+        self.assertEqual(sink.getvalue(), b"abcd")
+        self.assertEqual(w.recover(), "ef")
+        self.assertIsNone(w.recover())
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            w.write(b"more")
+        self.assertEqual(sink.getvalue(), b"abcd")
+
+        sink = io.BytesIO()
+        w = strfence.ChunkWriter(sink, 4)
+        w.write(b"abc\xc3")
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            w.finish()
+        self.assertEqual(sink.getvalue(), b"")
+        self.assertEqual(w.recover(), "abc")
+        self.assertFalse(w.closed)
+
+    def test_chunk_writer_sink_error_latches(self):
+        class Exploding:
+            def __init__(self):
+                self.calls = 0
+
+            def write(self, data):
+                self.calls += 1
+                raise OSError("disk full")
+
+        sink = Exploding()
+        w = strfence.ChunkWriter(sink, 4)
+        with self.assertRaises(OSError):
+            w.write(b"abcdefgh")
+        self.assertEqual(sink.calls, 1)
+        with self.assertRaises(OSError):
+            w.write(b"x")
+        with self.assertRaises(OSError):
+            w.finish()
+        self.assertEqual(sink.calls, 1)
+        self.assertIsNone(w.recover())
+        # Closing re-raises the latched sink error but still marks the writer closed.
+        with self.assertRaises(OSError):
+            w.close()
+        self.assertTrue(w.closed)
+
+        class Partial:
+            def __init__(self):
+                self.received = b""
+
+            def write(self, data):
+                self.received += data[:1]
+                return 1
+
+        sink = Partial()
+        w = strfence.ChunkWriter(sink, 4)
+        w.write(b"abcdef")
+        w.finish()
+        self.assertEqual(sink.received, b"abcdef")
+
+    def test_clamp_reader_and_read_utf8_stream(self):
+        out = strfence.io.clamp_reader(io.BytesIO(b"caf\xc3\xa9 world"), 4)
+        self.assertEqual(out.text, "caf")
+        self.assertEqual(out.original_len, 11)
+        self.assertEqual(out.dropped_bytes, 8)
+        self.assertTrue(out.was_truncated)
+        self.assertEqual(str(out), "caf")
+        self.assertEqual(out, strfence.io.clamp_reader(io.BytesIO(b"caf\xc3\xa9 world"), 4))
+
+        out = strfence.io.clamp_reader(io.BytesIO(b"hello"), 64)
+        self.assertEqual(out.text, "hello")
+        self.assertFalse(out.was_truncated)
+        out = strfence.io.clamp_reader(io.BytesIO(b""), 4)
+        self.assertEqual(out.text, "")
+        self.assertEqual(out.original_len, 0)
+
+        with self.assertRaises(strfence.InputLimitExceededError) as ctx:
+            strfence.io.clamp_reader(io.BytesIO(b"abcdef"), 2, max_input_bytes=3)
+        self.assertEqual(ctx.exception.max_input_bytes, 3)
+        self.assertNotIn("abcdef", str(ctx.exception))
+        out = strfence.io.clamp_reader(io.BytesIO(b"abcdef"), 2, max_input_bytes=6)
+        self.assertEqual(out.text, "ab")
+        self.assertEqual(out.original_len, 6)
+
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            strfence.io.clamp_reader(io.BytesIO(b"ok\xff"), 8)
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            strfence.io.clamp_reader(io.BytesIO(b"abc\xc3"), 8)
+
+        class Chunky:
+            def __init__(self, payload, size):
+                self.payload = payload
+                self.size = size
+
+            def read(self, n=-1):
+                if not self.payload:
+                    return b""
+                out, self.payload = self.payload[: self.size], self.payload[self.size :]
+                return out
+
+        payload = "日本語 abc".encode("utf-8")
+        out = strfence.io.clamp_reader(Chunky(payload, 1), 5)
+        self.assertEqual(out.text, "日")
+        self.assertEqual(out.original_len, len(payload))
+
+        with self.assertRaises(TypeError):
+            strfence.io.clamp_reader(object(), 4)
+        with self.assertRaises(TypeError):
+            strfence.io.clamp_reader(io.StringIO("abc"), 4)
+
+        self.assertEqual(
+            strfence.io.read_utf8_stream(io.BytesIO("café 日本".encode("utf-8")), 64),
+            "café 日本",
+        )
+        self.assertEqual(strfence.io.read_utf8_stream(io.BytesIO(b""), 0), "")
+        with self.assertRaises(strfence.InputLimitExceededError):
+            strfence.io.read_utf8_stream(io.BytesIO(b"abcdef"), 3)
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            strfence.io.read_utf8_stream(io.BytesIO(b"abc\xff"), 8)
+
+        # Reading beyond a 8 KiB chunk exercises the multi-read loop.
+        big = ("x" * 20_000 + "é").encode("utf-8")
+        out = strfence.io.clamp_reader(io.BytesIO(big), 5)
+        self.assertEqual(out.text, "xxxxx")
+        self.assertEqual(out.original_len, len(big))
+        self.assertEqual(strfence.io.read_utf8_stream(io.BytesIO(big), len(big)),
+                         big.decode("utf-8"))
+
+    def test_gil_released_during_large_chunk_validation(self):
+        ticks = 0
+        stop = threading.Event()
+
+        def spinner():
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+
+        t = threading.Thread(target=spinner)
+        t.start()
+        try:
+            w = strfence.json.JsonWriter(64)
+            for _ in range(10):
+                w.write(b"a" * 2_000_000)
+            w.finish()
+        finally:
+            stop.set()
+            t.join()
+        self.assertGreater(ticks, 0)
+
+
+class TestBorrowedChunkerBuffers(unittest.TestCase):
+    """`buffer=bytearray(...)` lends caller-managed scratch space to a chunker instead of allocating."""
+
+    PAYLOAD = bytes(range(0x20, 0x7F)) + "café 🦀 a€b 日本語".encode("utf-8") + b"\x00" * 5 + b"end\xe2\x82\xac"
+
+    @staticmethod
+    def _drive(chunker, mode):
+        out = []
+        for i in range(0, len(TestBorrowedChunkerBuffers.PAYLOAD), 3):
+            out += chunker.push(TestBorrowedChunkerBuffers.PAYLOAD[i : i + 3], output=mode)
+        out += chunker.flush(output=mode)
+        out += chunker.finish(output=mode)
+        return out, chunker.total_bytes
+
+    def test_borrowed_buffer_matches_the_owned_chunker_in_both_output_modes(self):
+        for mode, join in (("str", "".join), ("bytes", b"".join)):
+            with self.subTest(mode=mode):
+                owned = strfence.StreamChunker(5)
+                borrowed = strfence.StreamChunker(5, buffer=bytearray(b"\xff" * 5))
+                owned_out, owned_total = self._drive(owned, mode)
+                borrowed_out, borrowed_total = self._drive(borrowed, mode)
+                self.assertEqual(borrowed_out, owned_out)
+                self.assertEqual(borrowed_total, owned_total)
+                joined = join(borrowed_out)
+                self.assertEqual(joined.encode("utf-8") if isinstance(joined, str) else joined, self.PAYLOAD)
+                self.assertTrue(all(len(piece) <= 5 for piece in borrowed_out))
+                self.assertFalse(owned.borrows_buffer)
+                self.assertTrue(borrowed.borrows_buffer)
+
+    def test_borrowed_buffer_is_zeroed_scratch_that_cannot_be_resized_until_release(self):
+        buf = bytearray(b"\xff" * 10)
+        chunker = strfence.StreamChunker(4, buffer=buf)
+        self.assertEqual((chunker.max_bytes, chunker.borrows_buffer), (4, True))
+        # Only the first `max_bytes` bytes are used, and they start out zeroed.
+        self.assertEqual(buf, b"\x00" * 4 + b"\xff" * 6)
+        chunker.push(b"caf\xc3")
+        self.assertNotEqual(bytes(buf[:4]), b"\x00" * 4)
+        resizes = (
+            lambda: buf.append(0),
+            lambda: buf.pop(),
+            lambda: buf.clear(),
+            lambda: buf.extend(b"x"),
+            lambda: buf.insert(0, 0),
+            lambda: buf.__delitem__(0),
+            lambda: buf.__setitem__(slice(0, 1), b""),
+            lambda: buf.__setitem__(slice(0, 0), b"x"),
+            lambda: buf.__iadd__(b"x"),
+        )
+        for resize in resizes:
+            with self.subTest(op=resize), self.assertRaises(BufferError):
+                resize()
+        self.assertEqual(len(buf), 10)
+        self.assertEqual(chunker.push(b"\xa9!") + chunker.finish(), ["caf", "\u00e9!"])
+        del chunker
+        gc.collect()
+        buf.append(0)  # released: the bytearray is ordinary again
+        self.assertEqual(len(buf), 11)
+
+    def test_borrowed_buffer_must_be_a_bytearray_with_enough_space(self):
+        with self.assertRaises(strfence.BufferTooSmallError) as ctx:
+            strfence.StreamChunker(4, buffer=bytearray(3))
+        self.assertEqual(ctx.exception.provided, 3)
+        for bad in (b"abcd", memoryview(bytearray(8)), array.array("B", b"abcd" * 2), 8, "abcd"):
+            with self.subTest(buffer=type(bad).__name__), self.assertRaises(TypeError):
+                strfence.StreamChunker(4, buffer=bad)
+        explicit_default = strfence.StreamChunker(4, buffer=None)
+        self.assertFalse(explicit_default.borrows_buffer)
+
+    def test_larger_borrowed_buffer_only_lends_its_prefix(self):
+        buf = bytearray(b"\xff" * 64)
+        chunker = strfence.StreamChunker(4, buffer=buf)
+        self.assertEqual((chunker.max_bytes, len(buf)), (4, 64))
+        self.assertEqual(buf, b"\x00" * 4 + b"\xff" * 60)
+        self.assertEqual(chunker.push(b"caf\xc3\xa9!") + chunker.finish(), ["caf", "\u00e9!"])
+        del chunker
+        gc.collect()
+        self.assertEqual(len(buf), 64)
+
+    def test_borrowed_chunker_survives_dropping_the_callers_reference_and_recovers(self):
+        chunker = strfence.StreamChunker(4, buffer=bytearray(16))
+        gc.collect()
+        self.assertEqual(chunker.push(b"abc"), [])
+        with self.assertRaises(strfence.StrfenceUtf8Error):
+            chunker.push(b"\xff")
+        self.assertEqual(chunker.recover(), "abc")
+        self.assertEqual(chunker.recover(), None)
+        self.assertIn("buffer='borrowed'", repr(chunker))
+
+    def test_chunk_writer_accepts_a_borrowed_buffer(self):
+        sink = io.BytesIO()
+        buf = bytearray(b"\xff" * 8)
+        writer = strfence.io.ChunkWriter(sink, max_bytes=8, buffer=buf)
+        self.assertTrue(writer.borrows_buffer)
+        self.assertEqual(buf, b"\x00" * 8)
+        self.assertEqual(writer.write(b"caf\xc3\xa9!"), 6)  # bytes accepted, like a raw io stream
+        writer.close()
+        self.assertEqual(sink.getvalue(), b"caf\xc3\xa9!")
+        with self.assertRaises(BufferError):
+            buf.clear()  # still lent until the writer is garbage-collected
+        del writer
+        gc.collect()
+        buf.clear()
+        self.assertEqual(buf, b"")
+        with self.assertRaises(strfence.BufferTooSmallError):
+            strfence.io.ChunkWriter(io.BytesIO(), max_bytes=8, buffer=bytearray(4))
+        with self.assertRaises(TypeError):
+            strfence.io.ChunkWriter(io.BytesIO(), max_bytes=8, buffer=b"12345678")
+
+    def test_repr_reports_the_buffer_kind_without_payload(self):
+        secret = bytearray(b"secret-payload")
+        chunker = strfence.StreamChunker(4, buffer=secret)
+        self.assertIn("buffer='borrowed'", repr(chunker))
+        self.assertNotIn("secret", repr(chunker))
+        self.assertIn("buffer='owned'", repr(strfence.StreamChunker(4)))
+        writer = strfence.io.ChunkWriter(io.BytesIO(), 8, buffer=bytearray(b"secret-payload"))
+        self.assertIn("buffer='borrowed'", repr(writer))
+        self.assertNotIn("secret", repr(writer))
 
 
 if __name__ == "__main__":

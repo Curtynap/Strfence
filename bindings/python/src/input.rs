@@ -303,6 +303,35 @@ where
     Ok(out)
 }
 
+/// Runs `f` exactly once over a validated `&str` view of `data` while releasing the GIL.
+///
+/// `str` input uses the PEP 393 / cached UTF-8 view; byte buffers are validated as strict UTF-8
+/// *before* `f` runs, so a write either happens atomically or raises without side effects.
+/// The single closure lets callers hand `f` an exclusive `&mut` writer.
+pub fn with_validated_str<R, F>(py: Python<'_>, data: &Bound<'_, PyAny>, f: F) -> PyResult<R>
+where
+    R: Send,
+    F: FnOnce(&str) -> R + Send,
+{
+    if let Ok(py_str) = data.cast::<PyString>() {
+        let (keep, view, _is_ascii) = extract_py_str_view(py, py_str)?;
+        let out = py.detach(move || {
+            // SAFETY: `keep` stays alive until after `py.detach` returns.
+            let s = unsafe { view.as_str() };
+            f(s)
+        });
+        drop(keep);
+        return Ok(out);
+    }
+
+    // Byte buffers are validated completely before `f` runs inside the same detached closure.
+    let out = with_read_bytes(py, data, move |bytes| -> Result<R, core::str::Utf8Error> {
+        let s = core::str::from_utf8(bytes)?;
+        Ok(f(s))
+    })?;
+    out.map_err(|err| utf8_error_to_py(py, err))
+}
+
 /// Returns `true` if two non-empty byte ranges overlap in address space.
 #[inline]
 fn ranges_overlap(a_ptr: *const u8, a_len: usize, b_ptr: *const u8, b_len: usize) -> bool {

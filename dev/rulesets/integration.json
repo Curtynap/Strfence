@@ -47,6 +47,26 @@
           {
             "context": "Format and lint",
             "integration_id": 15368
+          },
+          {
+            "context": "Python bindings (ubuntu-latest, 3.9)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python bindings (ubuntu-latest, 3.14)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python bindings (ubuntu-latest, 3.14t)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python bindings (macos-latest, 3.14)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python bindings (windows-latest, 3.14)",
+            "integration_id": 15368
           }
         ]
       }
