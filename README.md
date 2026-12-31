@@ -1,8 +1,9 @@
 # Strfence
 
 **Safe, zero-allocation UTF-8 and UTF-16 text budgets for Rust — truncate to
-a preview, split into lossless chunks, or format directly via `core::fmt::Write`
-across strings, raw bytes, live streams, JSON, URL, XML/HTML, and C FFI.**
+a byte, line, or word preview, split into lossless chunks, or format directly
+via `core::fmt::Write` across strings, raw bytes, live streams, JSON, CSV,
+URL, XML/HTML, and C FFI.**
 
 Logs, database columns, wire frames, LSP/JS/Win32 UTF-16 limits, C buffers,
 and API payloads enforce hard size limits. Naive byte slicing panics on
@@ -52,26 +53,40 @@ demand much more:
   `&[u8]` slice (matching `core::str::from_utf8` exact error offsets even past
   the cap) with a safe, auto-vectorized tail validator and zero heap
   allocations.
-- **Budgets where escaping, UTF-16 units, or NUL bytes break raw clamping:**
-  `json` enforces RFC 8259 JSON-escaped byte caps (where `\0` expands 6x to
-  `\u0000` and `"` expands 2x) in one `O(max_escaped_bytes)` pass; `url`
-  enforces RFC 3986 percent-encoded byte caps (leaving `A-Za-z0-9-._~`
-  verbatim and encoding all other bytes as uppercase `%XX`, expanding
-  2/3/4-byte UTF-8 scalars to 6/9/12 bytes without splitting); `xml` enforces
-  XML 1.0 and HTML4/HTML5 5-entity escaped byte caps (`&amp;`, `&lt;`, `&gt;`,
-  `&quot;`, `&#39;`) without half-emitting entities; `utf16` measures and
-  clamps to UTF-16 code-unit limits (LSP, JavaScript, JVM, Win32, SQL) without
-  splitting UTF-8 scalars or UTF-16 surrogate pairs; `cstr` writes NUL-fenced
-  or `\0`-to-U+FFFD sanitized C-FFI buffers; suffix helpers
+- **Line- and word-boundary previews:** `preview` clamps to whole LF/CRLF
+  lines (without ever leaving an orphan bare `\r`), enforces combined line- and
+  byte-count limits (`clamp_str_max_lines`, `clamp_utf8_max_lines`), and breaks
+  on Unicode whitespace word boundaries (`clamp_str_words`, `clamp_utf8_words`)
+  with clean scalar fallback, optional suffix reservation, and full-slice SIMD
+  UTF-8 validation.
+- **Budgets where escaping, quoting, UTF-16 units, or NUL bytes break raw
+  clamping:** `json` enforces RFC 8259 JSON-escaped byte caps (where `\0`
+  expands 6x to `\u0000` and `"` expands 2x) in one `O(max_escaped_bytes)`
+  pass; `csv` enforces RFC 4180 CSV field byte caps (tracking surrounding
+  `"..."` quoting transitions and doubled `""` quotes) without leaving unclosed
+  or unpaired quotes; `url` enforces RFC 3986 percent-encoded byte caps
+  (leaving `A-Za-z0-9-._~` verbatim and encoding all other bytes as uppercase
+  `%XX`, expanding 2/3/4-byte UTF-8 scalars to 6/9/12 bytes without splitting);
+  `xml` enforces XML 1.0 and HTML4/HTML5 5-entity escaped byte caps (`&amp;`,
+  `&lt;`, `&gt;`, `&quot;`, `&#39;`) without half-emitting entities; `utf16`
+  measures and clamps to UTF-16 code-unit limits (LSP, JavaScript, JVM, Win32,
+  SQL) without splitting UTF-8 scalars or UTF-16 surrogate pairs; `cstr` writes
+  NUL-fenced or `\0`-to-U+FFFD sanitized C-FFI buffers; suffix helpers
   (`clamp_str_for_suffix`, `clamp_str_chars_for_suffix`,
-  `utf16::clamp_str_utf16_for_suffix`, `url::clamp_str_percent_encoded_for_suffix`,
+  `preview::clamp_str_lines_for_suffix`, `preview::clamp_str_words_for_suffix`,
+  `utf16::clamp_str_utf16_for_suffix`, `json::clamp_str_json_escaped_for_suffix`,
+  `csv::clamp_str_csv_field_for_suffix`, `url::clamp_str_percent_encoded_for_suffix`,
   `xml::clamp_str_xml_escaped_for_suffix`) reserve marker room only when
   truncation actually occurs.
-- **Zero-allocation bounded `core::fmt::Write`:** `writer::BoundedWriter`
-  formats via `write!` / `writeln!` / `format_args!` directly into a
-  caller-owned `&mut [u8]` on Unicode scalar boundaries, tracks full
-  `original_len()` infallibly, and appends an optional suffix (`with_suffix`)
-  only when formatted output overflows the buffer.
+- **Zero-allocation bounded and streaming encoded `core::fmt::Write`:**
+  `writer::BoundedWriter` formats raw UTF-8 via `write!` / `writeln!` /
+  `format_args!` directly into a caller-owned `&mut [u8]` on Unicode scalar
+  boundaries with optional truncation-suffix reservation (`with_suffix`), while
+  `stream_encode` formats directly into `&mut [u8]` **already encoded** for
+  JSON (`BoundedJsonWriter`), URL percent-encoding (`BoundedUrlWriter`),
+  XML/HTML (`BoundedXmlWriter`), or NUL-terminated C-FFI (`BoundedCStrWriter`
+  with `until_nul` and `nul_sanitized` policies) without ever splitting a
+  Unicode scalar, escape sequence, entity, or trailing `\0`.
 - **Display hygiene and metadata-only `Debug`:** `hygiene` inspects untrusted
   text for Trojan Source bidirectional controls (`CVE-2021-42574`), terminal
   escapes, `U+2028`/`U+2029` separators, and bare-`\r` overwrite spoofing.
@@ -96,15 +111,18 @@ Complete inputs return borrowed text. Each chunk is the longest nonempty
 slice that fits. Boundaries preserve Unicode scalar values; a word, an emoji
 sequence, or a letter with combining marks can span chunks.
 
-### Wire budgets, UTF-16, formatting, FFI, hygiene, and `std` adapters
+### Previews, wire budgets, UTF-16, streaming formatting, FFI, hygiene, and `std` adapters
 
 | Need | API |
 | --- | --- |
 | Reserve `"..."` room only on truncation | `clamp_str_for_suffix`, `clamp_utf8_for_suffix` |
 | Bound Unicode scalar count (`char`s) | `clamp_str_chars`, `clamp_str_chars_for_suffix` |
+| Line- & word-boundary previews (LF/CRLF, Unicode ws) | `preview::clamp_str_lines`, `preview::clamp_str_max_lines`, `preview::clamp_str_words` |
 | UTF-16 code-unit limits (LSP, JS, JVM, Win32, SQL) | `utf16::utf16_len`, `utf16::clamp_str_utf16`, `utf16::clamp_utf8_utf16_for_suffix` |
 | Bounded `core::fmt::Write` into a stack buffer | `writer::BoundedWriter::new`, `writer::BoundedWriter::with_suffix` |
+| Streaming encoded `core::fmt::Write` (JSON/URL/XML/C-FFI) | `stream_encode::BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter` |
 | RFC 8259 JSON-escaped byte cap | `json::clamp_str_json_escaped`, `json::write_json_escaped_into` |
+| RFC 4180 CSV field byte cap & quoting | `csv::clamp_str_csv_field`, `csv::write_csv_field_into` |
 | RFC 3986 percent-encoded byte cap | `url::clamp_str_percent_encoded`, `url::write_percent_encoded_into` |
 | XML/HTML-escaped byte cap | `xml::clamp_str_xml_escaped`, `xml::write_xml_escaped_into` |
 | C-FFI fixed buffer (`\0`-fenced or `\0` -> `U+FFFD`) | `cstr::write_cstr_prefix`, `cstr::write_nul_sanitized` |
@@ -113,12 +131,21 @@ sequence, or a letter with combining marks can span chunks.
 
 ```rust
 use core::fmt::Write as _;
-use strfence::{clamp_str_for_suffix, cstr, hygiene, json, url, utf16, writer::BoundedWriter, xml};
+use strfence::{
+    clamp_str_for_suffix, cstr, csv, hygiene, json, preview,
+    stream_encode::BoundedJsonWriter, url, utf16, writer::BoundedWriter, xml,
+};
 
 // Reserve 3 bytes for "..." only when the input actually exceeds 7 bytes.
 let cut = clamp_str_for_suffix("café world", 7, 3);
 assert_eq!(cut.text(), "caf");
 assert!(cut.was_truncated());
+
+// Line- and word-boundary previews avoid mid-line cuts and orphan bare '\r'.
+let line_cut = preview::clamp_str_lines("alpha\r\nbeta\r\ngamma", 6);
+assert_eq!(line_cut.text(), "alpha");
+let word_cut = preview::clamp_str_words("café latte espresso", 10);
+assert_eq!(word_cut.text(), "café");
 
 // UTF-16 code-unit budget: "🦀" needs 2 units (a surrogate pair), so a 2-unit cap keeps "a".
 let lsp = utf16::clamp_str_utf16("a🦀b", 2);
@@ -133,10 +160,21 @@ let formatted = w.finish();
 assert_eq!(formatted.text(), "caf...");
 assert_eq!(formatted.dropped_bytes(), 8);
 
+// Or format directly into a stack buffer already JSON/URL/XML/C-FFI encoded.
+let mut json_buf = [0_u8; 16];
+let mut jw = BoundedJsonWriter::new(&mut json_buf);
+write!(jw, "msg=\"café\"\n").unwrap();
+assert_eq!(jw.finish().text(), "msg=\\\"café\\\"\\n");
+
 // JSON escaping expands '\0' to "\u0000" (6 bytes), so only "a" fits in 6 bytes.
 let escaped = json::clamp_str_json_escaped("a\0b", 6);
 assert_eq!(escaped.text(), "a");
 assert_eq!(escaped.escaped_len(), 1);
+
+// RFC 4180 CSV quoting: adding ',' would need `"a,"` (4 bytes > 3), so keep "a" unquoted.
+let csv_cut = csv::clamp_str_csv_field("a,b", 3);
+assert_eq!(csv_cut.text(), "a");
+assert!(!csv_cut.needs_quoting());
 
 // RFC 3986 percent-encoding expands 'é' to "%C3%A9" (6 bytes), so a 6-byte cap keeps "a".
 let url_cut = url::clamp_str_percent_encoded("aé", 6);
@@ -241,13 +279,13 @@ four-stage deterministic offline showcase described in `docs/showcase.md`.
 
 Strfence requires Rust 1.85 or later. Registry publishing is disabled.
 Use the exact tag below for the current official private release (Cargo
-`0.0.3`). The older `v0.1.0` tag is historical and sorts ahead of `V0.0.001`,
-`V0.0.002`, and `V0.0.003`. While the repository is private, configure Git
-credentials for your account.
+`0.0.4`). The older `v0.1.0` tag is historical and sorts ahead of `V0.0.001`,
+`V0.0.002`, `V0.0.003`, and `V0.0.004`. While the repository is private,
+configure Git credentials for your account.
 
 ```toml
 [dependencies]
-strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.003" }
+strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.004" }
 ```
 
 To test unreleased changes locally, clone the repository into a directory
@@ -274,28 +312,28 @@ strfence = { path = "../Strfence" }
 ## Project status and collaborating
 
 Strfence is currently in private pre-launch while finalizing release and
-reporting routes (`docs/launch.md`). The core library is compact (~6,000 lines
-across ten `no_std` modules), thoroughly tested, and already verified across
-Linux, macOS, Windows, Rust 1.85, latest stable Rust, bare-metal RISC-V, and
-WebAssembly (`wasm32-unknown-unknown`).
+reporting routes (`docs/launch.md`). The core library is compact (~8,500 lines
+across thirteen `no_std` modules), thoroughly tested (including a deterministic
+cross-module property and adversarial invariant suite in
+`tests/property_invariants.rs`), and already verified across Linux, macOS,
+Windows, Rust 1.85, latest stable Rust, bare-metal RISC-V, and WebAssembly
+(`wasm32-unknown-unknown`).
 
 Developers interested in helping push Strfence toward public launch and v0.2
 can plug into clear, self-contained tracks (details in `docs/pitch.md` and
 `CONTRIBUTING.md`):
 
-- **Additional encoding and wire budgets:** Opt-in line- or whitespace-aware
-  preview helpers layered cleanly on top of scalar-boundary clamping, plus
-  CSV/shell/YAML quoting planners matching the single-pass `json`, `url`,
-  `xml`, and `utf16` designs.
-- **Streaming and ecosystem integrations:** Streaming JSON/URL/XML/C-FFI
-  writers for `no_std` sinks, and lightweight integrations for logging
-  (`tracing`) and editor/CI diagnostic pipelines.
+- **Additional encoding and wire budgets:** Shell, YAML, or SQL quoting
+  planners matching the single-pass `json`, `csv`, `url`, `xml`, and `utf16`
+  designs.
+- **Ecosystem integrations:** Lightweight integrations and companion examples for
+  logging (`tracing`), editor/LSP diagnostic previews, and CI step summaries.
 - **Safe SIMD and cross-arch tuning:** Benchmarking and improving safe
   auto-vectorized validation and streaming across x86_64, ARM64, WASM, and
   RISC-V without introducing `unsafe`.
-- **Fuzzing and verification:** `cargo-fuzz` targets and Miri/Kani property
-  harnesses for the SIMD validator, streaming state machines, and budget
-  planners.
+- **Fuzzing and formal verification:** `cargo-fuzz` / libFuzzer targets and
+  Miri/Kani verification harnesses complementing the deterministic
+  `tests/property_invariants.rs` suite.
 - **Public launch polish:** API ergonomics review, documentation, and closing
   the pre-launch checklist in `docs/launch.md`.
 
