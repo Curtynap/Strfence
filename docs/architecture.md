@@ -77,6 +77,25 @@ whole-input validation.
   `write_cstr_prefix`) and `\0`-to-U+FFFD sanitization within a strict byte cap
   (`clamp_str_nul_sanitized`, `clamp_utf8_nul_sanitized`, `write_nul_sanitized`,
   `write_nul_sanitized_fmt`).
+- For UTF-16 code-unit budgets (LSP, JavaScript, JVM, Win32, SQL),
+  `strfence::utf16` provides zero-allocation measurement (`utf16_len`, using a
+  64-byte chunked ASCII fast path and branchless lead-byte counting),
+  single-pass `O(max_units)` clamping (`clamp_str_utf16`,
+  `clamp_str_utf16_for_suffix`) that never splits a UTF-8 scalar or a UTF-16
+  surrogate pair, and full-slice raw-byte entrypoints (`clamp_utf8_utf16`,
+  `clamp_utf8_utf16_for_suffix`). The raw-byte functions delegate to
+  `clamp_utf8(input, max_units.saturating_mul(3))` — exploiting the tight
+  3 UTF-8 bytes per UTF-16 code unit upper bound (achieved by 3-byte BMP
+  scalars) — so huge inputs reuse the SIMD tail validator while preserving exact
+  `core::str::from_utf8` error offsets.
+- For zero-allocation formatted previews into caller-owned buffers,
+  `strfence::writer::BoundedWriter<'buf, 'suf>` implements infallible
+  `core::fmt::Write` (`new` and `with_suffix`), writing only complete Unicode
+  scalars into `&mut [u8]`, treating empty writes at exact capacity as no-ops,
+  tracking saturating `original_len()` across all calls, backing off buffered
+  UTF-8 on scalar boundaries when a truncation suffix is configured and output
+  overflows, and finalizing a borrowed `BoundedWriteResult<'buf>` with
+  metadata-only `Debug`.
 
 ## Live streams
 
@@ -311,7 +330,7 @@ most 1 MiB for the field.
 ## Verification
 
 Cross-platform CI runs on Linux (`stable` and MSRV `1.85.0`), macOS (`stable`),
-and Windows (`stable`) with pinned Python `3.12`:
+and Windows (`stable`) with pinned Python `3.14`:
 
 - **Dual `#![no_std]` checks:** runs both `cargo check --lib --offline` (debug
   non-test) and `cargo check --lib --release --offline` (release non-test SIMD
@@ -378,9 +397,9 @@ and members of release archives. A local pre-push hook examines destination
 refs before transfer. CI checks full history before building. Known leaks
 block verification. Review warnings without copying sensitive text into logs.
 
-Debug output on the development branch reports metadata for stored text
-and buffers. Explicit text access, display formatting and application error
-sources can contain sensitive information. Keep these out of shared logs.
+Debug output in `V0.0.002` and newer reports metadata for stored text,
+suffixes, and buffers. Explicit text access, display formatting and application
+error sources can contain sensitive information. Keep these out of shared logs.
 For a failed stream read use `valid_up_to()` for the absolute error offset.
 `total_bytes()` measures accepted input and can depend on read boundaries.
 

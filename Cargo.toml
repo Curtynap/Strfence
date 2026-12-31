@@ -1,10 +1,10 @@
 [package]
 name = "strfence"
-version = "0.0.1"
+version = "0.0.2"
 publish = false
 edition = "2024"
 rust-version = "1.85"
-description = "Truncate UTF-8 text or split it into lossless chunks within a byte limit. Safe, dependency-free Rust for strings, bytes and live streams."
+description = "Safe, zero-allocation UTF-8/UTF-16 truncation, lossless chunking, streaming, bounded fmt::Write, JSON/C-FFI budgets, and display hygiene for no_std Rust."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Curtynap/Strfence"
 readme = "README.md"

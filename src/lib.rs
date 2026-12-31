@@ -1,8 +1,40 @@
-//! Truncate UTF-8 text to a byte limit or split it into lossless chunks.
+//! Safe, zero-allocation UTF-8 byte budgets for Rust.
 //!
-//! Choose [`truncate_str`] for a preview and [`chunk_str`] when every byte matters.
-//! Both borrow the original text. A boundary can split a word or grapheme
-//! cluster, but never a Unicode scalar value.
+//! Truncate UTF-8 text to a byte limit ([`truncate_str`], [`truncate_utf8`]) or
+//! split it into lossless chunks ([`chunk_str`], [`chunk_utf8`]) across strings,
+//! raw bytes, and live fragmented streams ([`stream::StreamChunker`],
+//! [`stream::StreamClamper`]).
+//!
+//! While `str::floor_char_boundary` (Rust 1.91+) finds a scalar boundary in an
+//! already-validated `&str`, Strfence covers the full boundary surface in one
+//! dependency-free, `#![no_std]`, `#![forbid(unsafe_code)]` crate targeting
+//! Rust 1.85+:
+//!
+//! - **Truncation & lossless chunking:** Borrowed slices on Unicode scalar
+//!   boundaries; `chunk_*` rejects zero limits and oversized scalars before
+//!   emitting any chunk, and joining chunks reproduces the input verbatim.
+//! - **Safe SIMD raw-byte validation:** [`truncate_utf8`] validates the whole
+//!   slice (matching [`core::str::from_utf8`] errors even past the cap) with
+//!   zero heap allocations.
+//! - **Live streaming:** [`stream`] handles arbitrary read splits inside a
+//!   caller-supplied buffer with `flush()`, `u64` error offsets, fail-closed
+//!   latching, and one-time `recover()`.
+//! - **Wire & FFI byte budgets:** [`json`] fits RFC 8259 JSON-escaped output
+//!   within an escaped byte cap; [`cstr`] handles NUL-fenced and
+//!   `\0`-to-U+FFFD C-FFI buffers; [`utf16`] measures and clamps to UTF-16
+//!   code-unit limits (LSP, JavaScript, JVM, Win32, SQL) without splitting
+//!   UTF-8 scalars or UTF-16 surrogate pairs; [`clamp_str_for_suffix`] and
+//!   [`clamp_str_chars_for_suffix`] reserve marker room only on truncation.
+//! - **Bounded formatting:** [`writer::BoundedWriter`] implements infallible
+//!   [`core::fmt::Write`] into a caller-supplied `&mut [u8]` on Unicode scalar
+//!   boundaries with optional truncation-suffix reservation and zero heap
+//!   allocations.
+//! - **Display hygiene:** [`hygiene`] detects Trojan Source bidirectional
+//!   controls (`CVE-2021-42574`), terminal escapes, `U+2028`/`U+2029`, and
+//!   bare-`\r` overwrite spoofing.
+//! - **Optional `std` readers:** Enable the `std` feature for allocating
+//!   `std::io::Read` adapters (`stream::clamp_reader`,
+//!   `stream::read_utf8_stream`).
 //!
 //! ```
 //! use strfence::{chunk_str, truncate_str};
@@ -13,22 +45,10 @@
 //! assert!(chunk_str("café!", 4).unwrap().eq(["caf", "é!"]));
 //! ```
 //!
-//! [`truncate_utf8`] checks the whole byte slice, even at a zero limit.
-//! [`chunk_utf8`] rejects a zero limit first and otherwise checks all bytes
-//! before returning chunks. For live input, [`stream::StreamChunker`] delivers
-//! chunks through a callback using a caller-provided buffer of at least
-//! four bytes. [`stream::StreamClamper`] retains a single preview.
-//!
-//! The core uses safe Rust, works with `no_std` and has no heap allocations
-//! or dependencies. The optional `std` feature adds allocating reader adapters.
-//! See [`json`] for escaped output limits, [`cstr`] for C buffers and [`hygiene`]
-//! for inspecting control characters. [`clamp_str_for_suffix`] reserves room
-//! for a truncation marker. [`clamp_str_chars`] counts Unicode scalar values.
-//!
 //! # Logging
 //!
-//! [`Debug`](core::fmt::Debug) for Strfence results, iterators and stream
-//! state reports metadata such as byte counts without printing the input
+//! [`Debug`](core::fmt::Debug) for Strfence results, iterators, and stream
+//! state reports metadata such as byte counts without printing input text
 //! or caller buffers. Use [`ClampResult::text`] or [`Display`](core::fmt::Display)
 //! only when the retained text is appropriate for the destination.
 #![no_std]
@@ -52,6 +72,8 @@ pub mod cstr;
 pub mod hygiene;
 pub mod json;
 pub mod stream;
+pub mod utf16;
+pub mod writer;
 
 /// The result of successfully capping a UTF-8 string.
 ///
@@ -521,8 +543,9 @@ pub fn truncate_utf8(input: &[u8], max_bytes: usize) -> Result<ClampResult<'_>, 
 /// Returns the largest byte offset `<= index.min(input.len())` that lies on a
 /// Unicode scalar value boundary in `input`.
 ///
-/// Runs in O(1) time (backing up at most 3 bytes) without allocating and works
-/// on Rust 1.85+.
+/// Mirrors `str::floor_char_boundary` (stabilized in Rust 1.91) while remaining
+/// `const` and available on Rust 1.85+. Runs in O(1) time (backing up at most
+/// 3 bytes) without allocating.
 ///
 /// # Examples
 ///
