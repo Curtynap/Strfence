@@ -15,7 +15,9 @@
 //!   prefix into a caller-supplied `&mut [u8]` buffer (zero heap allocation).
 //! - When the optional `std` Cargo feature is enabled, `clamp_reader` and
 //!   `read_utf8_stream` provide `std::io::Read` adapters with fallible lazy
-//!   reservation, `Interrupted` retries, and an optional input byte ceiling.
+//!   reservation, `Interrupted` retries, and an optional input byte ceiling,
+//!   and `ChunkWriter` provides a zero-allocation `std::io::Write` adapter
+//!   around [`StreamChunker`].
 
 use core::fmt;
 
@@ -379,6 +381,11 @@ impl fmt::Debug for StreamChunker<'_> {
     }
 }
 
+enum TryChunkError<E> {
+    Chunk(StreamChunkError),
+    Sink(E),
+}
+
 impl<'buf> StreamChunker<'buf> {
     /// Uses the buffer length as the maximum size of each output chunk.
     ///
@@ -415,53 +422,53 @@ impl<'buf> StreamChunker<'buf> {
         Some(core::str::from_utf8(&self.buf[..len]).expect("only complete characters are buffered"))
     }
 
-    fn emit_pending(&mut self, emit: &mut impl FnMut(&str)) {
+    fn try_emit_pending<E>(
+        &mut self,
+        emit: &mut impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
         if let Some(chunk) = self.take_chunk() {
-            emit(chunk);
+            emit(chunk)?;
         }
+        Ok(())
     }
 
-    fn accept(&mut self, text: &str, emit: &mut impl FnMut(&str)) {
+    fn try_accept<E>(
+        &mut self,
+        text: &str,
+        emit: &mut impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
         // Only a newly completed scalar can exceed the remaining space.
         if text.len() > self.buf.len() - self.filled {
-            self.emit_pending(emit);
+            self.try_emit_pending(emit)?;
         }
         if text.len() == self.buf.len() {
-            emit(text);
+            emit(text)?;
         } else {
             self.buf[self.filled..self.filled + text.len()].copy_from_slice(text.as_bytes());
             self.filled += text.len();
             if self.filled == self.buf.len() {
-                self.emit_pending(emit);
+                self.try_emit_pending(emit)?;
             }
         }
+        Ok(())
     }
 
-    fn fail(&mut self, error: StreamChunkError) -> Result<(), StreamChunkError> {
+    fn fail_try<E>(&mut self, error: StreamChunkError) -> Result<(), TryChunkError<E>> {
         self.terminal = Some(error);
         self.carry_len = 0;
-        Err(error)
+        Err(TryChunkError::Chunk(error))
     }
 
-    /// Processes the next bytes. One call may deliver zero or more chunks.
-    /// Up to three bytes of a partial character can wait for the next call.
-    ///
-    /// # Errors
-    ///
-    /// Stops at the first malformed sequence, reporting its absolute stream
-    /// offset. Rejects the whole call if it would exceed `u64::MAX` input bytes.
-    /// Later calls return the first error or [`StreamChunkError::Finished`]
-    /// after successful completion.
-    pub fn push(
+    fn try_push<E>(
         &mut self,
         mut input: &[u8],
-        mut emit: impl FnMut(&str),
-    ) -> Result<(), StreamChunkError> {
+        mut emit: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), TryChunkError<E>> {
         if let Some(error) = self.terminal {
-            return Err(error);
+            return Err(TryChunkError::Chunk(error));
         }
         if input.len() as u64 > u64::MAX - self.valid_bytes - self.carry_len as u64 {
-            return self.fail(StreamChunkError::OffsetOverflow);
+            return self.fail_try(StreamChunkError::OffsetOverflow);
         }
 
         while !input.is_empty() {
@@ -484,8 +491,10 @@ impl<'buf> StreamChunker<'buf> {
             };
             match core::str::from_utf8(window) {
                 Ok(text) => {
+                    if let Err(error) = self.try_accept(text, &mut emit) {
+                        return Err(TryChunkError::Sink(error));
+                    }
                     self.valid_bytes += text.len() as u64;
-                    self.accept(text, &mut emit);
                 }
                 Err(error) => {
                     // A failing bridge has no valid prefix. For other windows,
@@ -496,7 +505,7 @@ impl<'buf> StreamChunker<'buf> {
                     let error = to_stream_error(self.valid_bytes, error);
                     self.valid_bytes = error.valid_up_to();
                     if error.error_len().is_some() {
-                        return self.fail(StreamChunkError::InvalidUtf8(error));
+                        return self.fail_try(StreamChunkError::InvalidUtf8(error));
                     }
                     self.carry_len = window.len() - valid;
                     self.carry[..self.carry_len].copy_from_slice(&window[valid..]);
@@ -506,17 +515,79 @@ impl<'buf> StreamChunker<'buf> {
         Ok(())
     }
 
+    fn try_flush<E>(
+        &mut self,
+        mut emit: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), TryChunkError<E>> {
+        if let Some(error) = self.terminal {
+            return Err(TryChunkError::Chunk(error));
+        }
+        if let Err(error) = self.try_emit_pending(&mut emit) {
+            self.carry_len = 0;
+            return Err(TryChunkError::Sink(error));
+        }
+        Ok(())
+    }
+
+    fn try_finish<E>(
+        &mut self,
+        mut emit: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), TryChunkError<E>> {
+        if let Some(error) = self.terminal {
+            return Err(TryChunkError::Chunk(error));
+        }
+        if self.carry_len != 0 {
+            return self.fail_try(StreamChunkError::InvalidUtf8(StreamUtf8Error {
+                valid_up_to: self.valid_bytes,
+                error_len: None,
+            }));
+        }
+        self.terminal = Some(StreamChunkError::Finished);
+        if let Err(error) = self.try_emit_pending(&mut emit) {
+            self.terminal = None;
+            return Err(TryChunkError::Sink(error));
+        }
+        Ok(())
+    }
+
+    /// Processes the next bytes. One call may deliver zero or more chunks.
+    /// Up to three bytes of a partial character can wait for the next call.
+    ///
+    /// # Errors
+    ///
+    /// Stops at the first malformed sequence, reporting its absolute stream
+    /// offset. Rejects the whole call if it would exceed `u64::MAX` input bytes.
+    /// Later calls return the first error or [`StreamChunkError::Finished`]
+    /// after successful completion.
+    pub fn push(
+        &mut self,
+        input: &[u8],
+        mut emit: impl FnMut(&str),
+    ) -> Result<(), StreamChunkError> {
+        match self.try_push(input, |chunk| {
+            emit(chunk);
+            Ok::<(), core::convert::Infallible>(())
+        }) {
+            Ok(()) => Ok(()),
+            Err(TryChunkError::Chunk(error)) => Err(error),
+            Err(TryChunkError::Sink(never)) => match never {},
+        }
+    }
+
     /// Delivers any buffered text now, keeping a partial character for later.
     ///
     /// # Errors
     ///
     /// Returns a prior error or [`StreamChunkError::Finished`] if already closed.
     pub fn flush(&mut self, mut emit: impl FnMut(&str)) -> Result<(), StreamChunkError> {
-        if let Some(error) = self.terminal {
-            return Err(error);
+        match self.try_flush(|chunk| {
+            emit(chunk);
+            Ok::<(), core::convert::Infallible>(())
+        }) {
+            Ok(()) => Ok(()),
+            Err(TryChunkError::Chunk(error)) => Err(error),
+            Err(TryChunkError::Sink(never)) => match never {},
         }
-        self.emit_pending(&mut emit);
-        Ok(())
     }
 
     /// Closes the stream and delivers the last chunk on success.
@@ -527,18 +598,14 @@ impl<'buf> StreamChunker<'buf> {
     /// buffered text. Further calls return the original error or
     /// [`StreamChunkError::Finished`] after success.
     pub fn finish(&mut self, mut emit: impl FnMut(&str)) -> Result<(), StreamChunkError> {
-        if let Some(error) = self.terminal {
-            return Err(error);
+        match self.try_finish(|chunk| {
+            emit(chunk);
+            Ok::<(), core::convert::Infallible>(())
+        }) {
+            Ok(()) => Ok(()),
+            Err(TryChunkError::Chunk(error)) => Err(error),
+            Err(TryChunkError::Sink(never)) => match never {},
         }
-        if self.carry_len != 0 {
-            return self.fail(StreamChunkError::InvalidUtf8(StreamUtf8Error {
-                valid_up_to: self.valid_bytes,
-                error_len: None,
-            }));
-        }
-        self.terminal = Some(StreamChunkError::Finished);
-        self.emit_pending(&mut emit);
-        Ok(())
     }
 
     /// Takes the valid, undelivered text once after a failure.
@@ -754,13 +821,233 @@ impl<'buf> StreamClamper<'buf> {
 #[cfg(feature = "std")]
 mod std_io {
     use core::fmt;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::string::String;
     use std::vec::Vec;
 
-    use super::{StreamUtf8Error, Utf8StreamValidator, clamp_prefix_end, to_stream_error};
+    use super::{
+        StreamChunkError, StreamChunker, StreamUtf8Error, TryChunkError, Utf8StreamValidator,
+        clamp_prefix_end, to_stream_error,
+    };
 
     const READ_CHUNK_BYTES: usize = 8 * 1024;
+
+    fn chunk_error_to_io(error: StreamChunkError) -> io::Error {
+        match error {
+            StreamChunkError::InvalidUtf8(utf8_err) => {
+                io::Error::new(io::ErrorKind::InvalidData, utf8_err)
+            }
+            StreamChunkError::OffsetOverflow | StreamChunkError::BufferTooSmall { .. } => {
+                io::Error::new(io::ErrorKind::InvalidInput, error)
+            }
+            StreamChunkError::Finished => io::Error::other(error),
+        }
+    }
+
+    fn latched_sink_error(kind: io::ErrorKind) -> io::Error {
+        // Never repeat `Interrupted` on subsequent calls: `io::Write::write_all`
+        // and `io::copy` retry `Interrupted` in a loop.
+        let kind = if kind == io::ErrorKind::Interrupted {
+            io::ErrorKind::Other
+        } else {
+            kind
+        };
+        io::Error::new(kind, "chunk writer failed on an earlier sink error")
+    }
+
+    /// Zero-allocation [`std::io::Write`] adapter around [`StreamChunker`].
+    ///
+    /// Accepts arbitrary byte writes (including [`std::io::copy`], [`write!`],
+    /// and [`writeln!`]), validates strict UTF-8 across write boundaries inside
+    /// a caller-supplied `&mut [u8]` buffer of at least four bytes, and delivers
+    /// each complete nonempty UTF-8 chunk to a fallible sink closure `F`.
+    ///
+    /// - [`Write::write`] accepts all supplied bytes on success and returns
+    ///   `Ok(buf.len())`, delivering zero or more chunks to the sink.
+    /// - [`Write::flush`] delivers any buffered complete characters immediately
+    ///   while retaining a 1..=3 byte partial scalar for the next write.
+    /// - [`finish`](Self::finish) delivers the final buffered chunk and rejects
+    ///   an incomplete trailing scalar with [`io::ErrorKind::InvalidData`].
+    ///   Dropping a `ChunkWriter` without calling `finish` discards buffered
+    ///   bytes without invoking the sink.
+    ///
+    /// # Error semantics
+    ///
+    /// All errors are fail-closed:
+    ///
+    /// - Malformed UTF-8 or an incomplete trailing scalar at
+    ///   [`finish`](Self::finish) stops immediately and returns
+    ///   [`io::ErrorKind::InvalidData`] wrapping [`StreamUtf8Error`]
+    ///   (retrievable via [`io::Error::get_ref`]). Call
+    ///   [`recover`](Self::recover) to retrieve any valid, undelivered text
+    ///   once.
+    /// - Input that would exceed `u64::MAX` bytes returns
+    ///   [`io::ErrorKind::InvalidInput`] wrapping
+    ///   [`StreamChunkError::OffsetOverflow`].
+    /// - Calls after a successful [`finish`](Self::finish) return
+    ///   [`io::ErrorKind::Other`] wrapping [`StreamChunkError::Finished`].
+    /// - A sink [`io::Error`] stops chunk delivery immediately without emitting
+    ///   later chunks from the same write, returns the sink's error to the
+    ///   caller, and latches failure so subsequent calls fail closed without
+    ///   invoking the sink again.
+    ///
+    /// # Logging
+    ///
+    /// [`fmt::Debug`] formats only chunker metadata and any latched sink
+    /// [`io::ErrorKind`]; it never prints buffered bytes, partial scalars,
+    /// sink state, or I/O error payload messages.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{self, Write as _};
+    /// use strfence::stream::ChunkWriter;
+    ///
+    /// let mut storage = [0_u8; 4];
+    /// let mut chunks = Vec::new();
+    /// let mut writer = ChunkWriter::new(&mut storage, |chunk| {
+    ///     chunks.push(chunk.to_owned());
+    ///     Ok(())
+    /// })?;
+    /// io::copy(&mut io::Cursor::new("café!"), &mut writer)?;
+    /// writer.finish()?;
+    /// assert_eq!(chunks, ["caf", "é!"]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub struct ChunkWriter<'buf, F> {
+        chunker: StreamChunker<'buf>,
+        emit: F,
+        sink_failed: Option<io::ErrorKind>,
+    }
+
+    impl<F> fmt::Debug for ChunkWriter<'_, F> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ChunkWriter")
+                .field("chunker", &self.chunker)
+                .field("sink_failed", &self.sink_failed)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl<'buf, F: FnMut(&str) -> io::Result<()>> ChunkWriter<'buf, F> {
+        /// Creates a new `ChunkWriter` backed by `buf`, delivering each chunk to `emit`.
+        ///
+        /// Uses `buf.len()` as the maximum size of each delivered UTF-8 chunk.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`StreamChunkError::BufferTooSmall`] if `buf.len() < 4`.
+        pub fn new(buf: &'buf mut [u8], emit: F) -> Result<Self, StreamChunkError> {
+            let chunker = StreamChunker::new(buf)?;
+            Ok(Self {
+                chunker,
+                emit,
+                sink_failed: None,
+            })
+        }
+
+        /// Closes the stream and delivers the final buffered chunk on success.
+        ///
+        /// On an incomplete trailing UTF-8 scalar, this fails without sending
+        /// the buffered text; call [`recover`](Self::recover) to retrieve any
+        /// valid, undelivered text once.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`io::ErrorKind::InvalidData`] if a prior write failed UTF-8
+        /// validation or the stream ends in an incomplete scalar,
+        /// [`io::ErrorKind::InvalidInput`] after an offset overflow,
+        /// [`io::ErrorKind::Other`] if the writer has already finished, or any
+        /// [`io::Error`] returned by the sink.
+        pub fn finish(&mut self) -> io::Result<()> {
+            if let Some(kind) = self.sink_failed {
+                return Err(latched_sink_error(kind));
+            }
+            match self.chunker.try_finish(&mut self.emit) {
+                Ok(()) => Ok(()),
+                Err(TryChunkError::Chunk(error)) => Err(chunk_error_to_io(error)),
+                Err(TryChunkError::Sink(error)) => {
+                    self.sink_failed = Some(error.kind());
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    impl<F> ChunkWriter<'_, F> {
+        /// Returns the maximum size of an output chunk in bytes.
+        #[must_use]
+        pub const fn max_bytes(&self) -> usize {
+            self.chunker.max_bytes()
+        }
+
+        /// Returns a shared reference to the underlying chunk sink.
+        #[must_use]
+        pub const fn sink(&self) -> &F {
+            &self.emit
+        }
+
+        /// Returns a mutable reference to the underlying chunk sink.
+        #[must_use]
+        pub const fn sink_mut(&mut self) -> &mut F {
+            &mut self.emit
+        }
+
+        /// Consumes the writer and returns the underlying chunk sink.
+        ///
+        /// Any buffered bytes that have not been flushed or finalized via
+        /// [`finish`](Self::finish) are discarded without invoking the sink.
+        #[must_use]
+        pub fn into_inner(self) -> F {
+            self.emit
+        }
+
+        /// Takes the valid, undelivered text once after a UTF-8 or offset-overflow failure.
+        ///
+        /// Returns `None` if the writer has not failed, finished successfully,
+        /// failed in the sink, or has no complete buffered characters remaining.
+        /// Recovery leaves the writer closed with its original error.
+        pub fn recover(&mut self) -> Option<&str> {
+            if self.sink_failed.is_some() {
+                return None;
+            }
+            self.chunker.recover()
+        }
+    }
+
+    impl<F: FnMut(&str) -> io::Result<()>> Write for ChunkWriter<'_, F> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.sink_failed {
+                return Err(latched_sink_error(kind));
+            }
+            match self.chunker.try_push(buf, &mut self.emit) {
+                Ok(()) => Ok(buf.len()),
+                Err(TryChunkError::Chunk(error)) => Err(chunk_error_to_io(error)),
+                Err(TryChunkError::Sink(error)) => {
+                    self.sink_failed = Some(error.kind());
+                    Err(error)
+                }
+            }
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            self.write(buf).map(|_| ())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some(kind) = self.sink_failed {
+                return Err(latched_sink_error(kind));
+            }
+            match self.chunker.try_flush(&mut self.emit) {
+                Ok(()) => Ok(()),
+                Err(TryChunkError::Chunk(error)) => Err(chunk_error_to_io(error)),
+                Err(TryChunkError::Sink(error)) => {
+                    self.sink_failed = Some(error.kind());
+                    Err(error)
+                }
+            }
+        }
+    }
 
     /// Owned result produced by [`clamp_reader`].
     #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1155,11 +1442,50 @@ mod std_io {
             ));
             assert!(err.to_string().contains("failed to reserve"));
         }
+
+        #[test]
+        fn chunk_writer_offset_overflow_latches_and_allows_recovery() {
+            use std::io::{self, Write as _};
+
+            use super::{ChunkWriter, StreamChunkError};
+
+            let mut storage = [0_u8; 4];
+            let mut writer = ChunkWriter::new(&mut storage, |_| {
+                panic!("sink must not be called on offset overflow")
+            })
+            .unwrap();
+            writer.chunker.valid_bytes = u64::MAX - 3;
+            assert_eq!(writer.write(b"ok\xc3").unwrap(), 3);
+
+            let err = writer.write(b"\xa9").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<StreamChunkError>()),
+                Some(&StreamChunkError::OffsetOverflow)
+            );
+            assert_eq!(writer.recover(), Some("ok"));
+            assert_eq!(writer.recover(), None);
+
+            for follow_up in [
+                writer.write(b"").map(|_| ()),
+                writer.flush(),
+                writer.finish(),
+            ] {
+                let err = follow_up.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(
+                    err.get_ref()
+                        .and_then(|e| e.downcast_ref::<StreamChunkError>()),
+                    Some(&StreamChunkError::OffsetOverflow)
+                );
+            }
+        }
     }
 }
 
 #[cfg(feature = "std")]
-pub use std_io::{OwnedStreamClamp, StreamReadError, clamp_reader, read_utf8_stream};
+pub use std_io::{ChunkWriter, OwnedStreamClamp, StreamReadError, clamp_reader, read_utf8_stream};
 
 #[test]
 fn chunker_counts_partial_scalars_before_accepting_more_bytes() {

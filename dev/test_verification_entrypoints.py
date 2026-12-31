@@ -540,6 +540,7 @@ class VerificationEntrypointTests(unittest.TestCase):
         self.assertIn("  test:\n    needs: privacy", workflow)
         self.assertIn("  lint:\n    needs: privacy", workflow)
         self.assertIn("--no-default-features --target riscv64gc-unknown-none-elf", workflow)
+        self.assertIn("--no-default-features --target wasm32-unknown-unknown", workflow)
         self.assertIn("git status --porcelain", workflow)
         guide = (DEV.parent / "CONTRIBUTING.md").read_text(encoding="utf-8")
         for line in guide.splitlines():
@@ -611,12 +612,17 @@ class VerificationEntrypointTests(unittest.TestCase):
             "src/hygiene.rs",
             "src/utf16.rs",
             "src/writer.rs",
+            "src/url.rs",
+            "src/xml.rs",
             "tests/clamp_utf8.rs",
             "tests/clamp_str_and_suffix.rs",
             "tests/stream_utf8.rs",
+            "tests/stream_io_writer.rs",
             "tests/json_cstr_hygiene.rs",
             "tests/utf16.rs",
             "tests/writer.rs",
+            "tests/url.rs",
+            "tests/xml.rs",
             "examples/diagnostic_preview.rs",
         ):
             with self.subTest(packaged=packaged):

@@ -20,10 +20,12 @@
 //!   caller-supplied buffer with `flush()`, `u64` error offsets, fail-closed
 //!   latching, and one-time `recover()`.
 //! - **Wire & FFI byte budgets:** [`json`] fits RFC 8259 JSON-escaped output
-//!   within an escaped byte cap; [`cstr`] handles NUL-fenced and
-//!   `\0`-to-U+FFFD C-FFI buffers; [`utf16`] measures and clamps to UTF-16
-//!   code-unit limits (LSP, JavaScript, JVM, Win32, SQL) without splitting
-//!   UTF-8 scalars or UTF-16 surrogate pairs; [`clamp_str_for_suffix`] and
+//!   within an escaped byte cap; [`url`] fits RFC 3986 percent-encoded output
+//!   within an encoded byte cap; [`xml`] fits XML/HTML-escaped output within an
+//!   escaped byte cap; [`cstr`] handles NUL-fenced and `\0`-to-U+FFFD C-FFI
+//!   buffers; [`utf16`] measures and clamps to UTF-16 code-unit limits (LSP,
+//!   JavaScript, JVM, Win32, SQL) without splitting UTF-8 scalars or UTF-16
+//!   surrogate pairs; [`clamp_str_for_suffix`] and
 //!   [`clamp_str_chars_for_suffix`] reserve marker room only on truncation.
 //! - **Bounded formatting:** [`writer::BoundedWriter`] implements infallible
 //!   [`core::fmt::Write`] into a caller-supplied `&mut [u8]` on Unicode scalar
@@ -32,7 +34,8 @@
 //! - **Display hygiene:** [`hygiene`] detects Trojan Source bidirectional
 //!   controls (`CVE-2021-42574`), terminal escapes, `U+2028`/`U+2029`, and
 //!   bare-`\r` overwrite spoofing.
-//! - **Optional `std` readers:** Enable the `std` feature for allocating
+//! - **Optional `std` adapters:** Enable the `std` feature for the
+//!   `std::io::Write` chunking adapter (`stream::ChunkWriter`) and allocating
 //!   `std::io::Read` adapters (`stream::clamp_reader`,
 //!   `stream::read_utf8_stream`).
 //!
@@ -72,8 +75,10 @@ pub mod cstr;
 pub mod hygiene;
 pub mod json;
 pub mod stream;
+pub mod url;
 pub mod utf16;
 pub mod writer;
+pub mod xml;
 
 /// The result of successfully capping a UTF-8 string.
 ///
