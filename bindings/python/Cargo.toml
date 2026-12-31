@@ -1,0 +1,23 @@
+[package]
+name = "strfence-py"
+version = "0.0.4"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Python bindings for strfence"
+
+[lib]
+name = "_strfence"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+strfence = { path = "../.." }
+pyo3 = "0.29.3"
+
+[build-dependencies]
+pyo3-build-config = "0.29.3"
