@@ -1,8 +1,9 @@
 # Security policy
 
-The supported private release is `V0.0.001` (Cargo version `0.0.1`).
-Avoid logging its debug output for values containing application text or
-reused buffers. The development branch adds metadata-only debug formatting.
+The supported private release is `V0.0.002` (Cargo version `0.0.2`), which
+uses metadata-only `Debug` formatting for values containing application text,
+suffixes, or reused buffers. Earlier release `V0.0.001` predates metadata-only
+`Debug` formatting; avoid logging its debug output for data-bearing values.
 
 ## Report a vulnerability
 

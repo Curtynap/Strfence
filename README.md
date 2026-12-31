@@ -1,12 +1,19 @@
 # Strfence
 
-**Truncate UTF-8 text to a byte limit or split it into lossless chunks.**
-Strfence is a dependency-free Rust crate for strings, byte slices and live
-streams. Its core uses safe Rust, works with `no_std` and never allocates.
-Choose either the [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license.
+**Safe, zero-allocation UTF-8 and UTF-16 text budgets for Rust — truncate to
+a preview, split into lossless chunks, or format directly via `core::fmt::Write`
+across strings, raw bytes, live streams, JSON, and C FFI.**
 
-Suppose a field accepts four bytes. The string `café!` takes six. The first
-three letters use three bytes, leaving only one for the two-byte `é`.
+Logs, database columns, wire frames, LSP/JS/Win32 UTF-16 limits, C buffers,
+and API payloads enforce hard size limits. Naive byte slicing panics on
+multi-byte UTF-8, escaping silently blows past wire caps, live network or
+pipe reads split characters across arbitrary chunk boundaries, and `format!`
+allocates on the heap just to truncate. Strfence solves the full surface in
+one dependency-free, `#![no_std]`, `#![forbid(unsafe_code)]` crate. Choose
+either the [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license.
+
+Suppose a field accepts four bytes. The string `café!` takes six: the first
+three ASCII bytes leave only one byte for the two-byte `é`.
 
 ```rust
 use strfence::{chunk_str, truncate_str};
@@ -19,11 +26,57 @@ let parts = chunk_str("café!", 4).unwrap();
 assert!(parts.eq(["caf", "é!"]));
 ```
 
-**Truncate** when a preview is enough, such as a log entry or a database
-field. **Chunk** when a receiver accepts multiple messages and needs every
-byte. Joining the chunks in order reproduces the original text exactly.
+**Truncate** when a bounded preview is enough, such as a log entry, telemetry
+attribute, or database field. **Chunk** when a receiver accepts multiple
+messages and needs every byte — joining the chunks in order reproduces the
+original text verbatim.
+
+## Why Strfence?
+
+Rust 1.91 stabilized `str::floor_char_boundary`, which locates a scalar
+boundary inside an already-validated `&str`. Production boundaries usually
+demand much more:
+
+- **Live, fragmented byte streams:** `stream::StreamChunker`,
+  `stream::StreamClamper`, and `stream::Utf8StreamValidator` process arbitrary
+  read sizes inside a caller-supplied stack buffer with `O(buffer)` memory,
+  explicit `flush()`, `u64` error offsets, fail-closed latching, and one-time
+  `recover()` of valid undelivered text after malformed input.
+- **Lossless framing with upfront rejection:** `chunk_str` and `chunk_utf8`
+  reject zero limits and oversized scalars (`CharacterTooWide`) before
+  emitting the first chunk, so downstream receivers never see a half-sent
+  message fail mid-stream.
+- **Safe SIMD raw-byte validation:** `truncate_utf8` validates the entire
+  `&[u8]` slice (matching `core::str::from_utf8` exact error offsets even past
+  the cap) with a safe, auto-vectorized tail validator and zero heap
+  allocations.
+- **Budgets where escaping, UTF-16 units, or NUL bytes break raw clamping:**
+  `json` enforces RFC 8259 JSON-escaped byte caps (where `\0` expands 6x to
+  `\u0000` and `"` expands 2x) in one `O(max_escaped_bytes)` pass; `utf16`
+  measures and clamps to UTF-16 code-unit limits (LSP, JavaScript, JVM,
+  Win32, SQL) without splitting UTF-8 scalars or UTF-16 surrogate pairs;
+  `cstr` writes NUL-fenced or `\0`-to-U+FFFD sanitized C-FFI buffers; suffix
+  helpers (`clamp_str_for_suffix`, `clamp_str_chars_for_suffix`,
+  `utf16::clamp_str_utf16_for_suffix`) reserve marker room only when
+  truncation actually occurs.
+- **Zero-allocation bounded `core::fmt::Write`:** `writer::BoundedWriter`
+  formats via `write!` / `writeln!` / `format_args!` directly into a
+  caller-owned `&mut [u8]` on Unicode scalar boundaries, tracks full
+  `original_len()` infallibly, and appends an optional suffix (`with_suffix`)
+  only when formatted output overflows the buffer.
+- **Display hygiene and metadata-only `Debug`:** `hygiene` inspects untrusted
+  text for Trojan Source bidirectional controls (`CVE-2021-42574`), terminal
+  escapes, `U+2028`/`U+2029` separators, and bare-`\r` overwrite spoofing.
+  Strfence's `Debug` implementations emit lengths and state metadata instead
+  of dumping payload text into logs.
+- **Embedded and strict supply-chain ready:** Zero third-party dependencies,
+  `#![no_std]`, `#![forbid(unsafe_code)]`, Rust 1.85+ (edition 2024), verified
+  on bare-metal `riscv64gc-unknown-none-elf`, and enforced by a custom
+  `GlobalAlloc` zero-allocation test suite.
 
 ## Choose an API
+
+### Core truncation and lossless chunking
 
 | Input | Keep one prefix | Keep everything |
 | --- | --- | --- |
@@ -32,33 +85,62 @@ byte. Joining the chunks in order reproduces the original text exactly.
 | Bytes arriving over time | `stream::StreamClamper` | `stream::StreamChunker` |
 
 Complete inputs return borrowed text. Each chunk is the longest nonempty
-slice that fits. Boundaries preserve Unicode scalar values. A word, an emoji
-sequence or a letter with combining marks can span chunks.
+slice that fits. Boundaries preserve Unicode scalar values; a word, an emoji
+sequence, or a letter with combining marks can span chunks.
+
+### Wire budgets, UTF-16, formatting, FFI, hygiene, and `std` readers
+
+| Need | API |
+| --- | --- |
+| Reserve `"..."` room only on truncation | `clamp_str_for_suffix`, `clamp_utf8_for_suffix` |
+| Bound Unicode scalar count (`char`s) | `clamp_str_chars`, `clamp_str_chars_for_suffix` |
+| UTF-16 code-unit limits (LSP, JS, JVM, Win32, SQL) | `utf16::utf16_len`, `utf16::clamp_str_utf16`, `utf16::clamp_utf8_utf16_for_suffix` |
+| Bounded `core::fmt::Write` into a stack buffer | `writer::BoundedWriter::new`, `writer::BoundedWriter::with_suffix` |
+| RFC 8259 JSON-escaped byte cap | `json::clamp_str_json_escaped`, `json::write_json_escaped_into` |
+| C-FFI fixed buffer (`\0`-fenced or `\0` -> `U+FFFD`) | `cstr::write_cstr_prefix`, `cstr::write_nul_sanitized` |
+| Detect bidi, ANSI escape, or bare-`\r` spoofing | `hygiene::contains_bidi_control`, `hygiene::contains_unsafe_display_control`, `hygiene::contains_bare_cr` |
+| `std::io::Read` adapters (`features = ["std"]`) | `stream::clamp_reader`, `stream::read_utf8_stream` |
+
+```rust
+use core::fmt::Write as _;
+use strfence::{clamp_str_for_suffix, cstr, hygiene, json, utf16, writer::BoundedWriter};
+
+// Reserve 3 bytes for "..." only when the input actually exceeds 7 bytes.
+let cut = clamp_str_for_suffix("café world", 7, 3);
+assert_eq!(cut.text(), "caf");
+assert!(cut.was_truncated());
+
+// UTF-16 code-unit budget: "🦀" needs 2 units (a surrogate pair), so a 2-unit cap keeps "a".
+let lsp = utf16::clamp_str_utf16("a🦀b", 2);
+assert_eq!(lsp.text(), "a");
+assert_eq!(lsp.utf16_len(), 1);
+
+// Format directly into a stack buffer with optional suffix, zero heap allocations.
+let mut stack_buf = [0_u8; 7];
+let mut w = BoundedWriter::with_suffix(&mut stack_buf, "...");
+write!(w, "café {}", "world").unwrap();
+let formatted = w.finish();
+assert_eq!(formatted.text(), "caf...");
+assert_eq!(formatted.dropped_bytes(), 8);
+
+// JSON escaping expands '\0' to "\u0000" (6 bytes), so only "a" fits in 6 bytes.
+let escaped = json::clamp_str_json_escaped("a\0b", 6);
+assert_eq!(escaped.text(), "a");
+assert_eq!(escaped.escaped_len(), 1);
+
+// Five-byte C buffer leaves 4 bytes for UTF-8 payload plus the trailing '\0'.
+let mut cbuf = [0_u8; 5];
+let written = cstr::write_cstr_prefix(&mut cbuf, "café");
+assert_eq!(&cbuf[..=written.written_bytes()], b"caf\0");
+
+// Core operations preserve control bytes verbatim; opt into hygiene before display.
+assert!(hygiene::contains_bidi_control("ok\u{202e}spoof"));
+assert!(hygiene::contains_bare_cr("trusted\rfake"));
+```
 
 For a prompt or API request, apply the byte limit to the text you send.
-Allow separately for headers, framing and escaping. A UTF-8 byte count
-doesn't predict a model's token count, cost or response time.
-
-## Install from Git or a local checkout
-
-Strfence requires Rust 1.85 or later. Registry publishing is disabled.
-Use the exact tag below for the first official release (Cargo `0.0.1`).
-The older `v0.1.0` tag is historical and sorts ahead of it. While the
-repository is private, configure Git credentials for your account.
-
-```toml
-[dependencies]
-strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.001" }
-```
-
-To test the latest changes, including privacy fixes made after the release,
-clone the current branch into a directory named `Strfence` beside your
-project. Use this dependency in your application.
-
-```toml
-[dependencies]
-strfence = { path = "../Strfence" }
-```
+Allow separately for headers, framing, and escaping. A UTF-8 byte count
+doesn't predict a model's token count, cost, or response time.
 
 ## Limits and errors
 
@@ -70,10 +152,11 @@ strfence = { path = "../Strfence" }
 - For complete input, an oversized character fails before the first chunk.
   With `"Go🦀!"` and a three-byte limit, the crab at byte offset 2 needs four.
 - With a valid limit, both byte-slice functions validate the entire input,
-  including bytes beyond a truncation point. Bound the input separately to limit validation work.
+  including bytes beyond a truncation point. Bound the input separately to
+  limit validation work.
 
 ```rust
-use strfence::{chunk_str, truncate_utf8, ChunkError};
+use strfence::{ChunkError, chunk_str, truncate_utf8};
 
 let error = truncate_utf8(b"valid\xff", 2).unwrap_err();
 assert_eq!(error.valid_up_to(), 5);
@@ -113,29 +196,92 @@ fails at `finish`. The error reports an absolute byte offset. Previously
 delivered chunks stay valid and `recover()` returns any remaining valid text
 once. Replaying a failed read can duplicate chunks already delivered.
 
-## Other uses
+## Try it locally
 
-- Reserve bytes for a suffix with `clamp_str_for_suffix`, or count Unicode
-  scalar values with `clamp_str_chars`.
-- Use `json` for escaped byte budgets, `cstr` for NUL-terminated buffers and
-  `hygiene` to inspect display controls. The basic operations preserve controls.
-- Enable `features = ["std"]` for allocating readers. `stream::clamp_reader`
-  owns a bounded preview and `stream::read_utf8_stream` owns the full input
-  up to a caller-supplied limit.
+Everything builds and verifies offline from a checkout:
 
-See the [compiler diagnostic example](docs/diagnostics.md) for a complete
-preview workflow, [architecture](docs/architecture.md) for validation and
-performance details, and the [changelog](CHANGELOG.md) for release notes.
-Run `cargo doc --offline --no-deps --all-features --open` to read the API
-guides locally.
+```sh
+# Preview a truncated UTF-8 diagnostic with the packaged CLI example
+printf 'café!' | cargo run --quiet --offline --example diagnostic_preview -- --max-bytes 4
 
-## Project status and reporting
+# Measure truncation, chunking, live streaming, and zero-allocation enforcement
+cargo run --release --offline --example chunk_bench
 
-Strfence remains private during launch preparation. For security concerns,
-collaborators should reach the repository owner through their established
-private channel. Keep reports out of issues and pull requests. Outside
-conduct reporting is pending a confidential contact.
+# Browse full rustdoc API guides locally
+cargo doc --offline --no-deps --all-features --open
+```
 
-Treat application text as sensitive. Current development builds omit payloads
-from the library’s debug formatting. The first release predates this change.
-Avoid logging data-bearing values, including explicit text and display output.
+In a full checkout, run `dev/run_showcase.py` (Python 3.11+) to execute the
+four-stage deterministic offline showcase described in `docs/showcase.md`.
+
+## Install from Git or a local checkout
+
+Strfence requires Rust 1.85 or later. Registry publishing is disabled.
+Use the exact tag below for the current official private release (Cargo
+`0.0.2`). The older `v0.1.0` tag is historical and sorts ahead of `V0.0.001`
+and `V0.0.002`. While the repository is private, configure Git credentials
+for your account.
+
+```toml
+[dependencies]
+strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.002" }
+```
+
+To test unreleased changes locally, clone the repository into a directory
+named `Strfence` beside your project:
+
+```toml
+[dependencies]
+strfence = { path = "../Strfence" }
+```
+
+## Documentation
+
+- [Compiler diagnostic workflow](docs/diagnostics.md) — end-to-end bounded
+  preview CLI (`examples/diagnostic_preview.rs`), binary `--batch` framing,
+  and Cargo capture helpers.
+- [Architecture and verification](docs/architecture.md) — safe SIMD UTF-8
+  validation, streaming state machines, system boundaries, and CI invariants.
+- [Changelog](CHANGELOG.md) — release history and unreleased changes.
+- In a repository checkout, see `docs/pitch.md` for the project pitch and
+  roadmap, `CONTRIBUTING.md` for collaborator onboarding and test matrices,
+  `docs/showcase.md` for the offline showcase, and `docs/launch.md` for the
+  public-launch checklist.
+
+## Project status and collaborating
+
+Strfence is currently in private pre-launch while finalizing release and
+reporting routes (`docs/launch.md`). The core library is small (~4,500 lines
+across eight `no_std` modules), thoroughly tested, and already verified across
+Linux, macOS, Windows, Rust 1.85, latest stable Rust, and bare-metal RISC-V.
+
+Developers interested in helping push Strfence toward public launch and v0.2
+can plug into clear, self-contained tracks (details in `docs/pitch.md` and
+`CONTRIBUTING.md`):
+
+- **Additional encoding and wire budgets:** Percent/URL-encoded and
+  XML/HTML-escaped byte-budget planners matching the single-pass `json` and
+  `utf16` designs, plus opt-in line- or whitespace-aware preview helpers.
+- **Streaming and ecosystem integrations:** Streaming JSON/C-FFI writers,
+  optional `std::io::Write` chunkers, and lightweight integrations for logging
+  (`tracing`) and editor/CI diagnostic pipelines.
+- **Safe SIMD and cross-arch tuning:** Benchmarking and improving safe
+  auto-vectorized validation and streaming across x86_64, ARM64, WASM, and
+  RISC-V without introducing `unsafe`.
+- **Fuzzing and verification:** `cargo-fuzz` targets and Miri/Kani property
+  harnesses for the SIMD validator, streaming state machines, and budget
+  planners.
+- **Public launch polish:** API ergonomics review, documentation, and closing
+  the pre-launch checklist in `docs/launch.md`.
+
+### Security and sensitive text
+
+While access is restricted, collaborators should reach the repository owner
+through their established private channel for security or conduct concerns.
+Keep sensitive reports out of issues and pull requests. Outside conduct
+reporting is pending a confidential contact.
+
+Treat application text as sensitive. `V0.0.002` and newer omit payloads,
+suffixes, and unused buffer bytes from the library's `Debug` formatting
+(`V0.0.001` predates this change). Avoid logging data-bearing values,
+including explicit text and `Display` output.

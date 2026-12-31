@@ -609,10 +609,14 @@ class VerificationEntrypointTests(unittest.TestCase):
             "src/json.rs",
             "src/cstr.rs",
             "src/hygiene.rs",
+            "src/utf16.rs",
+            "src/writer.rs",
             "tests/clamp_utf8.rs",
             "tests/clamp_str_and_suffix.rs",
             "tests/stream_utf8.rs",
             "tests/json_cstr_hygiene.rs",
+            "tests/utf16.rs",
+            "tests/writer.rs",
             "examples/diagnostic_preview.rs",
         ):
             with self.subTest(packaged=packaged):
