@@ -186,8 +186,10 @@ class CIWiringTests(unittest.TestCase):
 
     def test_ci_keeps_end_of_life_python_39_on_the_last_setup_python_v6(self):
         job = self.workflow.split("\n  bindings-python:\n")[1].split("\n  sanitizers:\n")[0]
-        self.assertIn("matrix.python == '3.9' && 'ece7cb06caefa5fff74198d8649806c4678c61a1'", job)
-        self.assertIn("'3.9'", job)
+        # Two conditional steps instead of an expression inside `uses:`, which GitHub rejects.
+        self.assertIn("- uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0\n        if: matrix.python == '3.9'\n", job)
+        self.assertIn("- uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n        if: matrix.python != '3.9'\n", job)
+        self.assertNotIn("@${{", job, "expressions inside `uses` break workflow parsing")
 
     def test_ci_sanitizer_job_is_pinned_and_covers_miri_asan_and_ubsan(self):
         job = self.workflow.split("\n  sanitizers:\n")[1]
