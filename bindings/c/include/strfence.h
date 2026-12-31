@@ -1,0 +1,871 @@
+#ifndef STRFENCE_H
+#define STRFENCE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Strfence C99/C11 FFI bindings (v0.0.4).
+ *
+ * General contracts:
+ * - Strict non-null contract: unless explicitly marked "optional, may be NULL",
+ *   all pointer arguments MUST be non-null (even when the accompanying length
+ *   is 0; use a valid non-null pointer such as (const uint8_t *)"" for empty
+ *   slices). Passing NULL for a required pointer returns
+ *   STRFENCE_STATUS_NULL_POINTER.
+ * - Length contract: byte buffer lengths MUST be <= PTRDIFF_MAX (isize::MAX)
+ *   and must not wrap the address space. Violations return
+ *   STRFENCE_STATUS_LENGTH_OVERFLOW.
+ * - Aliasing contract: destination (`dst`) and source (`input`) buffers passed
+ *   to `*_write_*` functions must not overlap in memory; overlapping non-empty
+ *   ranges return STRFENCE_STATUS_INVALID_ARGUMENT.
+ * - Privacy contract: error diagnostics and status names never contain input
+ *   payload bytes.
+ * - Optional error out-parameters (`out_error`, `out_status`) are zeroed on
+ *   entry when non-NULL and populated when the corresponding error occurs.
+ */
+
+typedef enum StrfenceStatus {
+    /** Operation succeeded. */
+    STRFENCE_STATUS_OK = 0,
+    /** A required pointer parameter was NULL. */
+    STRFENCE_STATUS_NULL_POINTER = 1,
+    /** A length parameter exceeded PTRDIFF_MAX or wrapped the address space. */
+    STRFENCE_STATUS_LENGTH_OVERFLOW = 2,
+    /** An argument violated a contract (e.g., overlapping buffers or invalid handle state). */
+    STRFENCE_STATUS_INVALID_ARGUMENT = 3,
+    /** Strict UTF-8 validation failed (see out_error for valid_up_to / error_len). */
+    STRFENCE_STATUS_INVALID_UTF8 = 4,
+    /** Chunk size limit was zero. */
+    STRFENCE_STATUS_ZERO_LIMIT = 5,
+    /** A UTF-8 scalar exceeded the requested chunk size limit. */
+    STRFENCE_STATUS_CHARACTER_TOO_WIDE = 6,
+    /** Stream chunker buffer size was below the minimum 4-byte scalar width. */
+    STRFENCE_STATUS_BUFFER_TOO_SMALL = 7,
+    /** Cumulative stream length would overflow uint64_t. */
+    STRFENCE_STATUS_OFFSET_OVERFLOW = 8,
+    /** Stream was already finalized cleanly with finish(). */
+    STRFENCE_STATUS_STREAM_FINISHED = 9,
+    /** Unexpected internal failure caught before crossing FFI boundary. */
+    STRFENCE_STATUS_INTERNAL_ERROR = 10
+} StrfenceStatus;
+
+/** Strict UTF-8 validation failure details for finite byte slices. */
+typedef struct StrfenceUtf8Error {
+    /** Byte offset up to which the slice was valid UTF-8. */
+    size_t valid_up_to;
+    /** Length of invalid sequence (1..=3) when is_incomplete == false; 0 otherwise. */
+    uint8_t error_len;
+    /** True if the slice ended with an incomplete multi-byte UTF-8 sequence. */
+    bool is_incomplete;
+} StrfenceUtf8Error;
+
+/** Strict UTF-8 validation failure details for byte streams. */
+typedef struct StrfenceStreamUtf8Error {
+    /** Cumulative stream byte offset up to which input was valid UTF-8. */
+    uint64_t valid_up_to;
+    /** Length of invalid sequence (1..=3) when is_incomplete == false; 0 otherwise. */
+    uint8_t error_len;
+    /** True if the stream ended with an incomplete multi-byte UTF-8 sequence. */
+    bool is_incomplete;
+} StrfenceStreamUtf8Error;
+
+/** Result of clamping a slice to a UTF-8 prefix (`input[0..retained_len]`). */
+typedef struct StrfenceClampResult {
+    size_t retained_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceClampResult;
+
+/** Upfront error details from `strfence_chunk_utf8_init`. */
+typedef struct StrfenceChunkError {
+    /** Populated when status == STRFENCE_STATUS_INVALID_UTF8. */
+    StrfenceUtf8Error utf8;
+    /** Byte offset of oversized scalar when status == STRFENCE_STATUS_CHARACTER_TOO_WIDE. */
+    size_t offset;
+    /** UTF-8 byte width needed by that scalar (2..=4). */
+    size_t required;
+    /** Requested chunk byte limit. */
+    size_t limit;
+} StrfenceChunkError;
+
+/** A single nonempty UTF-8 chunk slice yielded by `StrfenceChunkCursor`. */
+typedef struct StrfenceChunkSpan {
+    /** Pointer into the caller's input buffer (`base + offset`). */
+    const uint8_t *ptr;
+    /** Byte offset of this chunk within the input buffer. */
+    size_t offset;
+    /** Byte length of this chunk (`1 <= len <= max_bytes`). */
+    size_t len;
+} StrfenceChunkSpan;
+
+/**
+ * Stack-allocatable pull iterator over lossless UTF-8 chunks.
+ *
+ * Must be initialized by `strfence_chunk_utf8_init` before calling
+ * `strfence_chunk_cursor_next`. The caller's `input` buffer must remain valid
+ * and unmodified for the lifetime of the cursor. Treat all fields as private.
+ */
+typedef struct StrfenceChunkCursor {
+    const uint8_t *base;
+    size_t total_len;
+    size_t offset;
+    size_t max_bytes;
+    uint64_t magic;
+} StrfenceChunkCursor;
+
+/** Error details for `StrfenceStreamChunker`. */
+typedef struct StrfenceStreamChunkError {
+    /** Populated when status == STRFENCE_STATUS_INVALID_UTF8. */
+    StrfenceStreamUtf8Error utf8;
+    /** Provided buffer capacity when status == STRFENCE_STATUS_BUFFER_TOO_SMALL. */
+    size_t provided_bytes;
+} StrfenceStreamChunkError;
+
+/** Result of finalizing a `StrfenceStreamClamper`. */
+typedef struct StrfenceStreamClampResult {
+    uint64_t original_len;
+    uint64_t dropped_bytes;
+    size_t retained_len;
+    bool was_truncated;
+} StrfenceStreamClampResult;
+
+/** Result of clamping UTF-8 text to a UTF-16 code-unit budget. */
+typedef struct StrfenceUtf16ClampResult {
+    size_t retained_len;
+    size_t utf16_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceUtf16ClampResult;
+
+/** Result of clamping UTF-8 text against an RFC 8259 JSON-escaped byte budget. */
+typedef struct StrfenceEscapedClampResult {
+    size_t retained_len;
+    size_t escaped_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceEscapedClampResult;
+
+/** Result of writing RFC 8259 JSON-escaped text into a fixed caller buffer. */
+typedef struct StrfenceEscapedWriteResult {
+    size_t written_bytes;
+    size_t raw_prefix_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceEscapedWriteResult;
+
+/** Result of clamping UTF-8 text against an RFC 4180 CSV field byte budget. */
+typedef struct StrfenceCsvClampResult {
+    size_t retained_len;
+    size_t encoded_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool needs_quoting;
+    bool was_truncated;
+} StrfenceCsvClampResult;
+
+/** Result of writing an RFC 4180 CSV field into a fixed caller buffer. */
+typedef struct StrfenceCsvWriteResult {
+    size_t written_bytes;
+    size_t raw_prefix_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool quoted;
+    bool was_truncated;
+} StrfenceCsvWriteResult;
+
+/** Result of clamping UTF-8 text against an RFC 3986 percent-encoded byte budget. */
+typedef struct StrfenceUrlClampResult {
+    size_t retained_len;
+    size_t encoded_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceUrlClampResult;
+
+/** Result of writing RFC 3986 percent-encoded text into a fixed caller buffer. */
+typedef struct StrfenceUrlWriteResult {
+    size_t written_bytes;
+    size_t raw_prefix_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceUrlWriteResult;
+
+/** Result of clamping UTF-8 text against an XML/HTML-escaped byte budget. */
+typedef struct StrfenceXmlClampResult {
+    size_t retained_len;
+    size_t escaped_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceXmlClampResult;
+
+/** Result of writing XML/HTML-escaped text into a fixed caller buffer. */
+typedef struct StrfenceXmlWriteResult {
+    size_t written_bytes;
+    size_t raw_prefix_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool was_truncated;
+} StrfenceXmlWriteResult;
+
+/** Result of writing a NUL-terminated UTF-8 prefix via `strfence_cstr_write_prefix`. */
+typedef struct StrfenceCStrWriteResult {
+    size_t written_bytes;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool nul_terminated;
+    bool truncated_at_nul;
+    bool was_truncated;
+} StrfenceCStrWriteResult;
+
+/** Plan describing a `\0`-to-U+FFFD sanitized prefix within a byte budget. */
+typedef struct StrfenceNulSanitizedPlan {
+    size_t retained_len;
+    size_t sanitized_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool had_nul;
+    bool was_truncated;
+} StrfenceNulSanitizedPlan;
+
+/** Result of writing `\0`-to-U+FFFD sanitized text into a caller buffer. */
+typedef struct StrfenceNulSanitizedWriteResult {
+    size_t written_bytes;
+    size_t raw_prefix_len;
+    size_t original_len;
+    size_t dropped_bytes;
+    bool had_nul;
+    bool nul_terminated;
+    bool was_truncated;
+} StrfenceNulSanitizedWriteResult;
+
+/** Match result for display hygiene `first_*` functions. */
+typedef struct StrfenceHygieneMatch {
+    bool found;
+    size_t byte_offset;
+    uint32_t codepoint;
+} StrfenceHygieneMatch;
+
+/** Opaque handle for incremental UTF-8 stream validation. */
+typedef struct StrfenceUtf8Validator StrfenceUtf8Validator;
+
+/** Opaque handle for streaming UTF-8 prefix clamping with an owned buffer. */
+typedef struct StrfenceStreamClamper StrfenceStreamClamper;
+
+/** Opaque handle for lossless streaming UTF-8 chunking. */
+typedef struct StrfenceStreamChunker StrfenceStreamChunker;
+
+/**
+ * Callback invoked for each nonempty valid UTF-8 chunk emitted by `StrfenceStreamChunker`.
+ * Callbacks must NOT call back into or free the same `StrfenceStreamChunker` handle.
+ */
+typedef void (*StrfenceChunkCallback)(const uint8_t *chunk, size_t chunk_len, void *user_data);
+
+/* -------------------------------------------------------------------------- */
+/* Version & Diagnostics                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** Returns static NUL-terminated crate version string (e.g., "0.0.4"). */
+const char *strfence_version(void);
+
+/** Returns static ASCII name for a `StrfenceStatus` code (never contains payload). */
+const char *strfence_status_name(StrfenceStatus status);
+
+/* -------------------------------------------------------------------------- */
+/* Core UTF-8 Truncation & Lossless Chunking                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Validates `input` as strict UTF-8 and computes the longest prefix <= `max_bytes`. */
+StrfenceStatus strfence_truncate_utf8(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Validates `input` as strict UTF-8 and clamps within `max_bytes`, reserving
+ * `suffix_bytes` only when truncation occurs.
+ */
+StrfenceStatus strfence_clamp_utf8_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    size_t suffix_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Validates `input` upfront and initializes `cursor` for lossless chunking.
+ * Fails upfront with `STRFENCE_STATUS_ZERO_LIMIT`, `STRFENCE_STATUS_INVALID_UTF8`,
+ * or `STRFENCE_STATUS_CHARACTER_TOO_WIDE` before any chunks can be pulled.
+ */
+StrfenceStatus strfence_chunk_utf8_init(
+    StrfenceChunkCursor *cursor,
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceChunkError *out_error /* optional, may be NULL */
+);
+
+/**
+ * Pulls the next nonempty chunk from `cursor`.
+ * Sets `*out_has_chunk = true` and populates `out_span` while chunks remain;
+ * sets `*out_has_chunk = false` when exhausted.
+ */
+StrfenceStatus strfence_chunk_cursor_next(
+    StrfenceChunkCursor *cursor,
+    StrfenceChunkSpan *out_span,
+    bool *out_has_chunk
+);
+
+/* -------------------------------------------------------------------------- */
+/* Streaming: Utf8StreamValidator                                             */
+/* -------------------------------------------------------------------------- */
+
+/** Creates a new incremental UTF-8 validator. Returns NULL on allocation failure. */
+StrfenceUtf8Validator *strfence_utf8_validator_new(void);
+
+/** Frees a validator created by `strfence_utf8_validator_new`. NULL is a safe no-op. */
+void strfence_utf8_validator_free(StrfenceUtf8Validator *handle);
+
+/** Validates the next chunk of bytes; latches any error fail-closed. */
+StrfenceStatus strfence_utf8_validator_push(
+    StrfenceUtf8Validator *handle,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    StrfenceStreamUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Finalizes the validator, rejecting any trailing incomplete scalar.
+ * Does NOT free `handle`; subsequent `push`/`finish` calls return either
+ * `STRFENCE_STATUS_STREAM_FINISHED` or the latched error. Call `*_free` to release.
+ */
+StrfenceStatus strfence_utf8_validator_finish(
+    StrfenceUtf8Validator *handle,
+    uint64_t *out_total_bytes, /* optional, may be NULL */
+    StrfenceStreamUtf8Error *out_error /* optional, may be NULL */
+);
+
+/** Queries accepted byte count (matches `Utf8StreamValidator::total_bytes`). */
+StrfenceStatus strfence_utf8_validator_total_bytes(
+    const StrfenceUtf8Validator *handle,
+    uint64_t *out_total_bytes
+);
+
+/* -------------------------------------------------------------------------- */
+/* Streaming: StreamClamper                                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Creates a streaming UTF-8 validator and prefix clamper owning an internal
+ * `max_bytes` buffer. Returns NULL on allocation failure or `max_bytes > PTRDIFF_MAX`.
+ */
+StrfenceStreamClamper *strfence_stream_clamper_new(size_t max_bytes);
+
+/** Frees a `StrfenceStreamClamper`. NULL is a safe no-op. */
+void strfence_stream_clamper_free(StrfenceStreamClamper *handle);
+
+/** Returns the configured maximum retained prefix capacity in bytes. */
+StrfenceStatus strfence_stream_clamper_max_bytes(
+    const StrfenceStreamClamper *handle,
+    size_t *out_max_bytes
+);
+
+/** Queries cumulative accepted input bytes (`StreamClamper::total_bytes`). */
+StrfenceStatus strfence_stream_clamper_total_bytes(
+    const StrfenceStreamClamper *handle,
+    uint64_t *out_total_bytes
+);
+
+/** Validates `chunk` and captures leading prefix bytes into the internal buffer. */
+StrfenceStatus strfence_stream_clamper_push(
+    StrfenceStreamClamper *handle,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    StrfenceStreamUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Finalizes stream validation and computes the clamped prefix metadata.
+ * Does NOT free `handle`; retrieve retained bytes via `strfence_stream_clamper_data`
+ * or `strfence_stream_clamper_copy` before calling `strfence_stream_clamper_free`.
+ */
+StrfenceStatus strfence_stream_clamper_finish(
+    StrfenceStreamClamper *handle,
+    StrfenceStreamClampResult *out_result,
+    StrfenceStreamUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Borrows the finalized clamped UTF-8 prefix owned by `handle`.
+ * Only valid after `strfence_stream_clamper_finish` succeeds; the returned
+ * pointer remains valid until `strfence_stream_clamper_free(handle)`.
+ */
+StrfenceStatus strfence_stream_clamper_data(
+    const StrfenceStreamClamper *handle,
+    const uint8_t **out_ptr,
+    size_t *out_len
+);
+
+/**
+ * Copies the finalized clamped UTF-8 prefix into caller buffer `dst`.
+ * Returns `STRFENCE_STATUS_BUFFER_TOO_SMALL` if `dst_len < retained_len`.
+ */
+StrfenceStatus strfence_stream_clamper_copy(
+    const StrfenceStreamClamper *handle,
+    uint8_t *dst,
+    size_t dst_len,
+    size_t *out_written
+);
+
+/* -------------------------------------------------------------------------- */
+/* Streaming: StreamChunker                                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Creates a streaming lossless UTF-8 chunker with chunk limit `max_bytes` (>= 4).
+ * On failure returns NULL and sets `*out_status` (`STRFENCE_STATUS_BUFFER_TOO_SMALL`
+ * if `max_bytes < 4`, or `STRFENCE_STATUS_LENGTH_OVERFLOW` / allocation error).
+ */
+StrfenceStreamChunker *strfence_stream_chunker_new(
+    size_t max_bytes,
+    StrfenceStatus *out_status, /* optional, may be NULL */
+    StrfenceStreamChunkError *out_error /* optional, may be NULL */
+);
+
+/** Frees a `StrfenceStreamChunker`. NULL is a safe no-op. */
+void strfence_stream_chunker_free(StrfenceStreamChunker *handle);
+
+/** Returns the maximum output chunk size in bytes. */
+StrfenceStatus strfence_stream_chunker_max_bytes(
+    const StrfenceStreamChunker *handle,
+    size_t *out_max_bytes
+);
+
+/** Returns cumulative valid input bytes accepted by the chunker. */
+StrfenceStatus strfence_stream_chunker_total_bytes(
+    const StrfenceStreamChunker *handle,
+    uint64_t *out_total_bytes
+);
+
+/**
+ * Processes `chunk`.
+ * If `cb != NULL`, delivers any previously queued pull chunks followed by newly
+ * emitted chunks directly to `cb(ptr, len, user_data)`.
+ * If `cb == NULL`, queues emitted chunks internally to be pulled via
+ * `strfence_stream_chunker_next_chunk` (`user_data` is ignored).
+ */
+StrfenceStatus strfence_stream_chunker_push(
+    StrfenceStreamChunker *handle,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    StrfenceChunkCallback cb, /* optional, may be NULL for pull mode */
+    void *user_data,          /* optional, may be NULL */
+    StrfenceStreamChunkError *out_error /* optional, may be NULL */
+);
+
+/**
+ * Flushes complete buffered characters (retaining any 1..=3 byte partial scalar).
+ * Supports both callback mode (`cb != NULL`) and pull mode (`cb == NULL`).
+ */
+StrfenceStatus strfence_stream_chunker_flush(
+    StrfenceStreamChunker *handle,
+    StrfenceChunkCallback cb, /* optional, may be NULL for pull mode */
+    void *user_data,          /* optional, may be NULL */
+    StrfenceStreamChunkError *out_error /* optional, may be NULL */
+);
+
+/**
+ * Finalizes the stream and delivers the last buffered chunk, or fails on an
+ * incomplete trailing scalar. Supports callback (`cb != NULL`) and pull (`cb == NULL`).
+ */
+StrfenceStatus strfence_stream_chunker_finish(
+    StrfenceStreamChunker *handle,
+    StrfenceChunkCallback cb, /* optional, may be NULL for pull mode */
+    void *user_data,          /* optional, may be NULL */
+    StrfenceStreamChunkError *out_error /* optional, may be NULL */
+);
+
+/**
+ * Pulls the next queued chunk produced in pull mode (`cb == NULL`).
+ * `*out_ptr` remains valid until the next `next_chunk`, `push`, `flush`,
+ * `finish`, `recover`, or `free` call on `handle`.
+ */
+StrfenceStatus strfence_stream_chunker_next_chunk(
+    StrfenceStreamChunker *handle,
+    const uint8_t **out_ptr,
+    size_t *out_len,
+    bool *out_has_chunk
+);
+
+/**
+ * One-shot recovery of valid, undelivered buffered text after a stream error.
+ * Sets `*out_has_data = true` once if non-empty buffered text was available;
+ * subsequent calls set `*out_has_data = false`. `*out_ptr` remains valid until
+ * `strfence_stream_chunker_free(handle)` or another `recover` call.
+ */
+StrfenceStatus strfence_stream_chunker_recover(
+    StrfenceStreamChunker *handle,
+    const uint8_t **out_ptr,
+    size_t *out_len,
+    bool *out_has_data
+);
+
+/* -------------------------------------------------------------------------- */
+/* Preview: Line & Word Clamping                                              */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_preview_clamp_lines(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_preview_clamp_lines_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    size_t suffix_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_preview_clamp_max_lines(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_lines,
+    size_t max_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_preview_clamp_words(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_preview_clamp_words_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    size_t suffix_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* UTF-16 Code-Unit Budgets                                                   */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_utf16_len(
+    const uint8_t *input,
+    size_t input_len,
+    size_t *out_utf16_len,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_utf16_clamp(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_units,
+    StrfenceUtf16ClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_utf16_clamp_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_units,
+    size_t suffix_units,
+    StrfenceUtf16ClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* RFC 8259 JSON Escaping Budgets                                             */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_json_escaped_len(
+    const uint8_t *input,
+    size_t input_len,
+    size_t *out_escaped_len,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_json_clamp(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_escaped_bytes,
+    StrfenceEscapedClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_json_clamp_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_escaped_bytes,
+    size_t suffix_escaped_bytes,
+    StrfenceEscapedClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_json_write_into(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceEscapedWriteResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* RFC 4180 CSV Field Budgets                                                 */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_csv_needs_quoting(
+    const uint8_t *input,
+    size_t input_len,
+    bool *out_needs_quoting,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_csv_field_len(
+    const uint8_t *input,
+    size_t input_len,
+    size_t *out_encoded_len,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_csv_clamp(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_encoded_bytes,
+    StrfenceCsvClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_csv_clamp_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_encoded_bytes,
+    size_t suffix_bytes,
+    StrfenceCsvClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_csv_write_into(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceCsvWriteResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* RFC 3986 URL Percent-Encoding Budgets                                      */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_url_percent_encoded_len(
+    const uint8_t *input,
+    size_t input_len,
+    size_t *out_encoded_len,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_url_clamp(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_encoded_bytes,
+    StrfenceUrlClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_url_clamp_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_encoded_bytes,
+    size_t suffix_encoded_bytes,
+    StrfenceUrlClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_url_write_into(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceUrlWriteResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* XML/HTML Escaping Budgets                                                  */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_xml_escaped_len(
+    const uint8_t *input,
+    size_t input_len,
+    size_t *out_escaped_len,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_xml_clamp(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_escaped_bytes,
+    StrfenceXmlClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_xml_clamp_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_escaped_bytes,
+    size_t suffix_escaped_bytes,
+    StrfenceXmlClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_xml_write_into(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceXmlWriteResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* C-FFI NUL Handling                                                         */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_cstr_clamp_until_nul(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_cstr_write_prefix(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceCStrWriteResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_cstr_clamp_nul_sanitized(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceNulSanitizedPlan *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_cstr_clamp_nul_sanitized_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    size_t suffix_bytes,
+    StrfenceNulSanitizedPlan *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_cstr_write_nul_sanitized(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    bool nul_terminate,
+    StrfenceNulSanitizedWriteResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* Display Hygiene                                                            */
+/* -------------------------------------------------------------------------- */
+
+StrfenceStatus strfence_hygiene_contains_bidi_control(
+    const uint8_t *input,
+    size_t input_len,
+    bool *out_found,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_hygiene_first_bidi_control(
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceHygieneMatch *out_match,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_hygiene_contains_unsafe_display_control(
+    const uint8_t *input,
+    size_t input_len,
+    bool *out_found,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_hygiene_first_unsafe_display_control(
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceHygieneMatch *out_match,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_hygiene_contains_line_separator_control(
+    const uint8_t *input,
+    size_t input_len,
+    bool *out_found,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_hygiene_first_line_separator_control(
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceHygieneMatch *out_match,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_hygiene_contains_bare_cr(
+    const uint8_t *input,
+    size_t input_len,
+    bool *out_found,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+StrfenceStatus strfence_hygiene_first_bare_cr(
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceHygieneMatch *out_match,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* STRFENCE_H */
