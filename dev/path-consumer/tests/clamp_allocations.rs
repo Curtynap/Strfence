@@ -711,3 +711,352 @@ fn xml_apis_make_no_allocation_request() {
     assert!(!allocated);
     assert_eq!(early_err.unwrap_err().valid_up_to(), 64);
 }
+
+fn check_preview_one_mib_tails() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let mut mib = vec![b'a'; ONE_MIB];
+    mib[4000] = b'\r';
+    mib[4001] = b'\n';
+    mib[4050] = b' ';
+
+    let (valid_lines, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_lines_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    let valid_lines = valid_lines.unwrap();
+    assert_eq!(valid_lines.original_len(), ONE_MIB);
+    assert_eq!(valid_lines.text().len(), 4000);
+
+    let (valid_words, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_words_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    let valid_words = valid_words.unwrap();
+    assert_eq!(valid_words.original_len(), ONE_MIB);
+    assert_eq!(valid_words.text().len(), 4050);
+
+    let (valid_max_lines, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_max_lines(black_box(&mib), black_box(1), black_box(4096))
+    });
+    assert!(!allocated);
+    assert_eq!(valid_max_lines.unwrap().text().len(), 4000);
+
+    mib[ONE_MIB - 1] = 0xff;
+    for cap in [0, 16, 4096] {
+        let (lines_err, allocated) =
+            observe(|| strfence::preview::clamp_utf8_lines(black_box(&mib), black_box(cap)));
+        assert!(!allocated, "preview lines 1 MiB tail invalid cap {cap}");
+        assert_eq!(lines_err.unwrap_err().valid_up_to(), ONE_MIB - 1);
+
+        let (bounded_err, allocated) = observe(|| {
+            strfence::preview::clamp_utf8_max_lines(black_box(&mib), black_box(2), black_box(cap))
+        });
+        assert!(!allocated, "preview max_lines 1 MiB tail invalid cap {cap}");
+        assert_eq!(bounded_err.unwrap_err().valid_up_to(), ONE_MIB - 1);
+
+        let (words_err, allocated) =
+            observe(|| strfence::preview::clamp_utf8_words(black_box(&mib), black_box(cap)));
+        assert!(!allocated, "preview words 1 MiB tail invalid cap {cap}");
+        assert_eq!(words_err.unwrap_err().valid_up_to(), ONE_MIB - 1);
+    }
+
+    mib[64] = 0xff;
+    let (early_lines, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_lines_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(early_lines.unwrap_err().valid_up_to(), 64);
+
+    let (early_words, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_words_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(early_words.unwrap_err().valid_up_to(), 64);
+}
+
+#[test]
+fn preview_apis_make_no_allocation_request() {
+    let text = "line one café\r\nline two\u{00A0}日本語 🦀\nline three";
+    let bytes = text.as_bytes();
+
+    let (lines, allocated) =
+        observe(|| strfence::preview::clamp_str_lines(black_box(text), black_box(20)));
+    assert!(!allocated);
+    assert_eq!(lines.text(), "line one café");
+    assert!(lines.was_truncated());
+
+    let (lines_suf, allocated) = observe(|| {
+        strfence::preview::clamp_str_lines_for_suffix(black_box(text), black_box(24), black_box(4))
+    });
+    assert!(!allocated);
+    assert!(lines_suf.was_truncated());
+    assert!(lines_suf.text().len() + 4 <= 24);
+
+    let (max_lines, allocated) = observe(|| {
+        strfence::preview::clamp_str_max_lines(black_box(text), black_box(2), black_box(128))
+    });
+    assert!(!allocated);
+    assert!(max_lines.was_truncated());
+    assert_eq!(max_lines.text().lines().count(), 2);
+
+    let (words, allocated) =
+        observe(|| strfence::preview::clamp_str_words(black_box(text), black_box(24)));
+    assert!(!allocated);
+    assert!(words.was_truncated());
+    assert!(words.text().len() <= 24);
+
+    let (words_suf, allocated) = observe(|| {
+        strfence::preview::clamp_str_words_for_suffix(black_box(text), black_box(24), black_box(3))
+    });
+    assert!(!allocated);
+    assert!(words_suf.was_truncated());
+    assert!(words_suf.text().len() + 3 <= 24);
+
+    let (utf8_lines, allocated) =
+        observe(|| strfence::preview::clamp_utf8_lines(black_box(bytes), black_box(20)));
+    assert!(!allocated);
+    assert_eq!(utf8_lines.unwrap(), lines);
+
+    let (utf8_lines_suf, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_lines_for_suffix(
+            black_box(bytes),
+            black_box(24),
+            black_box(4),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(utf8_lines_suf.unwrap(), lines_suf);
+
+    let (utf8_max_lines, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_max_lines(black_box(bytes), black_box(2), black_box(128))
+    });
+    assert!(!allocated);
+    assert_eq!(utf8_max_lines.unwrap(), max_lines);
+
+    let (utf8_words, allocated) =
+        observe(|| strfence::preview::clamp_utf8_words(black_box(bytes), black_box(24)));
+    assert!(!allocated);
+    assert_eq!(utf8_words.unwrap(), words);
+
+    let (utf8_words_suf, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_words_for_suffix(
+            black_box(bytes),
+            black_box(24),
+            black_box(3),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(utf8_words_suf.unwrap(), words_suf);
+
+    check_preview_one_mib_tails();
+}
+
+#[test]
+fn csv_apis_make_no_allocation_request() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let text = "say \"café\", line1\r\n日本語 🦀";
+    let bytes = text.as_bytes();
+    let mut dst = [0_u8; 24];
+    let mut fmt_buf = [0_u8; 96];
+
+    let (needs_q, allocated) = observe(|| strfence::csv::needs_csv_quoting(black_box(text)));
+    assert!(!allocated);
+    assert!(needs_q);
+
+    let (enc_len, allocated) = observe(|| strfence::csv::csv_field_len(black_box(text)));
+    assert!(!allocated);
+    assert!(enc_len > text.len());
+
+    let (clamped, allocated) =
+        observe(|| strfence::csv::clamp_str_csv_field(black_box("a,b"), black_box(3)));
+    assert!(!allocated);
+    assert_eq!(clamped.text(), "a");
+    assert_eq!(clamped.encoded_len(), 1);
+    assert!(!clamped.needs_quoting());
+    assert!(clamped.was_truncated());
+
+    let (fit_suf, allocated) = observe(|| {
+        strfence::csv::clamp_str_csv_field_for_suffix(black_box("a,b"), black_box(5), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(fit_suf.text(), "a,b");
+    assert!(!fit_suf.was_truncated());
+
+    let (cut_suf, allocated) = observe(|| {
+        strfence::csv::clamp_str_csv_field_for_suffix(black_box(text), black_box(16), 3)
+    });
+    assert!(!allocated);
+    assert!(cut_suf.was_truncated());
+    assert!(cut_suf.encoded_len() + 3 <= 16);
+
+    let (over_suf, allocated) =
+        observe(|| strfence::csv::clamp_str_csv_field_for_suffix(black_box(text), black_box(2), 5));
+    assert!(!allocated);
+    assert_eq!(over_suf.text(), "");
+    assert!(over_suf.was_truncated());
+
+    let (written_fmt, allocated) = observe(|| {
+        let mut w = strfence::writer::BoundedWriter::new(black_box(&mut fmt_buf));
+        strfence::csv::write_csv_field(&mut w, black_box("a,\"b\"")).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), "\"a,\"\"b\"\"\"");
+        res.written_bytes()
+    });
+    assert!(!allocated);
+    assert_eq!(written_fmt, 9);
+
+    let (written_into, allocated) =
+        observe(|| strfence::csv::write_csv_field_into(black_box(&mut dst), black_box(text)));
+    assert!(!allocated);
+    assert!(written_into.written_bytes() <= dst.len());
+
+    let (empty_into, allocated) =
+        observe(|| strfence::csv::write_csv_field_into(&mut [], black_box(text)));
+    assert!(!allocated);
+    assert_eq!(empty_into.written_bytes(), 0);
+    assert!(empty_into.was_truncated());
+
+    let (utf8_ok, allocated) =
+        observe(|| strfence::csv::clamp_utf8_csv_field(black_box(bytes), black_box(16)));
+    assert!(!allocated);
+    assert!(utf8_ok.unwrap().encoded_len() <= 16);
+
+    let mut mib = vec![b'a'; ONE_MIB];
+    let (valid_mib, allocated) = observe(|| {
+        strfence::csv::clamp_utf8_csv_field_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    let valid_mib = valid_mib.unwrap();
+    assert_eq!(valid_mib.original_len(), ONE_MIB);
+    assert_eq!(valid_mib.encoded_len(), 4093);
+
+    mib[ONE_MIB - 1] = 0xff;
+    for cap in [0, 16, 4096] {
+        let (err, allocated) =
+            observe(|| strfence::csv::clamp_utf8_csv_field(black_box(&mib), black_box(cap)));
+        assert!(!allocated, "csv 1 MiB tail invalid cap {cap}");
+        assert_eq!(err.unwrap_err().valid_up_to(), ONE_MIB - 1);
+    }
+
+    mib[64] = 0xff;
+    let (early_err, allocated) = observe(|| {
+        strfence::csv::clamp_utf8_csv_field_for_suffix(black_box(&mib), black_box(4096), 3)
+    });
+    assert!(!allocated);
+    assert_eq!(early_err.unwrap_err().valid_up_to(), 64);
+}
+
+#[test]
+fn stream_encode_apis_make_no_allocation_request() {
+    use core::fmt::Write as _;
+
+    const ONE_MIB: usize = 1024 * 1024;
+    let mib_text = "a".repeat(ONE_MIB);
+
+    // 1. BoundedJsonWriter (multi-call + exact capacity empty write + 1 MiB feed)
+    let mut json_buf = [0_u8; 24];
+    let ((json_written, json_orig), allocated) = observe(|| {
+        let mut w = strfence::stream_encode::BoundedJsonWriter::new(black_box(&mut json_buf));
+        write!(w, "msg=\"café\"").unwrap();
+        w.write_str("").unwrap();
+        write!(w, "\0{}", black_box(mib_text.as_str())).unwrap();
+        let res = w.finish();
+        assert!(res.was_truncated());
+        assert!(res.written_bytes() <= 24);
+        (res.written_bytes(), res.original_len())
+    });
+    assert!(!allocated);
+    assert!(json_written > 0);
+    assert_eq!(json_orig, "msg=\"café\"\0".len() + ONE_MIB);
+
+    // 2. BoundedUrlWriter (multi-call + 1 MiB feed)
+    let mut url_buf = [0_u8; 24];
+    let ((url_written, url_orig), allocated) = observe(|| {
+        let mut w = strfence::stream_encode::BoundedUrlWriter::new(black_box(&mut url_buf));
+        write!(w, "café 100%").unwrap();
+        w.write_str("").unwrap();
+        w.write_str(black_box(mib_text.as_str())).unwrap();
+        let res = w.finish();
+        assert!(res.was_truncated());
+        assert!(res.written_bytes() <= 24);
+        (res.written_bytes(), res.original_len())
+    });
+    assert!(!allocated);
+    assert!(url_written > 0);
+    assert_eq!(url_orig, "café 100%".len() + ONE_MIB);
+
+    // 3. BoundedXmlWriter (multi-call + 1 MiB feed)
+    let mut xml_buf = [0_u8; 24];
+    let ((xml_written, xml_orig), allocated) = observe(|| {
+        let mut w = strfence::stream_encode::BoundedXmlWriter::new(black_box(&mut xml_buf));
+        write!(w, "<a&'\"b>").unwrap();
+        w.write_str("").unwrap();
+        w.write_str(black_box(mib_text.as_str())).unwrap();
+        let res = w.finish();
+        assert!(res.was_truncated());
+        assert!(res.written_bytes() <= 24);
+        (res.written_bytes(), res.original_len())
+    });
+    assert!(!allocated);
+    assert!(xml_written > 0);
+    assert_eq!(xml_orig, "<a&'\"b>".len() + ONE_MIB);
+
+    // 4a. BoundedCStrWriter::until_nul (multi-call + 1 MiB feed)
+    let mut cstr_buf = [0xAA_u8; 24];
+    let ((cstr_written, cstr_had_nul, cstr_orig), allocated) = observe(|| {
+        let mut w = strfence::stream_encode::BoundedCStrWriter::until_nul(black_box(&mut cstr_buf));
+        write!(w, "café\0tail").unwrap();
+        w.write_str(black_box(mib_text.as_str())).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), "café");
+        assert_eq!(res.bytes_with_nul(), "café\0".as_bytes());
+        assert!(res.nul_terminated());
+        assert!(res.was_truncated());
+        (res.written_bytes(), res.had_nul(), res.original_len())
+    });
+    assert!(!allocated);
+    assert_eq!(cstr_written, 5);
+    assert!(cstr_had_nul);
+    assert_eq!(cstr_orig, "café\0tail".len() + ONE_MIB);
+
+    // 4b. BoundedCStrWriter::nul_sanitized (multi-call + 1 MiB feed)
+    let mut san_buf = [0xAA_u8; 24];
+    let ((san_written, san_had_nul, san_orig), allocated) = observe(|| {
+        let mut w =
+            strfence::stream_encode::BoundedCStrWriter::nul_sanitized(black_box(&mut san_buf));
+        write!(w, "café\0🦀").unwrap();
+        w.write_str(black_box(mib_text.as_str())).unwrap();
+        let res = w.finish();
+        assert!(res.nul_terminated());
+        assert!(res.was_truncated());
+        assert!(res.written_bytes() <= 23);
+        (res.written_bytes(), res.had_nul(), res.original_len())
+    });
+    assert!(!allocated);
+    assert!(san_written >= 8);
+    assert!(san_had_nul);
+    assert_eq!(san_orig, "café\0🦀".len() + ONE_MIB);
+
+    // Zero-length buffer edge cases across all 4 writers.
+    let ((), allocated) = observe(|| {
+        let mut j = strfence::stream_encode::BoundedJsonWriter::new(&mut []);
+        j.write_str("🦀").unwrap();
+        assert!(j.finish().was_truncated());
+
+        let mut u = strfence::stream_encode::BoundedUrlWriter::new(&mut []);
+        u.write_str("🦀").unwrap();
+        assert!(u.finish().was_truncated());
+
+        let mut x = strfence::stream_encode::BoundedXmlWriter::new(&mut []);
+        x.write_str("🦀").unwrap();
+        assert!(x.finish().was_truncated());
+
+        let mut c = strfence::stream_encode::BoundedCStrWriter::until_nul(&mut []);
+        c.write_str("🦀").unwrap();
+        let cr = c.finish();
+        assert!(!cr.nul_terminated());
+        assert!(cr.was_truncated());
+        assert_eq!(cr.bytes_with_nul(), &[]);
+    });
+    assert!(!allocated);
+}

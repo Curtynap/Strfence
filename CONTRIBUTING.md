@@ -1,11 +1,11 @@
 # Contributing to Strfence
 
 Strfence helps Rust developers enforce hard UTF-8 and UTF-16 text budgets —
-truncating to a preview, splitting into lossless chunks, or formatting via
-`core::fmt::Write` across strings, raw bytes, live streams, JSON, URL,
-XML/HTML, and C FFI — in one dependency-free, `#![no_std]`,
-`#![forbid(unsafe_code)]`, zero-allocation crate. The current release tag is
-`V0.0.003`.
+truncating to a byte, line, or word preview, splitting into lossless chunks, or
+formatting directly via `core::fmt::Write` across strings, raw bytes, live
+streams, JSON, CSV, URL, XML/HTML, and C FFI — in one dependency-free,
+`#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation crate. The current
+release tag is `V0.0.004`.
 
 New to the project? Read [the developer pitch and roadmap](docs/pitch.md) for
 the problem statement, comparison against `std::str::floor_char_boundary`, and
@@ -15,21 +15,19 @@ concerns.
 
 ## Where contributors can help
 
-The entire Rust core is ~6,000 lines across ten focused modules, so you can
-read it quickly and own a self-contained track:
+The entire Rust core is ~8,500 lines across thirteen focused `no_std` modules,
+so you can read it quickly and own a self-contained track:
 
-- **Additional encoding and wire-format budgets:** Opt-in line- or
-  whitespace-aware preview helpers layered on top of scalar-boundary clamping,
-  plus CSV/shell/YAML quoting budgets matching `src/json.rs`, `src/url.rs`,
+- **Additional encoding and wire-format budgets:** POSIX shell, YAML, or SQL
+  quoting planners matching `src/json.rs`, `src/csv.rs`, `src/url.rs`,
   `src/xml.rs`, and `src/utf16.rs`.
-- **Streaming and ecosystem integrations:** Streaming JSON/URL/XML/C-FFI
-  writers for `no_std` sinks, and reference integrations for logging
-  (`tracing`) or editor/CI diagnostic pipelines.
+- **Ecosystem integrations:** Reference integrations for logging (`tracing`),
+  editor/LSP diagnostic previews, or CI step summaries.
 - **Safe SIMD and cross-arch performance:** Benchmarking and tuning safe
   auto-vectorized UTF-8 validation and streaming across x86_64, ARM64, WASM,
   and RISC-V without `unsafe`.
 - **Fuzzing and formal verification:** `cargo-fuzz`, Miri, or Kani harnesses
-  covering the SIMD validator, streaming state machines, and budget planners.
+  complementing the deterministic `tests/property_invariants.rs` suite.
 - **Public launch polish:** API ergonomics review, documentation, and closing
   the pre-launch items in [the launch checklist](docs/launch.md).
 
@@ -40,13 +38,17 @@ read it quickly and own a self-contained track:
 | `src/lib.rs` | `truncate_str` / `truncate_utf8` (`clamp_*` aliases), safe SIMD tail validator, `floor_char_boundary`, suffix & scalar-count clamping |
 | `src/chunk.rs` | Lossless complete-input chunking (`chunk_str`, `chunk_utf8`, `Chunks`, `ChunkError`) |
 | `src/stream.rs` | `StreamChunker`, `StreamClamper`, `Utf8StreamValidator`, plus optional `std` `ChunkWriter` and reader adapters |
+| `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews |
 | `src/utf16.rs` | Zero-allocation UTF-16 code-unit counting (`utf16_len`) and clamping (`clamp_str_utf16`, `clamp_utf8_utf16`, `*_for_suffix`) |
 | `src/writer.rs` | Infallible zero-allocation bounded `core::fmt::Write` (`BoundedWriter`, `BoundedWriteResult`) with optional truncation suffix |
+| `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`) |
 | `src/json.rs` | Single-pass RFC 8259 JSON-escaped byte-budget clamping and zero-allocation writers |
+| `src/csv.rs` | Single-pass RFC 4180 CSV field quoting, byte-budget clamping, and zero-allocation writers |
 | `src/url.rs` | Single-pass RFC 3986 percent-encoded byte-budget clamping and zero-allocation encoders |
 | `src/xml.rs` | Single-pass XML/HTML 5-entity escaped byte-budget clamping and zero-allocation writers |
 | `src/cstr.rs` | NUL-fenced (`write_cstr_prefix`) and `\0`-to-U+FFFD (`write_nul_sanitized`) C-FFI buffers |
 | `src/hygiene.rs` | Opt-in Trojan Source bidi (`CVE-2021-42574`), terminal control, `U+2028`/`U+2029`, and bare-`\r` inspection |
+| `tests/property_invariants.rs` | Zero-dependency deterministic cross-module property, tightness, `Utf8Error` parity, streaming, and `Debug` secret-redaction suite |
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
 | `dev/` | Offline showcase, Cargo/Clippy capture helpers, `path-consumer` zero-alloc fixture, and privacy scanner |
 
@@ -191,7 +193,7 @@ archive. Use `python` in place of `python3` on Windows.
 ```sh
 cargo +1.85.0 package --offline
 git archive --format=zip -o target/strfence-source.zip HEAD
-python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.3.crate --archive target/strfence-source.zip
+python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.4.crate --archive target/strfence-source.zip
 ```
 
 Target `develop` with focused changes and regression tests. Update the
@@ -199,9 +201,9 @@ Target `develop` with focused changes and regression tests. Update the
 [changelog](CHANGELOG.md) when behavior or verification changes. Integrate
 verified changes through `develop` into `main`. Run checks on a pull request
 or a `review/` branch before advancing a protected branch. Preserve
-`V0.0.003`, `V0.0.002`, `V0.0.001`, and the historical `v0.1.0` tag. Keep registry
-publication disabled unless a separate release decision changes it. See the
-[launch checklist](docs/launch.md).
+`V0.0.004`, `V0.0.003`, `V0.0.002`, `V0.0.001`, and the historical `v0.1.0`
+tag. Keep registry publication disabled unless a separate release decision
+changes it. See the [launch checklist](docs/launch.md).
 
 ## Licensing
 

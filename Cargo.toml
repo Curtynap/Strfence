@@ -1,10 +1,10 @@
 [package]
 name = "strfence"
-version = "0.0.3"
+version = "0.0.4"
 publish = false
 edition = "2024"
 rust-version = "1.85"
-description = "Safe, zero-allocation UTF-8/UTF-16 truncation, lossless chunking, streaming, bounded fmt::Write, JSON/URL/XML/C-FFI budgets, and display hygiene for no_std Rust."
+description = "Safe, zero-allocation UTF-8/UTF-16 truncation, line/word previews, lossless chunking, streaming, bounded/encoded fmt::Write, JSON/CSV/URL/XML/C-FFI budgets, and display hygiene for no_std Rust."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Curtynap/Strfence"
 readme = "README.md"

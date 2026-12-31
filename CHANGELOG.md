@@ -1,5 +1,58 @@
 # Changelog
 
+## V0.0.004 · 2026-12-31
+
+Fourth official private GitHub release. The Cargo package version is `0.0.4`.
+Registry publishing remains disabled.
+
+### New modules (`no_std`, zero-allocation, `#![forbid(unsafe_code)]`)
+
+- **`preview`:** Single-pass line- and word-boundary UTF-8 preview clamping
+  returning `ClampResult`. Provides LF/CRLF whole-line clamping
+  (`clamp_str_lines`, `clamp_str_lines_for_suffix`, `clamp_utf8_lines`,
+  `clamp_utf8_lines_for_suffix`) that backs up before `\r` when a cap lands
+  between `\r` and `\n` (eliminating orphan bare `\r`), combined line- and
+  byte-count capping (`clamp_str_max_lines`, `clamp_utf8_max_lines`), and
+  Unicode-whitespace word-boundary clamping (`clamp_str_words`,
+  `clamp_str_words_for_suffix`, `clamp_utf8_words`,
+  `clamp_utf8_words_for_suffix`) with clean `floor_char_boundary` fallback for
+  oversized tokens and full-slice SIMD `Utf8Error` parity.
+- **`csv`:** Single-pass RFC 4180 CSV field quoting detection
+  (`needs_csv_quoting`), saturating length measurement (`csv_field_len`),
+  byte-budget clamping (`clamp_str_csv_field`, `clamp_str_csv_field_for_suffix`,
+  `clamp_utf8_csv_field`, `clamp_utf8_csv_field_for_suffix`, `CsvClampResult`),
+  and zero-allocation writers (`write_csv_field`, `write_csv_field_into`,
+  `CsvWriteResult`). Tracks surrounding `"..."` quoting transitions (+2 bytes)
+  and doubled internal `""` quotes without ever leaving unclosed quotes,
+  unpaired internal quotes, or split UTF-8 scalars, reserves plain suffix room
+  only on truncation, and reuses the SIMD tail validator for exact `Utf8Error`
+  parity.
+- **`stream_encode`:** Infallible streaming encoded and C-FFI
+  `core::fmt::Write` writers targeting caller-owned `&mut [u8]` buffers:
+  `BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter` (finalizing to
+  `EncodedWriteResult`), and `BoundedCStrWriter` (`until_nul` and
+  `nul_sanitized` policies finalizing to `BoundedCStrResult`). Preserves UTF-8
+  scalar boundaries, escape/entity atomicity, and trailing `\0` termination
+  across arbitrary `write!` / `writeln!` calls, matches single-shot
+  `json`/`url`/`xml`/`cstr` writers byte-for-byte, treats empty writes at exact
+  capacity as no-ops, and emits metadata-only `Debug`.
+
+### Verification and documentation
+
+- Add zero-dependency deterministic cross-module property and adversarial
+  invariant test suite (`tests/property_invariants.rs`) verifying tightness,
+  monotonicity, suffix reservation, writer parity, exact `core::str::from_utf8`
+  `Utf8Error` parity across all 20 `*_utf8*` clamping entrypoints +
+  `chunk_utf8`, arbitrary-split streaming equivalence & recovery (including
+  `std` `ChunkWriter`, `clamp_reader`, `read_utf8_stream`), and universal
+  metadata-only `Debug` secret redaction across every public `Debug` type.
+- Add zero-allocation `GlobalAlloc` tests for `preview`, `csv`, and all four
+  `stream_encode` writers (including valid and malformed 1 MiB tails) in
+  `dev/path-consumer/tests/clamp_allocations.rs`, expand `.crate` archive
+  verification to all 39 expected files, and update `README.md`, crate docs,
+  `docs/pitch.md`, `docs/architecture.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+  and `dev/README.md`.
+
 ## V0.0.003 · 2026-12-31
 
 Third official private GitHub release. The Cargo package version is `0.0.3`.
@@ -93,8 +146,8 @@ Registry publishing remains disabled.
 
 `v0.1.0` marks an older development snapshot. It was never an official
 GitHub release. Git version sorting puts it ahead of `V0.0.001`, `V0.0.002`,
-and `V0.0.003`, so pin the exact release tag. Future public versions should sort
-above all existing tags. None of these tags will move.
+`V0.0.003`, and `V0.0.004`, so pin the exact release tag. Future public
+versions should sort above all existing tags. None of these tags will move.
 
 ## V0.0.001 · 2026-12-19
 

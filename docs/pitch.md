@@ -14,11 +14,12 @@ right is surprisingly sharp-edged:
 - Naive byte slicing (`&s[..cap]`) panics on multi-byte UTF-8 characters, and
   `format!` allocates on the heap just to truncate a log or diagnostic line.
 - Raw UTF-8 truncation still overflows wire limits when JSON escaping expands
-  `\0` by 6x (`\u0000`) or `"` by 2x (`\"`), when RFC 3986 percent-encoding
-  expands non-unreserved bytes 3x (`%XX`, up to 12 bytes per scalar), when
-  XML/HTML escaping expands `"` 6x (`&quot;`) or `&` 5x (`&amp;`), when UTF-16
-  code-unit limits count emoji as 2-unit surrogate pairs, or when C FFI needs
-  a trailing `\0` and rejects interior NUL bytes.
+  `\0` by 6x (`\u0000`) or `"` by 2x (`\"`), when RFC 4180 CSV quoting wraps
+  fields in `"..."` (+2 bytes) and doubles internal `"` to `""`, when RFC 3986
+  percent-encoding expands non-unreserved bytes 3x (`%XX`, up to 12 bytes per
+  scalar), when XML/HTML escaping expands `"` 6x (`&quot;`) or `&` 5x
+  (`&amp;`), when UTF-16 code-unit limits count emoji as 2-unit surrogate
+  pairs, or when C FFI needs a trailing `\0` and rejects interior NUL bytes.
 - Live network/pipe reads split multi-byte characters across arbitrary chunks
   and require bounded memory, deterministic error offsets, and clean recovery.
 - Untrusted diagnostics can smuggle Trojan Source bidi overrides, terminal
@@ -41,29 +42,36 @@ compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
 | Whole-slice `&[u8]` validation + truncation matching `from_utf8` errors | Manual | Often skips tail validation or allocates | Safe auto-vectorized SIMD tail validator, 0 allocs |
 | Lossless chunking with upfront rejection (`ZeroLimit`, `CharacterTooWide`) | No | Easy to emit partial output before failing | Yes (`chunk_str`, `chunk_utf8`) |
 | Live fragmented streams (`&[u8]` over time) with fixed caller buffer | No | Hard to get split scalars, `flush`, and recovery right | `StreamChunker`, `StreamClamper`, `Utf8StreamValidator`, `ChunkWriter` (`std::io::Write`, `O(buffer)` memory, `u64` offsets, one-time `recover()`) |
-| Suffix reservation only on actual truncation (`"..."`) | No | Classic off-by-suffix bug truncates strings that fit | `clamp_str_for_suffix`, `clamp_str_chars_for_suffix`, `utf16`/`json`/`url`/`xml` `*_for_suffix` |
+| Suffix reservation only on actual truncation (`"..."`) | No | Classic off-by-suffix bug truncates strings that fit | `clamp_str_for_suffix`, `clamp_str_chars_for_suffix`, `preview`/`utf16`/`json`/`csv`/`url`/`xml` `*_for_suffix` |
+| Line- & word-boundary previews (LF/CRLF, Unicode ws) | No | Leaves orphan bare `\r` or cuts mid-word/mid-scalar | `clamp_str_lines`, `clamp_str_max_lines`, `clamp_str_words` (`preview`, 0 allocs) |
 | UTF-16 code-unit budgets (LSP, JS, JVM, Win32, SQL) | No | Splits surrogate pairs or converts to `Vec<u16>` | Single-pass `utf16_len`, `clamp_str_utf16`, `clamp_utf8_utf16` (`utf16`, 0 allocs) |
 | Zero-allocation bounded `core::fmt::Write` (`write!` into `&mut [u8]`) | No | Allocates `String` via `format!` or aborts mid-format | `BoundedWriter::new` / `with_suffix` (`writer`, infallible, scalar-safe backoff) |
+| Streaming encoded `core::fmt::Write` (JSON/URL/XML/C-FFI) | No | Requires intermediate `String` then re-escaping | `BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter` (`stream_encode`, 0 allocs) |
 | RFC 8259 JSON-escaped byte caps (`\0` -> `\u0000`, `"` -> `\"`) | No | Double-pass, allocates, or overflows wire limit | Single-pass `O(max_escaped_bytes)` planner & zero-alloc writers (`json`) |
+| RFC 4180 CSV field byte caps (`"..."` transitions & `""` doubling) | No | Leaves unclosed quotes or splits `""` pairs | Single-pass `O(max_encoded_bytes)` planner & zero-alloc writers (`csv`) |
 | RFC 3986 percent-encoded URL byte caps (`%XX`, 6/9/12 B scalars) | No | Splits `%XX` triplets or multi-byte UTF-8 scalars | Single-pass `O(max_encoded_bytes)` planner & zero-alloc encoders (`url`) |
 | XML/HTML-escaped byte caps (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`) | No | Half-emits entities or double-passes/allocates | Single-pass `O(max_escaped_bytes)` planner & zero-alloc writers (`xml`) |
 | C-FFI fixed buffers (`\0`-fenced or `\0` -> `U+FFFD`) | No | Easy off-by-one or split UTF-8 before `\0` | `write_cstr_prefix`, `write_nul_sanitized` (`cstr`) |
 | Display-control hygiene (Trojan Source bidi, ANSI escapes, bare `\r`) | No | Usually forgotten until an incident | Opt-in zero-alloc detectors (`hygiene`) |
-| Payload-safe `Debug` formatting | Prints full text | Usually leaks payloads via `{:?}` | Metadata-only `Debug` by default |
+| Payload-safe `Debug` formatting | Prints full text | Usually leaks payloads via `{:?}` | Metadata-only `Debug` by default, proven across all public types |
 
 ## What is already built and proven
 
-Strfence is not a slide deck — the core is compact (~6,000 lines of safe Rust
-across ten `no_std` modules, shipping UTF-8 truncation, lossless chunking,
-live streaming with optional `std::io::Write` chunking, UTF-16 code-unit
-budgets, bounded `core::fmt::Write`, JSON/URL/XML escaping, C FFI, and
-display hygiene in `V0.0.003` / Cargo `0.0.3`) and already backed by strict
+Strfence is not a slide deck — the core is compact (~8,500 lines of safe Rust
+across thirteen `no_std` modules, shipping UTF-8 truncation, line- and
+word-boundary previews, lossless chunking, live streaming with optional
+`std::io::Write` chunking, UTF-16 code-unit budgets, bounded and streaming
+encoded `core::fmt::Write`, JSON/CSV/URL/XML escaping and quoting, C FFI, and
+display hygiene in `V0.0.004` / Cargo `0.0.4`) and already backed by strict
 engineering discipline:
 
 - **Zero dependencies, zero `unsafe`, zero heap allocations in core:**
-  Enforced by `#![no_std]`, `#![forbid(unsafe_code)]`, and a custom
-  `GlobalAlloc` test suite (`dev/path-consumer/tests/clamp_allocations.rs`)
-  covering valid and malformed inputs up to 1 MiB.
+  Enforced by `#![no_std]`, `#![forbid(unsafe_code)]`, a custom `GlobalAlloc`
+  test suite (`dev/path-consumer/tests/clamp_allocations.rs`) covering valid
+  and malformed inputs up to 1 MiB, and a zero-dependency deterministic
+  cross-module property & adversarial invariant suite
+  (`tests/property_invariants.rs`) verifying tightness, monotonicity, `Utf8Error`
+  parity, streaming split equivalence, and universal `Debug` secret redaction.
 - **Verified across platforms, bare metal, and WebAssembly:** Cross-platform
   CI runs on Linux (Rust 1.85.0 and latest stable), macOS, and Windows, plus
   bare-metal `riscv64gc-unknown-none-elf` and `wasm32-unknown-unknown` checks,
@@ -93,16 +101,17 @@ Pick a track that matches what you like building:
      `no_std` `core::fmt::Write` bounded writer in `src/writer.rs`.)*
    - *(Shipped in `V0.0.003`: RFC 3986 percent-encoding budgets in `src/url.rs`
      and XML/HTML-escaped byte budgets in `src/xml.rs`.)*
-   - Opt-in line- or whitespace-aware preview helpers layered cleanly on top
-     of scalar-boundary clamping.
-   - Additional quoting planners (e.g., CSV, shell, or YAML) matching the
-     single-pass, zero-allocation design of `src/json.rs`, `src/url.rs`, and
-     `src/xml.rs`.
+   - *(Shipped in `V0.0.004`: line- and word-boundary previews in
+     `src/preview.rs` and RFC 4180 CSV field byte budgets in `src/csv.rs`.)*
+   - Additional quoting planners (e.g., POSIX shell, YAML, or SQL literals)
+     matching the single-pass, zero-allocation design of `src/json.rs`,
+     `src/csv.rs`, `src/url.rs`, and `src/xml.rs`.
 
 2. **Streaming and ecosystem adapters** *(backend, CLI, and observability)*
    - *(Shipped in `V0.0.003`: `std::io::Write` chunking adapter
      `stream::ChunkWriter` behind the `std` feature.)*
-   - Streaming JSON/URL/XML/C-FFI writers for `no_std` sinks.
+   - *(Shipped in `V0.0.004`: streaming JSON/URL/XML/C-FFI `core::fmt::Write`
+     writers in `src/stream_encode.rs` for `no_std` fixed buffers.)*
    - Lightweight integration examples or companion crates for `tracing`/logging
      fields, editor/LSP diagnostic previews, or CI step summaries.
 
@@ -115,9 +124,12 @@ Pick a track that matches what you like building:
      `dev/benchmark_strfence.py` and `examples/chunk_bench.rs`.
 
 4. **Fuzzing and formal verification** *(security & correctness)*
+   - *(Shipped in `V0.0.004`: zero-dependency deterministic cross-module
+     property and adversarial invariant test suite in
+     `tests/property_invariants.rs`.)*
    - Adding `cargo-fuzz` / libFuzzer targets or Kani/Miri verification
      harnesses for the SIMD validator, `StreamChunker` / `StreamClamper` state
-     machines, and JSON/C-FFI budget invariants.
+     machines, and wire-budget planners.
 
 5. **Public launch and v0.2 readiness** *(API design, docs & release)*
    - Reviewing public API ergonomics, error types, and docs before stabilizing

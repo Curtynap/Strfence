@@ -68,10 +68,35 @@ whole-input validation.
 - `clamp_str_for_suffix` and `clamp_utf8_for_suffix` reserve `suffix_bytes` only
   when truncation occurs; and `clamp_str_chars` / `clamp_str_chars_for_suffix`
   bound Unicode scalar count in a single pass.
+- For human-readable line- and word-boundary previews, `strfence::preview`
+  provides single-pass `O(max_bytes)` LF/CRLF whole-line clamping
+  (`clamp_str_lines`, `clamp_str_lines_for_suffix`, `clamp_utf8_lines`,
+  `clamp_utf8_lines_for_suffix`) that backs up before `\r` when a cap lands
+  between `\r` and `\n` (preventing orphan bare `\r`), combined line-count and
+  byte-count capping (`clamp_str_max_lines`, `clamp_utf8_max_lines`), and
+  Unicode-whitespace word-boundary clamping (`clamp_str_words`,
+  `clamp_str_words_for_suffix`, `clamp_utf8_words`,
+  `clamp_utf8_words_for_suffix`) with clean `floor_char_boundary` fallback for
+  oversized tokens. All `clamp_utf8_*` entrypoints validate the full slice via
+  `clamp_utf8(input, max_bytes.saturating_add(4))` so the lookahead scalar
+  after `max_bytes` is directly inspectable while reusing Strfence's SIMD tail
+  validator and matching `core::str::from_utf8` errors verbatim.
 - For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
   escaped output directly into `core::fmt::Write` or `&mut [u8]`.
+- For RFC 4180 CSV field budgets, `strfence::csv` provides quoting detection
+  (`needs_csv_quoting`), saturating encoded-length measurement
+  (`csv_field_len`), single-pass `O(max_encoded_bytes)` clamping
+  (`clamp_str_csv_field`, `clamp_str_csv_field_for_suffix`,
+  `clamp_utf8_csv_field`, `clamp_utf8_csv_field_for_suffix`), and
+  zero-allocation writers (`write_csv_field`, `write_csv_field_into`). Fields
+  containing `,`, `"`, `\r`, or `\n` transition to surrounding `"..."` quotes
+  (+2 bytes) and double each internal `"` to `""`; if a trigger character would
+  push the field past `max_encoded_bytes`, clamping stops before the trigger
+  and keeps the prefix unquoted. Because `encoded_len >= raw_len`, raw-byte
+  entrypoints delegate to `clamp_utf8(input, max_encoded_bytes)` for SIMD tail
+  validation and exact `Utf8Error` parity.
 - For RFC 3986 percent-encoded URL budgets, `strfence::url` provides saturating
   64-byte-chunked measurement (`percent_encoded_len`), single-pass
   `O(max_encoded_bytes)` clamping (`clamp_str_percent_encoded`,
@@ -117,6 +142,16 @@ whole-input validation.
   tracking saturating `original_len()` across all calls, backing off buffered
   UTF-8 on scalar boundaries when a truncation suffix is configured and output
   overflows, and finalizing a borrowed `BoundedWriteResult<'buf>` with
+  metadata-only `Debug`.
+- For zero-allocation streaming encoded and C-FFI formatting directly into
+  caller-owned buffers, `strfence::stream_encode` provides four infallible
+  `core::fmt::Write` adapters — `BoundedJsonWriter`, `BoundedUrlWriter`,
+  `BoundedXmlWriter`, and `BoundedCStrWriter` (`until_nul` and
+  `nul_sanitized` policies) — that enforce UTF-8 scalar boundaries and wire/FFI
+  escape atomicity incrementally across arbitrary `write_str` calls, treat
+  empty writes at exact capacity as no-ops, track saturating `original_len()`,
+  guarantee trailing `\0` termination on non-empty C-FFI buffers, match
+  single-shot `json`/`url`/`xml`/`cstr` writers byte-for-byte, and emit
   metadata-only `Debug`.
 
 ## Live streams
@@ -370,8 +405,12 @@ and Windows (`stable`) with pinned Python `3.14`:
   path) across every matrix entry. Both Linux jobs also build for
   `riscv64gc-unknown-none-elf` and `wasm32-unknown-unknown` without default
   features.
-- **Core and example tests:** runs debug and `--release` unit, integration,
-  doctest, `diagnostic_preview`, `strfence_bench`, and `dev/path-consumer`
+- **Core, property, and example tests:** runs debug and `--release` unit,
+  integration (including the zero-dependency deterministic cross-module
+  property and adversarial invariant suite in `tests/property_invariants.rs`
+  covering tightness, monotonicity, `Utf8Error` parity, streaming split
+  equivalence, and universal `Debug` secret redaction), doctest,
+  `diagnostic_preview`, `strfence_bench`, and `dev/path-consumer`
   zero-allocation suites across every matrix entry.
 - **`diagnostic_preview` smoke check:** builds the example in a temporary
   directory and verifies `-h`/`--help`, single-shot UTF-8 boundary truncation
@@ -390,10 +429,11 @@ and Windows (`stable`) with pinned Python `3.14`:
   output directories across Linux, macOS, and Windows and asserts byte-for-byte
   equality of the complete output trees.
 - **Packaged `.crate` verification (on MSRV `1.85.0`):** runs
-  `cargo +1.85.0 package --offline`, checks required packaged files (including
-  `CHANGELOG.md` and `examples/diagnostic_preview.rs`), confirms repo-only
-  paths (`dev/`, `docs/showcase.md`, `examples/strfence_bench.rs`) are
-  excluded, verifies zero broken relative links in packaged Markdown, confirms
+  `cargo +1.85.0 package --offline`, checks all 39 required packaged files
+  (including `CHANGELOG.md`, `tests/property_invariants.rs`, and
+  `examples/diagnostic_preview.rs`), confirms repo-only paths (`dev/`,
+  `docs/showcase.md`, `examples/strfence_bench.rs`) are excluded, verifies zero
+  broken relative links in packaged Markdown, confirms
   `dev/cargo_compatibility.py` reports `status="manifest"`, and runs both debug
   and `--release` tests on the extracted crate.
 
