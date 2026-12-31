@@ -1,5 +1,58 @@
 # Changelog
 
+## V0.0.003 · 2026-12-31
+
+Third official private GitHub release. The Cargo package version is `0.0.3`.
+Registry publishing remains disabled.
+
+### New modules (`no_std`, zero-allocation, `#![forbid(unsafe_code)]`)
+
+- **`url`:** Single-pass RFC 3986 §2.3 percent-encoding measurement
+  (`percent_encoded_len`), byte-budget clamping (`clamp_str_percent_encoded`,
+  `clamp_str_percent_encoded_for_suffix`, `clamp_utf8_percent_encoded`,
+  `clamp_utf8_percent_encoded_for_suffix`, `UrlClampResult`), and
+  zero-allocation encoders (`write_percent_encoded`,
+  `write_percent_encoded_into`, `UrlWriteResult`). Preserves unreserved ASCII
+  (`A-Za-z0-9-._~`) verbatim and emits uppercase `%XX` for all other bytes
+  without splitting `%XX` triplets or multi-byte UTF-8 scalars (6/9/12 encoded
+  bytes), reserves suffix bytes only on truncation, and reuses the SIMD tail
+  validator for full-slice `&[u8]` validation with exact `core::str::from_utf8`
+  error parity.
+- **`xml`:** Single-pass XML 1.0 and HTML4/HTML5 5-entity escaping measurement
+  (`xml_escaped_len`), byte-budget clamping (`clamp_str_xml_escaped`,
+  `clamp_str_xml_escaped_for_suffix`, `clamp_utf8_xml_escaped`,
+  `clamp_utf8_xml_escaped_for_suffix`, `XmlClampResult`), and zero-allocation
+  writers (`write_xml_escaped`, `write_xml_escaped_into`, `XmlWriteResult`).
+  Escapes `&` (`&amp;`), `<` (`&lt;`), `>` (`&gt;`), `"` (`&quot;`), and `'`
+  (`&#39;`) without ever half-emitting an entity reference or splitting a
+  Unicode scalar, reserves suffix bytes only on truncation, and reuses the SIMD
+  tail validator for full-slice `&[u8]` validation with exact `Utf8Error`
+  parity.
+
+### Streaming `std::io::Write` adapter (`features = ["std"]`)
+
+- **`stream::ChunkWriter`:** Caller-buffered `std::io::Write` adapter over
+  `StreamChunker` (`new`, `max_bytes`, `sink`, `sink_mut`, `into_inner`,
+  `finish`, `recover`) backed by internal `no_std` fallible push/flush/finish
+  helpers. Preserves split multi-byte scalars across arbitrary writes and
+  `flush()`, rejects incomplete trailing scalars on `finish()` with one-time
+  `recover()`, halts immediately and latches sink `io::Error` fail-closed
+  (overriding `write_all` and remapping `Interrupted` to `Other` so `io::copy`
+  and `write_all` never loop or duplicate chunks), and uses metadata-only
+  `Debug`.
+
+### Verification and documentation
+
+- Add `wasm32-unknown-unknown` `--no-default-features --release` target
+  checks alongside `riscv64gc-unknown-none-elf` on Linux CI (Rust 1.85.0 and
+  stable).
+- Add zero-allocation `GlobalAlloc` tests for `url` and `xml` (valid and
+  malformed inputs including 1 MiB tails) in
+  `dev/path-consumer/tests/clamp_allocations.rs`, expand `.crate` archive
+  verification to all 32 expected files, and update `README.md`, crate docs,
+  `docs/pitch.md`, `docs/architecture.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+  and `dev/README.md`.
+
 ## V0.0.002 · 2026-12-31
 
 Second official private GitHub release. The Cargo package version is `0.0.2`.
@@ -39,8 +92,8 @@ Registry publishing remains disabled.
 ## Version ordering
 
 `v0.1.0` marks an older development snapshot. It was never an official
-GitHub release. Git version sorting puts it ahead of `V0.0.001` and
-`V0.0.002`, so pin the exact release tag. Future public versions should sort
+GitHub release. Git version sorting puts it ahead of `V0.0.001`, `V0.0.002`,
+and `V0.0.003`, so pin the exact release tag. Future public versions should sort
 above all existing tags. None of these tags will move.
 
 ## V0.0.001 · 2026-12-19

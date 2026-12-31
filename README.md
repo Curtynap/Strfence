@@ -2,7 +2,7 @@
 
 **Safe, zero-allocation UTF-8 and UTF-16 text budgets for Rust — truncate to
 a preview, split into lossless chunks, or format directly via `core::fmt::Write`
-across strings, raw bytes, live streams, JSON, and C FFI.**
+across strings, raw bytes, live streams, JSON, URL, XML/HTML, and C FFI.**
 
 Logs, database columns, wire frames, LSP/JS/Win32 UTF-16 limits, C buffers,
 and API payloads enforce hard size limits. Naive byte slicing panics on
@@ -41,7 +41,9 @@ demand much more:
   `stream::StreamClamper`, and `stream::Utf8StreamValidator` process arbitrary
   read sizes inside a caller-supplied stack buffer with `O(buffer)` memory,
   explicit `flush()`, `u64` error offsets, fail-closed latching, and one-time
-  `recover()` of valid undelivered text after malformed input.
+  `recover()` of valid undelivered text after malformed input; behind
+  `features = ["std"]`, `stream::ChunkWriter` wraps `StreamChunker` as a
+  fail-closed `std::io::Write` sink for `io::copy` and `write!`.
 - **Lossless framing with upfront rejection:** `chunk_str` and `chunk_utf8`
   reject zero limits and oversized scalars (`CharacterTooWide`) before
   emitting the first chunk, so downstream receivers never see a half-sent
@@ -52,12 +54,18 @@ demand much more:
   allocations.
 - **Budgets where escaping, UTF-16 units, or NUL bytes break raw clamping:**
   `json` enforces RFC 8259 JSON-escaped byte caps (where `\0` expands 6x to
-  `\u0000` and `"` expands 2x) in one `O(max_escaped_bytes)` pass; `utf16`
-  measures and clamps to UTF-16 code-unit limits (LSP, JavaScript, JVM,
-  Win32, SQL) without splitting UTF-8 scalars or UTF-16 surrogate pairs;
-  `cstr` writes NUL-fenced or `\0`-to-U+FFFD sanitized C-FFI buffers; suffix
-  helpers (`clamp_str_for_suffix`, `clamp_str_chars_for_suffix`,
-  `utf16::clamp_str_utf16_for_suffix`) reserve marker room only when
+  `\u0000` and `"` expands 2x) in one `O(max_escaped_bytes)` pass; `url`
+  enforces RFC 3986 percent-encoded byte caps (leaving `A-Za-z0-9-._~`
+  verbatim and encoding all other bytes as uppercase `%XX`, expanding
+  2/3/4-byte UTF-8 scalars to 6/9/12 bytes without splitting); `xml` enforces
+  XML 1.0 and HTML4/HTML5 5-entity escaped byte caps (`&amp;`, `&lt;`, `&gt;`,
+  `&quot;`, `&#39;`) without half-emitting entities; `utf16` measures and
+  clamps to UTF-16 code-unit limits (LSP, JavaScript, JVM, Win32, SQL) without
+  splitting UTF-8 scalars or UTF-16 surrogate pairs; `cstr` writes NUL-fenced
+  or `\0`-to-U+FFFD sanitized C-FFI buffers; suffix helpers
+  (`clamp_str_for_suffix`, `clamp_str_chars_for_suffix`,
+  `utf16::clamp_str_utf16_for_suffix`, `url::clamp_str_percent_encoded_for_suffix`,
+  `xml::clamp_str_xml_escaped_for_suffix`) reserve marker room only when
   truncation actually occurs.
 - **Zero-allocation bounded `core::fmt::Write`:** `writer::BoundedWriter`
   formats via `write!` / `writeln!` / `format_args!` directly into a
@@ -71,8 +79,8 @@ demand much more:
   of dumping payload text into logs.
 - **Embedded and strict supply-chain ready:** Zero third-party dependencies,
   `#![no_std]`, `#![forbid(unsafe_code)]`, Rust 1.85+ (edition 2024), verified
-  on bare-metal `riscv64gc-unknown-none-elf`, and enforced by a custom
-  `GlobalAlloc` zero-allocation test suite.
+  on bare-metal `riscv64gc-unknown-none-elf` and `wasm32-unknown-unknown`, and
+  enforced by a custom `GlobalAlloc` zero-allocation test suite.
 
 ## Choose an API
 
@@ -88,7 +96,7 @@ Complete inputs return borrowed text. Each chunk is the longest nonempty
 slice that fits. Boundaries preserve Unicode scalar values; a word, an emoji
 sequence, or a letter with combining marks can span chunks.
 
-### Wire budgets, UTF-16, formatting, FFI, hygiene, and `std` readers
+### Wire budgets, UTF-16, formatting, FFI, hygiene, and `std` adapters
 
 | Need | API |
 | --- | --- |
@@ -97,13 +105,15 @@ sequence, or a letter with combining marks can span chunks.
 | UTF-16 code-unit limits (LSP, JS, JVM, Win32, SQL) | `utf16::utf16_len`, `utf16::clamp_str_utf16`, `utf16::clamp_utf8_utf16_for_suffix` |
 | Bounded `core::fmt::Write` into a stack buffer | `writer::BoundedWriter::new`, `writer::BoundedWriter::with_suffix` |
 | RFC 8259 JSON-escaped byte cap | `json::clamp_str_json_escaped`, `json::write_json_escaped_into` |
+| RFC 3986 percent-encoded byte cap | `url::clamp_str_percent_encoded`, `url::write_percent_encoded_into` |
+| XML/HTML-escaped byte cap | `xml::clamp_str_xml_escaped`, `xml::write_xml_escaped_into` |
 | C-FFI fixed buffer (`\0`-fenced or `\0` -> `U+FFFD`) | `cstr::write_cstr_prefix`, `cstr::write_nul_sanitized` |
 | Detect bidi, ANSI escape, or bare-`\r` spoofing | `hygiene::contains_bidi_control`, `hygiene::contains_unsafe_display_control`, `hygiene::contains_bare_cr` |
-| `std::io::Read` adapters (`features = ["std"]`) | `stream::clamp_reader`, `stream::read_utf8_stream` |
+| `std::io::Write` / `Read` adapters (`features = ["std"]`) | `stream::ChunkWriter`, `stream::clamp_reader`, `stream::read_utf8_stream` |
 
 ```rust
 use core::fmt::Write as _;
-use strfence::{clamp_str_for_suffix, cstr, hygiene, json, utf16, writer::BoundedWriter};
+use strfence::{clamp_str_for_suffix, cstr, hygiene, json, url, utf16, writer::BoundedWriter, xml};
 
 // Reserve 3 bytes for "..." only when the input actually exceeds 7 bytes.
 let cut = clamp_str_for_suffix("café world", 7, 3);
@@ -127,6 +137,16 @@ assert_eq!(formatted.dropped_bytes(), 8);
 let escaped = json::clamp_str_json_escaped("a\0b", 6);
 assert_eq!(escaped.text(), "a");
 assert_eq!(escaped.escaped_len(), 1);
+
+// RFC 3986 percent-encoding expands 'é' to "%C3%A9" (6 bytes), so a 6-byte cap keeps "a".
+let url_cut = url::clamp_str_percent_encoded("aé", 6);
+assert_eq!(url_cut.text(), "a");
+assert_eq!(url_cut.encoded_len(), 1);
+
+// XML/HTML escaping expands '&' to "&amp;" (5 bytes), never half-emitting an entity.
+let xml_cut = xml::clamp_str_xml_escaped("a&b", 5);
+assert_eq!(xml_cut.text(), "a");
+assert_eq!(xml_cut.escaped_len(), 1);
 
 // Five-byte C buffer leaves 4 bytes for UTF-8 payload plus the trailing '\0'.
 let mut cbuf = [0_u8; 5];
@@ -189,7 +209,10 @@ assert_eq!(output, ["caf", "é!"]);
 Only this example's collector allocates. Process each callback directly
 to keep memory bounded by the buffer and fixed bookkeeping. Call
 `flush(callback)` for early delivery of complete text. Any partial character
-waits for the next read. Call `finish(callback)` at end of input.
+waits for the next read. Call `finish(callback)` at end of input. With
+`features = ["std"]`, `stream::ChunkWriter` exposes `StreamChunker` as a
+`std::io::Write` sink for `io::copy` and `write!`, stopping immediately and
+latching errors if the downstream callback fails.
 
 Malformed UTF-8 stops the stream immediately. An incomplete final character
 fails at `finish`. The error reports an absolute byte offset. Previously
@@ -218,13 +241,13 @@ four-stage deterministic offline showcase described in `docs/showcase.md`.
 
 Strfence requires Rust 1.85 or later. Registry publishing is disabled.
 Use the exact tag below for the current official private release (Cargo
-`0.0.2`). The older `v0.1.0` tag is historical and sorts ahead of `V0.0.001`
-and `V0.0.002`. While the repository is private, configure Git credentials
-for your account.
+`0.0.3`). The older `v0.1.0` tag is historical and sorts ahead of `V0.0.001`,
+`V0.0.002`, and `V0.0.003`. While the repository is private, configure Git
+credentials for your account.
 
 ```toml
 [dependencies]
-strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.002" }
+strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.003" }
 ```
 
 To test unreleased changes locally, clone the repository into a directory
@@ -251,19 +274,21 @@ strfence = { path = "../Strfence" }
 ## Project status and collaborating
 
 Strfence is currently in private pre-launch while finalizing release and
-reporting routes (`docs/launch.md`). The core library is small (~4,500 lines
-across eight `no_std` modules), thoroughly tested, and already verified across
-Linux, macOS, Windows, Rust 1.85, latest stable Rust, and bare-metal RISC-V.
+reporting routes (`docs/launch.md`). The core library is compact (~6,000 lines
+across ten `no_std` modules), thoroughly tested, and already verified across
+Linux, macOS, Windows, Rust 1.85, latest stable Rust, bare-metal RISC-V, and
+WebAssembly (`wasm32-unknown-unknown`).
 
 Developers interested in helping push Strfence toward public launch and v0.2
 can plug into clear, self-contained tracks (details in `docs/pitch.md` and
 `CONTRIBUTING.md`):
 
-- **Additional encoding and wire budgets:** Percent/URL-encoded and
-  XML/HTML-escaped byte-budget planners matching the single-pass `json` and
-  `utf16` designs, plus opt-in line- or whitespace-aware preview helpers.
-- **Streaming and ecosystem integrations:** Streaming JSON/C-FFI writers,
-  optional `std::io::Write` chunkers, and lightweight integrations for logging
+- **Additional encoding and wire budgets:** Opt-in line- or whitespace-aware
+  preview helpers layered cleanly on top of scalar-boundary clamping, plus
+  CSV/shell/YAML quoting planners matching the single-pass `json`, `url`,
+  `xml`, and `utf16` designs.
+- **Streaming and ecosystem integrations:** Streaming JSON/URL/XML/C-FFI
+  writers for `no_std` sinks, and lightweight integrations for logging
   (`tracing`) and editor/CI diagnostic pipelines.
 - **Safe SIMD and cross-arch tuning:** Benchmarking and improving safe
   auto-vectorized validation and streaming across x86_64, ARM64, WASM, and
