@@ -24,9 +24,10 @@ use strfence::csv::{
     csv_field_len, needs_csv_quoting, write_csv_field_into,
 };
 use strfence::hygiene::{
-    contains_bare_cr, contains_bidi_control, contains_line_separator_control,
-    contains_unsafe_display_control, first_bare_cr, first_bidi_control,
-    first_line_separator_control, first_unsafe_display_control,
+    BIDI_CONTROLS, LINE_SEPARATOR_CONTROLS, contains_bare_cr, contains_bidi_control,
+    contains_line_separator_control, contains_unsafe_display_control, first_bare_cr,
+    first_bidi_control, first_line_separator_control, first_unsafe_display_control,
+    is_bidi_control, is_line_separator_control, is_unsafe_display_control,
 };
 use strfence::json::{
     EscapedClampResult, EscapedWriteResult, clamp_utf8_json_escaped,
@@ -3992,6 +3993,34 @@ pub unsafe extern "C" fn strfence_bounded_writer_init(
     })
 }
 
+/// Returns the total byte capacity of `writer`: the `dst_len` passed to
+/// `strfence_bounded_writer_init`. The truncation suffix is not reserved up front; it is
+/// carved out of this capacity only once output overflows, so there is no separate payload
+/// capacity to report.
+///
+/// # Safety
+///
+/// `writer` must point to an initialized writer; `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_bounded_writer_capacity(
+    writer: *const StrfenceBoundedWriter,
+    out: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_in_place_storage(writer.cast_mut()) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized writer.
+        match unsafe { write_out(out, (*writer).inner.capacity()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
 /// Validates `input` as UTF-8 completely, then writes it into the bounded `writer`.
 ///
 /// # Safety
@@ -4293,6 +4322,160 @@ pub unsafe extern "C" fn strfence_hygiene_first_bare_cr(
             },
         )
     }
+}
+
+/// Converts a code point received from C into a Unicode scalar value. Rust `char` is exactly
+/// the set of scalar values, so only surrogates (`0xD800..=0xDFFF`) and values above
+/// `U+10FFFF` are rejected; such inputs are never classified as "not a control".
+fn scalar(codepoint: u32) -> Result<char, StrfenceStatus> {
+    core::char::from_u32(codepoint).ok_or(StrfenceStatus::InvalidArgument)
+}
+
+/// Classifies one code point with `predicate` and writes the result to `out`.
+///
+/// # Safety
+///
+/// `out` must be non-null and aligned; the caller guarantees valid writable storage.
+unsafe fn run_scalar_query(
+    codepoint: u32,
+    out: *mut bool,
+    predicate: fn(char) -> bool,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_out_ptr(out) {
+            return s;
+        }
+        let ch = match scalar(codepoint) {
+            Ok(ch) => ch,
+            Err(s) => return s,
+        };
+        // SAFETY: `out` checked above; caller guarantees valid writable storage.
+        match unsafe { write_out(out, predicate(ch)) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Copies up to `cap` entries of `table` to `out` as code points and writes the full table
+/// length to `out_len`. `out` is only dereferenced when `cap > 0`.
+///
+/// # Safety
+///
+/// `out` must be writable for `cap` code points when `cap > 0`; `out_len` must be non-null,
+/// aligned, and writable.
+unsafe fn run_scalar_table_query(
+    table: &[char],
+    out: *mut u32,
+    cap: usize,
+    out_len: *mut usize,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_out_ptr(out_len) {
+            return s;
+        }
+        if cap > 0 {
+            if out.is_null() {
+                return StrfenceStatus::NullPointer;
+            }
+            if !out.is_aligned() {
+                return StrfenceStatus::InvalidArgument;
+            }
+            // `cap` only limits the copy: at most `table.len()` entries are ever written, so
+            // the destination range cannot overflow.
+            for (index, ch) in table.iter().enumerate().take(cap) {
+                // SAFETY: `out` is non-null and aligned for `cap` code points and `index < cap`.
+                unsafe { out.add(index).write(u32::from(*ch)) };
+            }
+        }
+        // SAFETY: `out_len` checked above; caller guarantees valid writable storage.
+        match unsafe { write_out(out_len, table.len()) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
+        }
+    })
+}
+
+/// Classifies one code point without encoding it: writes `true` to `out` when `codepoint` is
+/// one of the 12 Unicode bidirectional controls (`strfence::hygiene::is_bidi_control`).
+/// Returns `STRFENCE_STATUS_INVALID_ARGUMENT` for a code point that is not a Unicode scalar
+/// value (`0xD800..=0xDFFF` or above `0x10FFFF`) instead of reporting `false`.
+///
+/// # Safety
+///
+/// `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_hygiene_is_bidi_control(
+    codepoint: u32,
+    out: *mut bool,
+) -> StrfenceStatus {
+    unsafe { run_scalar_query(codepoint, out, is_bidi_control) }
+}
+
+/// Classifies one code point without encoding it: writes `true` to `out` when `codepoint` is
+/// an unsafe display control (`strfence::hygiene::is_unsafe_display_control`: C0/C1 controls
+/// other than `\t`, `\n`, `\r`, ASCII DEL, or any bidirectional control). Returns
+/// `STRFENCE_STATUS_INVALID_ARGUMENT` for a non-scalar code point instead of `false`.
+///
+/// # Safety
+///
+/// `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_hygiene_is_unsafe_display_control(
+    codepoint: u32,
+    out: *mut bool,
+) -> StrfenceStatus {
+    unsafe { run_scalar_query(codepoint, out, is_unsafe_display_control) }
+}
+
+/// Classifies one code point without encoding it: writes `true` to `out` when `codepoint` is
+/// `U+2028` or `U+2029` (`strfence::hygiene::is_line_separator_control`). Returns
+/// `STRFENCE_STATUS_INVALID_ARGUMENT` for a non-scalar code point instead of `false`.
+///
+/// # Safety
+///
+/// `out` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_hygiene_is_line_separator_control(
+    codepoint: u32,
+    out: *mut bool,
+) -> StrfenceStatus {
+    unsafe { run_scalar_query(codepoint, out, is_line_separator_control) }
+}
+
+/// Writes the code points of `strfence::hygiene::BIDI_CONTROLS` (12 entries) to `out`, at
+/// most `cap` of them, and the full table length to `out_len`. `out` may be null only when
+/// `cap == 0`, which turns the call into a length query. Performs no heap allocation.
+///
+/// # Safety
+///
+/// `out` must be non-null, aligned, and writable for `cap` code points when `cap > 0`;
+/// `out_len` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_hygiene_bidi_controls(
+    out: *mut u32,
+    cap: usize,
+    out_len: *mut usize,
+) -> StrfenceStatus {
+    unsafe { run_scalar_table_query(&BIDI_CONTROLS, out, cap, out_len) }
+}
+
+/// Writes the code points of `strfence::hygiene::LINE_SEPARATOR_CONTROLS` (`U+2028`,
+/// `U+2029`) to `out`, at most `cap` of them, and the full table length to `out_len`. `out`
+/// may be null only when `cap == 0`, which turns the call into a length query. Performs no
+/// heap allocation.
+///
+/// # Safety
+///
+/// `out` must be non-null, aligned, and writable for `cap` code points when `cap > 0`;
+/// `out_len` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_hygiene_line_separator_controls(
+    out: *mut u32,
+    cap: usize,
+    out_len: *mut usize,
+) -> StrfenceStatus {
+    unsafe { run_scalar_table_query(&LINE_SEPARATOR_CONTROLS, out, cap, out_len) }
 }
 
 #[cfg(test)]

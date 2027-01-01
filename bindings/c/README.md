@@ -6,7 +6,14 @@ strict UTF-8 truncation, suffix-reserved and scalar-count clamping,
 validation/clamping/chunking, bounded and encoded `Write` adapters
 (`BoundedWriter`, JSON, URL, XML, NUL-fenced C strings), line/word previews,
 UTF-16 code-unit budgets, RFC 8259 JSON / RFC 4180 CSV / RFC 3986 URL /
-XML/HTML budgets, C-FFI NUL handling, and display hygiene inspection.
+XML/HTML budgets, C-FFI NUL handling, and display hygiene inspection
+(whole-string scans; the per-scalar `strfence_hygiene_is_bidi_control`,
+`strfence_hygiene_is_unsafe_display_control`, and
+`strfence_hygiene_is_line_separator_control` predicates, which classify one
+code point without a scratch buffer and return
+`STRFENCE_STATUS_INVALID_ARGUMENT` for `0xD800..=0xDFFF` and values above
+`0x10FFFF`; and the `strfence_hygiene_bidi_controls` and
+`strfence_hygiene_line_separator_controls` table getters).
 
 ## Building
 

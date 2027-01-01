@@ -292,8 +292,13 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   `StrfenceStreamClamper`, `StrfenceStreamChunker`), incremental encoded
   writers (`StrfenceJsonWriter`, `StrfenceUrlWriter`, `StrfenceXmlWriter`,
   `StrfenceCStrWriter`, `StrfenceBoundedWriter`), `preview`, `utf16`, `json`,
-  `csv`, `url`, `xml`, `cstr`, and `hygiene`. Every streaming handle and
-  writer can be built directly in caller-provided storage with the
+  `csv`, `url`, `xml`, `cstr`, and `hygiene` (whole-string scans plus the
+  per-scalar `strfence_hygiene_is_bidi_control`,
+  `strfence_hygiene_is_unsafe_display_control`, and
+  `strfence_hygiene_is_line_separator_control` predicates and the
+  `strfence_hygiene_bidi_controls`/`_line_separator_controls` tables, the
+  same per-scalar surface the Python binding exposes). Every streaming handle
+  and writer can be built directly in caller-provided storage with the
   `strfence_*_init` functions and `STRFENCE_*_STORAGE` macros, so `no_std`
   and embedded consumers never need the heap-allocating `*_new`/`*_free`
   pairs. Enforces strict non-null pointer and `PTRDIFF_MAX` length checks,

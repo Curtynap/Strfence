@@ -1241,6 +1241,149 @@ fn preview_utf16_wire_cstr_and_hygiene_modules() {
     );
     assert_eq!(m.byte_offset, 2);
     assert_eq!(m.codepoint, u32::from('\r'));
+
+    // Per-scalar hygiene predicates and control tables (core parity). `found` is primed with
+    // the opposite of the expected answer so a stale value can never satisfy an assertion.
+    let bidi_controls = [
+        0x061C_u32, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068,
+        0x2069,
+    ];
+    let separator_controls = [0x2028_u32, 0x2029];
+    let predicates: [unsafe extern "C" fn(u32, *mut bool) -> StrfenceStatus; 3] = [
+        strfence_hygiene_is_bidi_control,
+        strfence_hygiene_is_unsafe_display_control,
+        strfence_hygiene_is_line_separator_control,
+    ];
+    let (is_bidi, is_unsafe, is_separator) = (predicates[0], predicates[1], predicates[2]);
+    // Every bidi control is also an unsafe display control and never a line separator.
+    for cp in bidi_controls {
+        for (pred, expected) in [(is_bidi, true), (is_unsafe, true), (is_separator, false)] {
+            found = !expected;
+            assert_eq!(unsafe { pred(cp, &mut found) }, StrfenceStatus::Ok);
+            assert_eq!(found, expected, "code point {cp:#06x}");
+        }
+    }
+    // U+2028/U+2029 are line separators that plain display treats as safe.
+    for cp in separator_controls {
+        for (pred, expected) in [(is_bidi, false), (is_unsafe, false), (is_separator, true)] {
+            found = !expected;
+            assert_eq!(unsafe { pred(cp, &mut found) }, StrfenceStatus::Ok);
+            assert_eq!(found, expected, "code point {cp:#06x}");
+        }
+    }
+    // 'a', '\n' and '\r' are neither bidi nor separator controls; '\t', '\n' and '\r' are
+    // safe to display while ESC and DEL are not.
+    for cp in [u32::from('a'), u32::from('\n'), u32::from('\r')] {
+        for pred in [is_bidi, is_separator] {
+            found = true;
+            assert_eq!(unsafe { pred(cp, &mut found) }, StrfenceStatus::Ok);
+            assert!(!found, "code point {cp:#06x}");
+        }
+    }
+    for cp in [u32::from('\t'), u32::from('\n'), u32::from('\r')] {
+        found = true;
+        assert_eq!(unsafe { is_unsafe(cp, &mut found) }, StrfenceStatus::Ok);
+        assert!(!found, "code point {cp:#06x}");
+    }
+    for cp in [0x1B_u32, 0x7F, 0x85] {
+        found = false;
+        assert_eq!(unsafe { is_unsafe(cp, &mut found) }, StrfenceStatus::Ok);
+        assert!(found, "code point {cp:#06x}");
+        found = true;
+        assert_eq!(unsafe { is_bidi(cp, &mut found) }, StrfenceStatus::Ok);
+        assert!(!found, "code point {cp:#06x}");
+    }
+    // Non-scalars are rejected fail-closed instead of being reported as "not a control".
+    for cp in [0xD800_u32, 0xDFFF, 0x110000] {
+        for pred in predicates {
+            found = true;
+            assert_eq!(
+                unsafe { pred(cp, &mut found) },
+                StrfenceStatus::InvalidArgument
+            );
+            assert!(found, "code point {cp:#x} must leave `out` untouched");
+        }
+    }
+    for pred in predicates {
+        assert_eq!(
+            unsafe { pred(0x202E, ptr::null_mut()) },
+            StrfenceStatus::NullPointer
+        );
+    }
+    // The highest scalar value is still classified, not rejected.
+    found = true;
+    assert_eq!(unsafe { is_bidi(0x10FFFF, &mut found) }, StrfenceStatus::Ok);
+    assert!(!found);
+
+    // Table getters: the exact code points, a length query, a truncated copy, and the
+    // pointer contract.
+    let mut table = [0xFFFF_FFFF_u32; 12];
+    let mut len = 0_usize;
+    assert_eq!(
+        unsafe { strfence_hygiene_bidi_controls(table.as_mut_ptr(), table.len(), &mut len) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(len, 12);
+    assert_eq!(table, bidi_controls);
+    let mut seps = [0xFFFF_FFFF_u32; 2];
+    assert_eq!(
+        unsafe {
+            strfence_hygiene_line_separator_controls(seps.as_mut_ptr(), seps.len(), &mut len)
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(len, 2);
+    assert_eq!(seps, separator_controls);
+    // `cap == 0` with a NULL `out` is a pure length query and writes nothing.
+    assert_eq!(
+        unsafe { strfence_hygiene_bidi_controls(ptr::null_mut(), 0, &mut len) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(len, 12);
+    assert_eq!(table, bidi_controls);
+    assert_eq!(
+        unsafe { strfence_hygiene_line_separator_controls(ptr::null_mut(), 0, &mut len) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(len, 2);
+    let mut head = [0xFFFF_FFFF_u32; 4];
+    assert_eq!(
+        unsafe { strfence_hygiene_bidi_controls(head.as_mut_ptr(), head.len(), &mut len) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(len, 12);
+    assert_eq!(head, bidi_controls[..4]);
+    // A `cap` above the table length writes the whole table and still reports the table length.
+    let mut roomy = [0xFFFF_FFFF_u32; 16];
+    assert_eq!(
+        unsafe {
+            strfence_hygiene_line_separator_controls(roomy.as_mut_ptr(), roomy.len(), &mut len)
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(len, 2);
+    assert_eq!(&roomy[..2], &separator_controls);
+    assert_eq!(&roomy[2..], &[0xFFFF_FFFF_u32; 14]);
+    assert_eq!(
+        unsafe { strfence_hygiene_bidi_controls(ptr::null_mut(), 4, &mut len) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_hygiene_line_separator_controls(ptr::null_mut(), 1, &mut len) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_hygiene_bidi_controls(table.as_mut_ptr(), 12, ptr::null_mut()) },
+        StrfenceStatus::NullPointer
+    );
+    // A misaligned `out` is rejected before anything is written.
+    let mut raw = [0_u8; 64];
+    let misaligned = unsafe { raw.as_mut_ptr().add(1) }.cast::<u32>();
+    assert_eq!(
+        unsafe { strfence_hygiene_bidi_controls(misaligned, 4, &mut len) },
+        StrfenceStatus::InvalidArgument
+    );
+    assert_eq!(&raw[..8], &[0_u8; 8]);
 }
 
 fn aligned_in_place_storage<const N: usize>() -> [u64; N] {
@@ -1704,6 +1847,21 @@ fn in_place_encoded_writers_match_core_semantics() {
         },
         StrfenceStatus::Ok
     );
+    // The capacity is the `dst_len` passed to init; the suffix is not reserved up front.
+    n = 0;
+    assert_eq!(
+        unsafe { strfence_bounded_writer_capacity(bptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 7);
+    assert_eq!(
+        unsafe { strfence_bounded_writer_capacity(bptr, ptr::null_mut()) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_bounded_writer_capacity(ptr::null(), &mut n) },
+        StrfenceStatus::NullPointer
+    );
     assert_eq!(
         unsafe { strfence_bounded_writer_write(bptr, "café".as_ptr(), 5, &mut err) },
         StrfenceStatus::Ok
@@ -1717,6 +1875,12 @@ fn in_place_encoded_writers_match_core_semantics() {
         StrfenceStatus::Ok
     );
     assert_eq!(n, 11);
+    // Latching truncation does not change the reported capacity.
+    assert_eq!(
+        unsafe { strfence_bounded_writer_capacity(bptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 7);
     assert_eq!(
         unsafe { strfence_bounded_writer_was_truncated(bptr, &mut b) },
         StrfenceStatus::Ok

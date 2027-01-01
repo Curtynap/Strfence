@@ -4,6 +4,20 @@
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/c/` per-scalar hygiene and bounded writer capacity:** Adds
+  `strfence_hygiene_is_bidi_control`,
+  `strfence_hygiene_is_unsafe_display_control`, and
+  `strfence_hygiene_is_line_separator_control`, which classify one Unicode
+  code point without UTF-8-encoding it into a scratch buffer and return
+  `STRFENCE_STATUS_INVALID_ARGUMENT` for a non-scalar code point
+  (`0xD800..=0xDFFF` or above `0x10FFFF`) instead of `false`, plus the
+  `strfence_hygiene_bidi_controls` and
+  `strfence_hygiene_line_separator_controls` table getters (pass
+  `out == NULL` with `cap == 0` to query the length), giving C the same
+  per-scalar hygiene surface as the Python binding.
+  `strfence_bounded_writer_capacity` reports the `dst_len` passed to
+  `strfence_bounded_writer_init`, so every in-place writer now has a
+  `*_writer_capacity` accessor.
 - **`bindings/c/` status and version diagnostics:** `strfence_status_name` now
   takes a `uint32_t` and returns `"UNKNOWN"` for any code outside
   `StrfenceStatus` (source- and ABI-compatible; previously undefined

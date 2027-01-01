@@ -297,6 +297,61 @@ int main(void) {
         assert(strfence_clamp_chars(bad, 3, 1, &cr, &err) == STRFENCE_STATUS_INVALID_UTF8);
     }
 
+    /* Per-scalar hygiene predicates and control tables: one code point in, no scratch encoding */
+    {
+        const uint32_t bidi_expected[12] = {
+            0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069
+        };
+        uint32_t bidi[12];
+        uint32_t head[4];
+        uint32_t seps[2];
+        size_t len = 0;
+        size_t i;
+        bool flag = false;
+
+        assert(strfence_hygiene_bidi_controls(bidi, 12, &len) == STRFENCE_STATUS_OK && len == 12);
+        assert(memcmp(bidi, bidi_expected, sizeof(bidi)) == 0);
+        for (i = 0; i < 12; i++) {
+            assert(strfence_hygiene_is_bidi_control(bidi[i], &flag) == STRFENCE_STATUS_OK && flag);
+            assert(strfence_hygiene_is_unsafe_display_control(bidi[i], &flag) == STRFENCE_STATUS_OK && flag);
+            assert(strfence_hygiene_is_line_separator_control(bidi[i], &flag) == STRFENCE_STATUS_OK && !flag);
+        }
+        assert(strfence_hygiene_line_separator_controls(seps, 2, &len) == STRFENCE_STATUS_OK);
+        assert(len == 2 && seps[0] == 0x2028 && seps[1] == 0x2029);
+        for (i = 0; i < 2; i++) {
+            assert(strfence_hygiene_is_line_separator_control(seps[i], &flag) == STRFENCE_STATUS_OK && flag);
+            assert(strfence_hygiene_is_bidi_control(seps[i], &flag) == STRFENCE_STATUS_OK && !flag);
+            assert(strfence_hygiene_is_unsafe_display_control(seps[i], &flag) == STRFENCE_STATUS_OK && !flag);
+        }
+        /* Plain text is clean, and the whitespace controls stay displayable. */
+        assert(strfence_hygiene_is_bidi_control('a', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_bidi_control('\n', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_bidi_control('\r', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_line_separator_control('\n', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_line_separator_control('\r', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_unsafe_display_control('\t', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_unsafe_display_control('\n', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_unsafe_display_control('\r', &flag) == STRFENCE_STATUS_OK && !flag);
+        assert(strfence_hygiene_is_unsafe_display_control(0x202E, &flag) == STRFENCE_STATUS_OK && flag);
+        assert(strfence_hygiene_is_unsafe_display_control(0x1B, &flag) == STRFENCE_STATUS_OK && flag);
+        /* A non-scalar code point is rejected fail-closed instead of reported as clean. */
+        assert(strfence_hygiene_is_bidi_control(0xD800, &flag) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_hygiene_is_unsafe_display_control(0xDFFF, &flag) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_hygiene_is_line_separator_control(0x110000u, &flag) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_hygiene_is_bidi_control('a', NULL) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_hygiene_is_unsafe_display_control('a', NULL) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_hygiene_is_line_separator_control('a', NULL) == STRFENCE_STATUS_NULL_POINTER);
+        /* A zero capacity with a NULL `out` is a length query; a larger cap is a truncated copy. */
+        assert(strfence_hygiene_bidi_controls(NULL, 0, &len) == STRFENCE_STATUS_OK && len == 12);
+        assert(strfence_hygiene_line_separator_controls(NULL, 0, &len) == STRFENCE_STATUS_OK && len == 2);
+        memset(head, 0xFF, sizeof(head));
+        assert(strfence_hygiene_bidi_controls(head, 4, &len) == STRFENCE_STATUS_OK && len == 12);
+        assert(memcmp(head, bidi_expected, 4 * sizeof(uint32_t)) == 0);
+        assert(strfence_hygiene_bidi_controls(NULL, 4, &len) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_hygiene_line_separator_controls(NULL, 1, &len) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_hygiene_bidi_controls(bidi, 12, NULL) == STRFENCE_STATUS_NULL_POINTER);
+    }
+
     /* In-place handles: caller storage + caller buffers, no heap allocation */
     {
         assert(strfence_utf8_validator_sizeof() <= STRFENCE_UTF8_VALIDATOR_SIZE);
@@ -462,9 +517,12 @@ int main(void) {
         STRFENCE_WRITER_STORAGE(bstore);
         StrfenceBoundedWriter *bw = (StrfenceBoundedWriter *)bstore;
         assert(strfence_bounded_writer_init(bw, bdst, sizeof(bdst), (const uint8_t *)"...", 3, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_capacity(bw, &n) == STRFENCE_STATUS_OK && n == sizeof(bdst));
+        assert(strfence_bounded_writer_capacity(bw, NULL) == STRFENCE_STATUS_NULL_POINTER);
         assert(strfence_bounded_writer_write(bw, (const uint8_t *)"caf\xC3\xA9", 5, &err) == STRFENCE_STATUS_OK);
         assert(strfence_bounded_writer_write(bw, (const uint8_t *)" world", 6, &err) == STRFENCE_STATUS_OK);
         assert(strfence_bounded_writer_original_len(bw, &n) == STRFENCE_STATUS_OK && n == 11);
+        assert(strfence_bounded_writer_capacity(bw, &n) == STRFENCE_STATUS_OK && n == sizeof(bdst));
         assert(strfence_bounded_writer_was_truncated(bw, &b) == STRFENCE_STATUS_OK && b);
         StrfenceBoundedWriteResult br;
         assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_OK);

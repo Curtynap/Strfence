@@ -1187,6 +1187,8 @@ StrfenceStatus strfence_bounded_writer_init(
     size_t suffix_len,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
+/** Returns the `dst_len` passed to `strfence_bounded_writer_init`; the suffix is reserved only once output overflows. */
+StrfenceStatus strfence_bounded_writer_capacity(const StrfenceBoundedWriter *writer, size_t *out);
 StrfenceStatus strfence_bounded_writer_original_len(const StrfenceBoundedWriter *writer, size_t *out);
 StrfenceStatus strfence_bounded_writer_was_truncated(const StrfenceBoundedWriter *writer, bool *out);
 StrfenceStatus strfence_bounded_writer_write(
@@ -1256,6 +1258,49 @@ StrfenceStatus strfence_hygiene_first_bare_cr(
     StrfenceHygieneMatch *out_match,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
+
+/*
+ * Per-scalar hygiene. Each predicate classifies one Unicode scalar value given as a code
+ * point, without encoding it into a scratch buffer, and mirrors the function of the same
+ * name in `strfence::hygiene`. A code point that is not a Unicode scalar value
+ * (0xD800..=0xDFFF or above 0x10FFFF) returns STRFENCE_STATUS_INVALID_ARGUMENT instead of
+ * reporting `false`. The table getters write `min(cap, N)` code points to `out` and always
+ * the full table length N to `out_len`; `out` may be NULL only when `cap == 0`, which turns
+ * the call into a length query. None of them allocate.
+ */
+
+/**
+ * Mirrors `strfence::hygiene::is_bidi_control`: writes `true` to `out` when `codepoint` is
+ * one of the 12 bidirectional controls covered by Trojan Source (`CVE-2021-42574`).
+ */
+StrfenceStatus strfence_hygiene_is_bidi_control(uint32_t codepoint, bool *out);
+
+/**
+ * Mirrors `strfence::hygiene::is_unsafe_display_control`: writes `true` to `out` when
+ * `codepoint` is a C0 control other than `\t`, `\n`, `\r`, ASCII DEL, a C1 control
+ * (`U+0080..=U+009F`), or a bidirectional control.
+ */
+StrfenceStatus strfence_hygiene_is_unsafe_display_control(uint32_t codepoint, bool *out);
+
+/**
+ * Mirrors `strfence::hygiene::is_line_separator_control`: writes `true` to `out` when
+ * `codepoint` is `U+2028` (line separator) or `U+2029` (paragraph separator).
+ */
+StrfenceStatus strfence_hygiene_is_line_separator_control(uint32_t codepoint, bool *out);
+
+/**
+ * Mirrors `strfence::hygiene::BIDI_CONTROLS` (12 code points). Writes `min(cap, 12)` of
+ * them to `out` as code points and `12` to `out_len`. `out` must be aligned for `uint32_t`
+ * when `cap > 0`; a misaligned `out` returns STRFENCE_STATUS_INVALID_ARGUMENT.
+ */
+StrfenceStatus strfence_hygiene_bidi_controls(uint32_t *out, size_t cap, size_t *out_len);
+
+/**
+ * Mirrors `strfence::hygiene::LINE_SEPARATOR_CONTROLS` (`U+2028`, `U+2029`). Writes
+ * `min(cap, 2)` of them to `out` as code points and `2` to `out_len`; the same `out`,
+ * `cap`, and alignment rules as `strfence_hygiene_bidi_controls` apply.
+ */
+StrfenceStatus strfence_hygiene_line_separator_controls(uint32_t *out, size_t cap, size_t *out_len);
 
 #ifdef __cplusplus
 }
