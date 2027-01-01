@@ -141,7 +141,7 @@ class ConsumerVerificationTests(unittest.TestCase):
         self.assertEqual(command[6], "-I/opt/strfence/include")
         self.assertEqual(command[7], str(REPO / c_smoke.SMOKE_SOURCE))
         self.assertEqual(command[8:12], ["-L/opt/strfence/lib", "-lstrfence_ffi", "-lSystem", "-lc"])
-        self.assertTrue(command[-1].endswith(f"-o{Path(tmp)}/build/pkgconfig_smoke"))
+        self.assertEqual(command[-1], f"-o{Path(tmp) / 'build' / c_smoke.smoke_executable('pkgconfig_smoke')}")
         self.assertEqual(run.call_count, 1, "the smoke binary is only run through run_smoke")
         smoke.assert_called_once()
         self.assertEqual(pkg_config.call_count, 4)
