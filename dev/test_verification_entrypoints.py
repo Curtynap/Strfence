@@ -648,6 +648,10 @@ class VerificationEntrypointTests(unittest.TestCase):
             "tests/url.rs",
             "tests/xml.rs",
             "tests/property_invariants.rs",
+            "tests/vectors.rs",
+            "tests/support/vectors.rs",
+            "tests/support/corpus.rs",
+            "tests/support/strfence-vectors.tsv",
             "examples/diagnostic_preview.rs",
         ):
             with self.subTest(packaged=packaged):

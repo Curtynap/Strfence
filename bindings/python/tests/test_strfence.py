@@ -999,6 +999,36 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
         ):
             self.assertTrue(issubclass(getattr(strfence, exc_name), base_cls), exc_name)
 
+        # Each class carries exactly the attributes the status and exception
+        # vocabulary table in docs/architecture.md documents, and no payload.
+        with self.assertRaises(strfence.StrfenceUtf8Error) as utf8_ctx:
+            strfence.truncate(b"ok\xfftail", 2)
+        self.assertEqual(
+            (utf8_ctx.exception.valid_up_to, utf8_ctx.exception.error_len, utf8_ctx.exception.chunks),
+            (2, 1, []),
+        )
+        with self.assertRaises(strfence.ZeroLimitError) as zero_ctx:
+            strfence.chunk(CANARY, 0)
+        self.assertNotIn(CANARY, repr(zero_ctx.exception))
+        with self.assertRaises(strfence.CharacterTooWideError) as wide_ctx:
+            strfence.chunk("Go🦀!", 3)
+        self.assertEqual(
+            (wide_ctx.exception.offset, wide_ctx.exception.required, wide_ctx.exception.limit),
+            (2, 4, 3),
+        )
+        with self.assertRaises(strfence.BufferTooSmallError) as small_ctx:
+            strfence.StreamChunker(3)
+        self.assertEqual(small_ctx.exception.provided, 3)
+        finished = strfence.Utf8StreamValidator()
+        finished.finish()
+        with self.assertRaises(strfence.StreamFinishedError) as finished_ctx:
+            finished.push(b"x")
+        self.assertEqual(str(finished_ctx.exception), "stream has already finished")
+        with self.assertRaises(strfence.InputLimitExceededError) as limit_ctx:
+            strfence.io.clamp_reader(io.BytesIO(CANARY.encode("utf-8")), 64, max_input_bytes=3)
+        self.assertEqual(limit_ctx.exception.max_input_bytes, 3)
+        self.assertNotIn(CANARY, str(limit_ctx.exception))
+
         submodules = (
             "preview",
             "utf16",

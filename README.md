@@ -362,6 +362,13 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   builds real wheels from the checkout and from a standalone sdist for every
   supported interpreter, installs them, and runs the test suite against the
   installed package.
+- **One expected-output corpus for all three surfaces:**
+  `tests/support/strfence-vectors.tsv` is generated from the public Rust
+  core (`tests/vectors.rs` fails when it goes stale), and both bindings are
+  verified against it: `bindings/c/tests/vectors_ffi.rs` drives every record
+  through the C ABI and `bindings/python/tests/test_vectors.py` through the
+  Python package, each comparing against the parsed file under the
+  [status and exception vocabulary](docs/architecture.md#status-and-exception-vocabulary).
 
 ## Install from Git or a local checkout
 

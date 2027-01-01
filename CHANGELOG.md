@@ -293,6 +293,30 @@
   `CHANGELOG.md`, `docs/architecture.md`, `dev/README.md`, and the
   per-binding READMEs.
 
+### Testing
+
+- Add a shared cross-language test-vector corpus: `tests/support/corpus.rs`
+  derives every expected output from the public core API (hex-encoded,
+  NUL-bearing and invalid inputs, per-step stream and writer scripts, the
+  283 vectors of `tests/support/strfence-vectors.tsv`, whose leading `#`
+  block is the schema) and `tests/vectors.rs` fails when the checked-in
+  golden file goes stale (`golden_matches_core`, `render_is_deterministic`,
+  `parse_round_trips_render`; regenerate only with
+  `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`, so a
+  normal `cargo test` never writes files). Two new consumers verify the
+  bindings against the same file: `bindings/c/tests/vectors_ffi.rs` drives
+  every record through `strfence_ffi` (in-place handles and writers, the
+  chunker in callback mode, the `*_trusted` entry points for the str-named
+  ops, status compared through `strfence_status_name`) and
+  `bindings/python/tests/test_vectors.py` maps every op to the Python call;
+  both compare against the parsed golden only. Document a
+  [status and exception vocabulary](docs/architecture.md#status-and-exception-vocabulary)
+  table mapping every `StrfenceStatus` value to `strfence_status_name`, its
+  origin and the Python exception, pin the Python exception attributes in
+  `test_strfence.py`, pin the golden file to LF newlines in `.gitattributes`,
+  and add the four new files to the packaged-crate checks (43 packaged
+  files).
+
 ## V0.0.004 · 2026-12-31
 
 Fourth official private GitHub release. The Cargo package version is `0.0.4`.

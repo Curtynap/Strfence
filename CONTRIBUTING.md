@@ -49,6 +49,7 @@ so you can read it quickly and own a self-contained track:
 | `src/cstr.rs` | NUL-fenced (`write_cstr_prefix`, `UntilNulPlan` planners, `*_for_suffix`) and `\0`-to-U+FFFD (`write_nul_sanitized`) C-FFI buffers |
 | `src/hygiene.rs` | Opt-in Trojan Source bidi (`CVE-2021-42574`), terminal control, `U+2028`/`U+2029`, and bare-`\r` inspection |
 | `tests/property_invariants.rs` | Zero-dependency deterministic cross-module property, tightness, `Utf8Error` parity, streaming, and `Debug` secret-redaction suite |
+| `tests/vectors.rs`, `tests/support/` | Shared cross-language test vectors: `support/corpus.rs` derives every expected output from the public core, `support/vectors.rs` is the std-only schema shared with `bindings/c/tests/vectors_ffi.rs`, and `support/strfence-vectors.tsv` is the checked-in golden (regenerate with `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`) |
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
 | [`bindings/c/`](bindings/c/README.md) | Standalone zero-dependency C99/C11 FFI crate (`strfence-ffi`), header [`bindings/c/include/strfence.h`](bindings/c/include/strfence.h), Rust FFI tests, and C smoke suite |
 | [`bindings/python/`](bindings/python/README.md) | Standalone PyO3 Python bindings (`strfence-py` / `strfence`), `.pyi` type stubs, and `unittest` suite |

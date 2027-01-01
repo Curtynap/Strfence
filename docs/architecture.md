@@ -317,6 +317,37 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   `py.typed`, the stub, and both license files, and the sdist bundles the
   core crate so it builds without the repository root.
 
+### Status and exception vocabulary
+
+One vocabulary names every outcome across the three surfaces. The `status`
+column of the shared test-vector file (`tests/support/strfence-vectors.tsv`)
+uses the `strfence_status_name` strings, which `bindings/c/tests/ffi_tests.rs`
+pins to the `StrfenceStatus` discriminants.
+
+| Value | C enum | `strfence_status_name` | Origin | Python exception |
+| --- | --- | --- | --- | --- |
+| 0 | `STRFENCE_STATUS_OK` | `OK` | Core: every operation on success | none |
+| 1 | `STRFENCE_STATUS_NULL_POINTER` | `NULL_POINTER` | C boundary only: the non-null pointer checks in `bindings/c/src/lib.rs` | no strfence class; the builtin `TypeError` or `BufferError` for the equivalent argument error |
+| 2 | `STRFENCE_STATUS_LENGTH_OVERFLOW` | `LENGTH_OVERFLOW` | C boundary only: a length above `PTRDIFF_MAX` or wrapping the address space | no strfence class; the builtin `OverflowError` for the equivalent argument error |
+| 3 | `STRFENCE_STATUS_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | C boundary only: overlapping `dst`/`input` ranges, misaligned out-pointers, invalid handle state | no strfence class; the builtin `ValueError` for the equivalent argument error |
+| 4 | `STRFENCE_STATUS_INVALID_UTF8` | `INVALID_UTF8` | Core: `core::str::Utf8Error` and `StreamUtf8Error` through `ChunkError::InvalidUtf8` and `StreamChunkError::InvalidUtf8` | `StrfenceUtf8Error(valid_up_to, error_len, chunks)`; `error_len` is `None` for an incomplete sequence |
+| 5 | `STRFENCE_STATUS_ZERO_LIMIT` | `ZERO_LIMIT` | Core: `ChunkError::ZeroLimit` | `ZeroLimitError` |
+| 6 | `STRFENCE_STATUS_CHARACTER_TOO_WIDE` | `CHARACTER_TOO_WIDE` | Core: `ChunkError::CharacterTooWide` | `CharacterTooWideError(offset, required, limit)` |
+| 7 | `STRFENCE_STATUS_BUFFER_TOO_SMALL` | `BUFFER_TOO_SMALL` | Core: `StreamChunkError::BufferTooSmall { provided }` (a chunker buffer under 4 bytes); also `strfence_stream_clamper_copy` with `dst_len < retained_len`, which carries no payload | `BufferTooSmallError(provided)` |
+| 8 | `STRFENCE_STATUS_OFFSET_OVERFLOW` | `OFFSET_OVERFLOW` | Core-typed: `StreamChunkError::OffsetOverflow`, not realizable through any public API | the builtin `OverflowError` (no strfence class) |
+| 9 | `STRFENCE_STATUS_STREAM_FINISHED` | `STREAM_FINISHED` | Core: `StreamChunkError::Finished`; the C handle finish-state checks | `StreamFinishedError` |
+| 10 | `STRFENCE_STATUS_INTERNAL_ERROR` | `INTERNAL_ERROR` | C boundary only: the `ffi_guard` panic catch and unreachable handle states | no strfence class (the binding has no panic guard) |
+| — | — | — | Core: `StreamReadError::InputLimitExceeded` in the `std` readers; the C binding exposes no reader API, so it has no status | `InputLimitExceededError(max_input_bytes)` |
+
+Values 1, 2, 3 and 10 exist only at the C boundary and can never be derived
+from a core result; values 0, 4, 5, 6, 7, 8 and 9 are core-derivable, and of
+those 8 cannot be produced by any realizable input (only in-crate tests
+reach it). The generator behind the shared test-vector file therefore emits
+exactly six statuses: `OK`, `INVALID_UTF8`, `ZERO_LIMIT`,
+`CHARACTER_TOO_WIDE`, `BUFFER_TOO_SMALL` and `STREAM_FINISHED`. The exception
+direction is not one-to-one in Python: `OverflowError` also reports argument
+errors unrelated to value 8.
+
 ## Byte budgets in applications
 
 The output cap limits the returned text before escaping or serialization.
@@ -521,6 +552,23 @@ and Windows (`stable`) with pinned Python `3.14`:
   equivalence, and universal `Debug` secret redaction), doctest,
   `diagnostic_preview`, `strfence_bench`, and `dev/path-consumer`
   zero-allocation suites across every matrix entry.
+- **Shared test-vector corpus:** `tests/vectors.rs` renders
+  `tests/support/corpus.rs` through the public core API and requires the
+  result to equal the checked-in golden file
+  `tests/support/strfence-vectors.tsv` byte for byte (`golden_matches_core`),
+  renders it twice to prove determinism, and parses it back
+  (`parse_round_trips_render`); a normal `cargo test` never writes the file,
+  and `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`
+  regenerates it after a deliberate core behaviour change. The same file has
+  two more consumers: `bindings/c/tests/vectors_ffi.rs` drives every record
+  through `strfence_ffi` (in-place handles and writers on aligned stack
+  storage, the chunker in callback mode, the `*_trusted` entry points for the
+  str-named ops, status compared through `strfence_status_name`), and
+  `bindings/python/tests/test_vectors.py` maps every op to the Python call
+  and compares text, `end`, the byte counts, the encoded lengths and the
+  `StrfenceUtf8Error` attributes; both compare against the parsed golden only,
+  never against freshly computed core output, so the three surfaces agree on
+  one set of known outputs under the status vocabulary above.
 - **`diagnostic_preview` smoke check:** builds the example in a temporary
   directory and verifies `-h`/`--help`, single-shot UTF-8 boundary truncation
   (`original_bytes=4097`), `--batch`, `--batch-size-bound`, and `--release`
@@ -591,9 +639,11 @@ and Windows (`stable`) with pinned Python `3.14`:
   output directories across Linux, macOS, and Windows and asserts byte-for-byte
   equality of the complete output trees.
 - **Packaged `.crate` verification (on MSRV `1.85.0`):** runs
-  `cargo +1.85.0 package --offline`, checks all 39 required packaged files
-  (including `CHANGELOG.md`, `tests/property_invariants.rs`, and
-  `examples/diagnostic_preview.rs`), confirms repo-only paths (`dev/`,
+  `cargo +1.85.0 package --offline`, checks all 43 packaged files (the loop
+  names 39 of them explicitly, including `CHANGELOG.md`,
+  `tests/property_invariants.rs`, `tests/support/strfence-vectors.tsv` and
+  `examples/diagnostic_preview.rs`; the rest are the Cargo-generated manifests
+  and lockfile), confirms repo-only paths (`dev/`,
   `docs/showcase.md`, `examples/strfence_bench.rs`) are excluded, verifies zero
   broken relative links in packaged Markdown, confirms
   `dev/cargo_compatibility.py` reports `status="manifest"`, and runs both debug

@@ -73,6 +73,27 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 - `strfence.writer`: `BoundedWriter`
 - `strfence.io`: `clamp_reader`, `read_utf8_stream`, `ChunkWriter`
 
+## Status and exception vocabulary
+
+The C `StrfenceStatus` enum, the `strfence_status_name` strings and the
+`strfence` exception classes share one vocabulary: the
+[status and exception vocabulary](../../docs/architecture.md#status-and-exception-vocabulary)
+table in the architecture guide maps every status to its origin (core-derived
+or C boundary only) and to the exception raised here (`StrfenceUtf8Error`
+with `valid_up_to`, `error_len` and `chunks`; `ZeroLimitError`;
+`CharacterTooWideError` with `offset`, `required` and `limit`;
+`BufferTooSmallError` with `provided`; `StreamFinishedError`; the
+Python-only `InputLimitExceededError` with `max_input_bytes`), and lists the
+four C-boundary statuses that have no strfence class because they can never
+be derived from a core result.
+
+The shared test-vector file `tests/support/strfence-vectors.tsv` (in the
+repository root) is derived from the Rust core; `bindings/python/tests/test_vectors.py`
+drives every record through the installed package and compares text, `end`,
+the byte counts, the encoded lengths and the `StrfenceUtf8Error` attributes
+against it, locating the file relative to the test module rather than the
+working directory.
+
 ## Building and Testing Locally
 
 `bindings/python/Cargo.toml` depends on the core crate via `strfence = { path = "../.." }`, so building with `cargo` must run from a checkout with access to the repository root. The PEP 517 build and the sdist stand alone: `pip wheel ./bindings/python` fetches `maturin` into the build environment, and the sdist produced by `maturin sdist -m bindings/python/Cargo.toml` bundles the core crate, so it builds without the repository root.

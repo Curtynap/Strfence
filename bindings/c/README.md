@@ -200,7 +200,19 @@ was initialized — never pass such handles to `*_free`.
   `uint32_t` and returns `"UNKNOWN"` for codes outside `StrfenceStatus`
   instead of undefined behaviour, and `STRFENCE_VERSION_MAJOR`/`_MINOR`/`_PATCH`
   and `STRFENCE_VERSION_STRING` let a consumer compare its header with
-  `strfence_version()`.
+  `strfence_version()`. The eleven status codes share one vocabulary with
+  the Rust core and the Python binding: the
+  [status and exception vocabulary](../../docs/architecture.md#status-and-exception-vocabulary)
+  table in the architecture guide maps every `StrfenceStatus` value to its
+  `strfence_status_name` string, its origin (core-derived or C boundary only)
+  and the Python exception, and states which values a core result can never
+  produce.
+- **Shared test vectors:** `tests/support/strfence-vectors.tsv` (in the
+  repository root) is derived from the Rust core and consumed by
+  `bindings/c/tests/vectors_ffi.rs`, which drives every record through this
+  crate and compares status, error payloads, result-struct fields and written
+  bytes against the parsed file; the str-named ops run through the
+  `*_trusted` entry points.
 - **Opaque heap handle lifecycles:**
   - `strfence_utf8_validator_new` / `strfence_utf8_validator_free`
   - `strfence_stream_clamper_new` / `strfence_stream_clamper_new_with_status`
@@ -220,7 +232,9 @@ python3 -EB dev/c_smoke.py --toolchain stable
 python3 -EB dev/privacy.py --worktree
 ```
 
-CI runs the Rust FFI tests, the C smoke test through the driver (C11 plus the
-C99/C17/C++17/C++20 matrix on Linux and macOS, C11/C17/C++17/C++20 on
-Windows), and the install plus pkg-config/CMake consumer verification on
-Linux, macOS, and Windows for both supported toolchains.
+CI runs the Rust FFI tests (including the shared-vector consumer
+`bindings/c/tests/vectors_ffi.rs`, also under Miri and AddressSanitizer), the
+C smoke test through the driver (C11 plus the C99/C17/C++17/C++20 matrix on
+Linux and macOS, C11/C17/C++17/C++20 on Windows), and the install plus
+pkg-config/CMake consumer verification on Linux, macOS, and Windows for both
+supported toolchains.
