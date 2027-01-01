@@ -13,9 +13,12 @@ import install_c_bindings as installer
 
 REPO = Path(__file__).resolve().parent.parent
 MANIFEST_TEXT = (REPO / installer.MANIFEST).read_text(encoding="utf-8")
+# `Path("/opt/...").resolve()` is drive-relative on Windows, so the libdir answer follows
+# the same resolution the installer performs.
+PC_DIR = Path("/opt/strfence/lib/pkgconfig")
 PKG_CONFIG_ANSWERS = {
     ("--modversion", "strfence"): ["0.0.4"],
-    ("--variable=libdir", "strfence"): ["/opt/strfence/lib"],
+    ("--variable=libdir", "strfence"): [str(PC_DIR.resolve().parent)],
     ("--cflags", "strfence"): ["-I/opt/strfence/include"],
     ("--static", "--libs", "strfence"): ["-L/opt/strfence/lib", "-lstrfence_ffi", "-lSystem", "-lc"],
 }
@@ -132,7 +135,7 @@ class ConsumerVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             installer, "pkg_config", side_effect=lambda exe, pc_dir, *args: list(PKG_CONFIG_ANSWERS[args])
         ) as pkg_config, mock.patch.object(installer, "_run", return_value="") as run, mock.patch.object(installer, "run_smoke") as smoke:
-            check = installer.verify_pkgconfig_consumer("pkg-config", Path("/opt/strfence/lib/pkgconfig"), "0.0.4", Path(tmp) / "build")
+            check = installer.verify_pkgconfig_consumer("pkg-config", PC_DIR, "0.0.4", Path(tmp) / "build")
             command = run.call_args_list[0].args[0]
         self.assertEqual(command[:6], ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror"])
         self.assertEqual(command[6], "-I/opt/strfence/include")
@@ -152,7 +155,7 @@ class ConsumerVerificationTests(unittest.TestCase):
                 installer, "pkg_config", side_effect=lambda exe, pc_dir, *args: list(answers[args])
             ), mock.patch.object(installer, "_run") as run:
                 with self.assertRaises(RuntimeError):
-                    installer.verify_pkgconfig_consumer("pkg-config", Path("/opt/strfence/lib/pkgconfig"), "0.0.4", Path(tmp))
+                    installer.verify_pkgconfig_consumer("pkg-config", PC_DIR, "0.0.4", Path(tmp))
                 run.assert_not_called()
 
     def test_cmake_consumer_configures_builds_and_runs_the_single_binary(self):
@@ -218,7 +221,7 @@ class ConsumerVerificationTests(unittest.TestCase):
                 mock.patch.object(installer, "verify_pkgconfig_consumer") as pkgconfig_consumer:
             self.assertEqual(installer.verify("/opt/strfence", "lib", "0.0.4"), ["CMake consumer"])
         pkgconfig_consumer.assert_not_called()
-        self.assertEqual(cmake_consumer.call_args.args[1:3], (Path("/opt/strfence"), "lib"))
+        self.assertEqual(cmake_consumer.call_args.args[1:3], (Path("/opt/strfence").resolve(), "lib"))
 
 
 class CIWiringTests(unittest.TestCase):
@@ -269,7 +272,10 @@ class InstallTests(unittest.TestCase):
                 self.assertNotIn("\\", config)
 
     def test_installed_prefix_is_consumed_with_the_available_tools(self):
-        tools = [name for name in ("pkg-config", "cmake") if shutil.which(name)]
+        # The broken Strawberry Perl `pkg-config.BAT` shim on Windows images is present but unusable.
+        tools = [name for name in ("cmake",) if shutil.which(name)] + (
+            ["pkg-config"] if installer.find_pkg_config(False) else []
+        )
         with tempfile.TemporaryDirectory(prefix="strfence-install-") as tmp:
             installed = installer.install(tmp, "lib", skip_build=True)
             if not tools:

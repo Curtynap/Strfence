@@ -1,5 +1,6 @@
 """Offline tests for `dev/benchmark_strfence.py`."""
 
+import errno
 import io
 import json
 import os
@@ -187,21 +188,27 @@ class BenchmarkStatsAndParsersTests(unittest.TestCase):
             script = Path(tmp) / "gone.py"
             script.write_text("import sys\nsys.stdout.write('x')\n", encoding="utf-8")
 
-            def exited_child_with_pending_bytes():
+            def exited_child():
                 proc = subprocess.Popen(
                     [sys.executable, str(script)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 self.assertEqual(proc.wait(timeout=60), 0)
-                proc.stdin.write(b"pending")  # buffered; nothing has been flushed yet
                 proc.stdout.close()
                 proc.stderr.close()
                 return proc
 
-            naive = exited_child_with_pending_bytes()
-            with self.assertRaises(BrokenPipeError):
-                naive.stdin.close()
-            quiet = exited_child_with_pending_bytes()
+            naive = exited_child()
+            with self.assertRaises(OSError) as ctx:
+                naive.stdin.write(b"pending")  # Windows fails here (EINVAL)
+                naive.stdin.close()            # POSIX flushes here (EPIPE)
+            self.assertIn(ctx.exception.errno, (errno.EPIPE, errno.EINVAL))
+            quiet = exited_child()
+            try:
+                quiet.stdin.write(b"pending")
+            except OSError as err:
+                if not bench._is_broken_pipe(err):
+                    raise
             bench._close_stdin_quietly(quiet)
             self.assertTrue(quiet.stdin.closed)
             bench._close_stdin_quietly(quiet)  # idempotent

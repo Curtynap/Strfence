@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import errno
 import os
 from pathlib import Path
 import platform
@@ -393,6 +394,17 @@ def _wait_process_with_rusage(proc):
     return code, None, None, None
 
 
+def _is_broken_pipe(err):
+    """Whether `err` only means the child closed its stdin.
+
+    POSIX reports `EPIPE`; Windows reports `ERROR_NO_DATA` for a pipe whose reader has
+    exited, which CPython surfaces as `OSError(EINVAL)`.
+    """
+    return isinstance(err, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(err, OSError) and err.errno == errno.EINVAL
+    )
+
+
 def _close_stdin_quietly(proc):
     """Close `proc.stdin`, tolerating `EPIPE` from a child that exited without draining stdin.
 
@@ -404,10 +416,11 @@ def _close_stdin_quietly(proc):
         return
     try:
         proc.stdin.close()
-    except BrokenPipeError:
+    except OSError as err:
+        if not _is_broken_pipe(err):
+            raise
         # Closing flushes; the stream is closed afterwards, so the bytes the child
         # declined to read are simply dropped.
-        pass
 
 
 def _run_single_invocation(cmd, stdin_bytes):
@@ -435,8 +448,9 @@ def _run_single_invocation(cmd, stdin_bytes):
         try:
             if stdin_bytes:
                 proc.stdin.write(stdin_bytes)
-        except BrokenPipeError:
-            pass
+        except OSError as err:
+            if not _is_broken_pipe(err):
+                raise
         finally:
             _close_stdin_quietly(proc)
         t_out.join()

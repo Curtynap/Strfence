@@ -269,7 +269,7 @@ def cmake_configure_arguments(cmake, prefix, libdir, build_dir):
         f"-DCMAKE_PREFIX_PATH={prefix}",
     ]
     if libdir not in CMAKE_DEFAULT_LIBDIRS:
-        arguments.append(f"-Dstrfence_DIR={Path(prefix) / libdir / 'cmake' / 'strfence'}")
+        arguments.append(f"-Dstrfence_DIR={(Path(prefix) / libdir / 'cmake' / 'strfence').as_posix()}")
     return arguments
 
 
