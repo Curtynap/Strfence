@@ -52,14 +52,20 @@ the reference CMake consumer.
 
 ## Compiling and Running the C Smoke Test
 
-`dev/c_smoke.py` builds the release static library and compiles the smoke
-test with `cc` on Linux and macOS or MSVC through `vswhere` on Windows:
+`dev/c_smoke.py` builds the release static library, then links and runs the
+smoke test once as strict C11 and once more in every language mode of its
+`STANDARDS` matrix: strict C99, C17, C++17, and C++20. POSIX hosts use `cc`
+(`--compiler`) for the C modes and `c++` (`--cxx`) for the C++ modes; Windows
+locates MSVC through `vswhere`, which has no C99 mode, so there the matrix is
+C11, C17, C++17, and C++20:
 
 ```sh
 python3 -EB dev/c_smoke.py --toolchain stable
 ```
 
-Manually on macOS / Linux (linking the static library):
+Manually on macOS / Linux (linking the static library; the C++ modes need the
+`-x` tokens because the source keeps its `.c` name and the static library must
+not be parsed as C++):
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
@@ -68,10 +74,24 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
   bindings/c/target/release/libstrfence_ffi.a \
   -lpthread -ldl -lm \
   -o /tmp/strfence_c_smoke && /tmp/strfence_c_smoke
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror \
+  -I bindings/c/include \
+  -x c++ bindings/c/tests/c_smoke.c -x none bindings/c/target/release/libstrfence_ffi.a \
+  -lpthread -ldl -lm \
+  -o /tmp/strfence_c_smoke_cxx17 && /tmp/strfence_c_smoke_cxx17
 ```
 
 The header and smoke test compile as strict C99, C11, C17, C++17, and C++20
-with warnings promoted to errors.
+with warnings promoted to errors. The driver enforces that on every OS CI
+runs (`cc`/`c++` on Linux and macOS, MSVC on Windows), linking and running
+each mode rather than only compiling it, so a header edit that drops the
+`extern "C"` guards or breaks the C99 (`__attribute__((aligned))`) or C++
+(`alignas`) branch of `STRFENCE_ALIGNED` fails the build.
+
+Every `strfence_*` declaration and every struct field in `strfence.h` carries
+its own `/** */` doc comment, including the units (UTF-8 bytes, UTF-16 code
+units, escaped or encoded bytes) of every `*_len` and `max_*` parameter;
+`dev/test_c_smoke.py` keeps that true.
 
 ## In-place handles (no heap allocation)
 
@@ -198,6 +218,7 @@ python3 -EB dev/c_smoke.py --toolchain stable
 python3 -EB dev/privacy.py --worktree
 ```
 
-CI runs the Rust FFI tests, the C smoke test through the driver, and the
-install plus pkg-config/CMake consumer verification on Linux, macOS, and
-Windows for both supported toolchains.
+CI runs the Rust FFI tests, the C smoke test through the driver (C11 plus the
+C99/C17/C++17/C++20 matrix on Linux and macOS, C11/C17/C++17/C++20 on
+Windows), and the install plus pkg-config/CMake consumer verification on
+Linux, macOS, and Windows for both supported toolchains.

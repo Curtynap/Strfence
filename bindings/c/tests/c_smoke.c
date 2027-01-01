@@ -574,6 +574,9 @@ int main(void) {
         assert(scerr.provided_bytes == 3);
         assert(strfence_stream_chunker_init(NULL, chunk_buf, 4, &scerr) == STRFENCE_STATUS_NULL_POINTER);
         assert(strfence_stream_chunker_init(ck, chunk_buf, sizeof(chunk_buf), &scerr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_chunker_max_bytes(ck, &cap) == STRFENCE_STATUS_OK && cap == sizeof(chunk_buf));
+        assert(strfence_stream_chunker_max_bytes(NULL, &cap) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_stream_chunker_max_bytes(ck, NULL) == STRFENCE_STATUS_NULL_POINTER);
         ChunkCollect acc;
         memset(&acc, 0, sizeof(acc));
         assert(strfence_stream_chunker_push(ck, (const uint8_t *)"caf\xC3\xA9!", 6, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
@@ -588,6 +591,7 @@ int main(void) {
         assert(st == STRFENCE_STATUS_BUFFER_TOO_SMALL && scerr.provided_bytes == 2);
         assert(strfence_stream_chunker_init_alloc(hk, SIZE_MAX, &st, &scerr) == STRFENCE_STATUS_LENGTH_OVERFLOW);
         assert(strfence_stream_chunker_init_alloc(hk, 4, &st, &scerr) == STRFENCE_STATUS_OK && st == STRFENCE_STATUS_OK);
+        assert(strfence_stream_chunker_max_bytes(hk, &cap) == STRFENCE_STATUS_OK && cap == 4);
         memset(&acc, 0, sizeof(acc));
         assert(strfence_stream_chunker_push(hk, (const uint8_t *)"abcd", 4, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
         assert(acc.count == 1 && acc.len == 4);
@@ -602,9 +606,13 @@ int main(void) {
         assert(strfence_json_writer_sizeof() <= STRFENCE_WRITER_SIZE);
         assert(strfence_json_writer_alignof() <= STRFENCE_WRITER_ALIGN);
         assert(strfence_url_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_url_writer_alignof() <= STRFENCE_WRITER_ALIGN);
         assert(strfence_xml_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_xml_writer_alignof() <= STRFENCE_WRITER_ALIGN);
         assert(strfence_cstr_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_cstr_writer_alignof() <= STRFENCE_WRITER_ALIGN);
         assert(strfence_bounded_writer_sizeof() <= STRFENCE_WRITER_SIZE);
+        assert(strfence_bounded_writer_alignof() <= STRFENCE_WRITER_ALIGN);
 
         uint8_t dst[8];
         STRFENCE_WRITER_STORAGE(jstore);
@@ -633,7 +641,13 @@ int main(void) {
         STRFENCE_WRITER_STORAGE(ustore);
         StrfenceUrlWriter *uw = (StrfenceUrlWriter *)ustore;
         assert(strfence_url_writer_init(uw, udst, sizeof(udst)) == STRFENCE_STATUS_OK);
+        assert(strfence_url_writer_capacity(uw, &n) == STRFENCE_STATUS_OK && n == sizeof(udst));
         assert(strfence_url_writer_write(uw, (const uint8_t *)"a \xC3\xA9", 4, &err) == STRFENCE_STATUS_OK);
+        /* The accessors report the state that finish confirms. */
+        assert(strfence_url_writer_written_bytes(uw, &n) == STRFENCE_STATUS_OK && n == 4);
+        assert(strfence_url_writer_retained_raw_bytes(uw, &n) == STRFENCE_STATUS_OK && n == 2);
+        assert(strfence_url_writer_original_len(uw, &n) == STRFENCE_STATUS_OK && n == 4);
+        assert(strfence_url_writer_was_truncated(uw, &b) == STRFENCE_STATUS_OK && b);
         StrfenceEncodedWriteResult ur;
         assert(strfence_url_writer_finish(uw, &ur) == STRFENCE_STATUS_OK);
         assert(ur.written_bytes == 4 && ur.retained_raw_bytes == 2 && ur.original_len == 4 && ur.was_truncated);
@@ -643,19 +657,30 @@ int main(void) {
         STRFENCE_WRITER_STORAGE(xstore);
         StrfenceXmlWriter *xw = (StrfenceXmlWriter *)xstore;
         assert(strfence_xml_writer_init(xw, xdst, sizeof(xdst)) == STRFENCE_STATUS_OK);
+        assert(strfence_xml_writer_capacity(xw, &n) == STRFENCE_STATUS_OK && n == sizeof(xdst));
         assert(strfence_xml_writer_write(xw, (const uint8_t *)"a&\xF0\x9F\xA6\x80", 6, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_xml_writer_written_bytes(xw, &n) == STRFENCE_STATUS_OK && n == 6);
+        assert(strfence_xml_writer_retained_raw_bytes(xw, &n) == STRFENCE_STATUS_OK && n == 2);
+        assert(strfence_xml_writer_original_len(xw, &n) == STRFENCE_STATUS_OK && n == 6);
+        assert(strfence_xml_writer_was_truncated(xw, &b) == STRFENCE_STATUS_OK && b);
         StrfenceEncodedWriteResult xr;
         assert(strfence_xml_writer_finish(xw, &xr) == STRFENCE_STATUS_OK);
-        assert(xr.written_bytes == 6 && xr.retained_raw_bytes == 2 && xr.dropped_bytes == 4);
+        assert(xr.written_bytes == 6 && xr.retained_raw_bytes == 2 && xr.original_len == 6 && xr.dropped_bytes == 4 && xr.was_truncated);
         assert(memcmp(xdst, "a&amp;", 6) == 0);
 
         uint8_t cdst[6];
         STRFENCE_WRITER_STORAGE(cstore);
         StrfenceCStrWriter *cw = (StrfenceCStrWriter *)cstore;
         assert(strfence_cstr_writer_init(cw, cdst, sizeof(cdst), true) == STRFENCE_STATUS_OK);
+        /* The total capacity keeps the reserved `\0`; the payload capacity is one byte less. */
+        assert(strfence_cstr_writer_capacity(cw, &n) == STRFENCE_STATUS_OK && n == sizeof(cdst));
         assert(strfence_cstr_writer_payload_capacity(cw, &n) == STRFENCE_STATUS_OK && n == 5);
         assert(strfence_cstr_writer_write(cw, (const uint8_t *)"a\0", 2, &err) == STRFENCE_STATUS_OK);
         assert(strfence_cstr_writer_write(cw, (const uint8_t *)"bc", 2, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_written_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 5);
+        assert(strfence_cstr_writer_retained_raw_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 3);
+        assert(strfence_cstr_writer_original_len(cw, &n) == STRFENCE_STATUS_OK && n == 4);
+        assert(strfence_cstr_writer_was_truncated(cw, &b) == STRFENCE_STATUS_OK && b);
         assert(strfence_cstr_writer_had_nul(cw, &b) == STRFENCE_STATUS_OK && b);
         StrfenceBoundedCStrResult cr;
         assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
@@ -664,9 +689,15 @@ int main(void) {
         assert(memcmp(cdst, "a\xEF\xBF\xBD" "b\0", 6) == 0);
 
         assert(strfence_cstr_writer_init(cw, cdst, sizeof(cdst), false) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_capacity(cw, &n) == STRFENCE_STATUS_OK && n == sizeof(cdst));
         assert(strfence_cstr_writer_write(cw, (const uint8_t *)"ab\0cd", 5, &err) == STRFENCE_STATUS_OK);
+        /* An interior `\0` stops the policy and counts as truncation, like a capacity stop. */
+        assert(strfence_cstr_writer_written_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 2);
+        assert(strfence_cstr_writer_retained_raw_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 2);
+        assert(strfence_cstr_writer_original_len(cw, &n) == STRFENCE_STATUS_OK && n == 5);
+        assert(strfence_cstr_writer_was_truncated(cw, &b) == STRFENCE_STATUS_OK && b);
         assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
-        assert(cr.written_bytes == 2 && cr.original_len == 5 && cr.had_nul);
+        assert(cr.written_bytes == 2 && cr.retained_raw_bytes == 2 && cr.original_len == 5 && cr.was_truncated && cr.had_nul);
         assert(memcmp(cdst, "ab\0", 3) == 0);
 
         /* The suffix-carrying writer appends "..." only after a capacity truncation. */

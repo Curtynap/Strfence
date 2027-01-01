@@ -1,15 +1,19 @@
-"""Build and run the C99/C11 smoke test against the built ``strfence-ffi`` static library.
+"""Build and run the C smoke test against the built ``strfence-ffi`` static library as strict
+C11 and then as every entry of ``STANDARDS`` (strict C99, C17, C++17, and C++20), each mode
+linked and run, so the header's compatibility claim is enforced on every OS.
 
-POSIX hosts compile with ``cc``. Windows hosts locate MSVC through ``vswhere``,
-enter the Visual Studio developer environment, and link the extra system libraries
-the Rust ``staticlib`` depends on (reported by ``rustc --print native-static-libs``).
+POSIX hosts compile the C modes with ``cc`` (``--compiler``) and the C++ modes with ``c++``
+(``--cxx``). Windows hosts locate MSVC through ``vswhere``, enter the Visual Studio developer
+environment, and link the extra system libraries the Rust ``staticlib`` depends on (reported
+by ``rustc --print native-static-libs``); MSVC has no C99 mode, so the Windows matrix is C11,
+C17, C++17, and C++20.
 
 Usage (from the repository root, after ``cargo build --release --manifest-path
 bindings/c/Cargo.toml``):
 
     python3 -EB dev/c_smoke.py
     python3 -EB dev/c_smoke.py --toolchain 1.85.0
-    python3 -EB dev/c_smoke.py --compiler clang --extra-flags "-fsanitize=undefined -fno-sanitize-recover=all"
+    python3 -EB dev/c_smoke.py --compiler clang --cxx clang++ --extra-flags "-fsanitize=undefined -fno-sanitize-recover=all"
 """
 
 import argparse
@@ -29,6 +33,10 @@ RELEASE_DIR = Path("bindings/c/target/release")
 VSWHERE_RELATIVE = Path("Microsoft Visual Studio/Installer/vswhere.exe")
 VCVARS_RELATIVE = Path("VC/Auxiliary/Build/vcvars64.bat")
 EXPECTED_OUTPUT = "strfence C smoke test passed"
+# Language modes built and run after the default C11 build, as (language, standard) pairs: C11
+# is the default build on every host, and MSVC has no C99 mode (see MSVC_STANDARDS).
+STANDARDS = (("c", "c99"), ("c", "c17"), ("c++", "c++17"), ("c++", "c++20"))
+MSVC_STANDARDS = tuple(entry for entry in STANDARDS if entry != ("c", "c99"))
 
 
 def is_windows(platform_name=None):
@@ -59,6 +67,41 @@ def posix_command(source, library, include_dir, executable, compiler="cc", extra
         f"-I{include_dir}", str(source), str(library), "-lpthread", "-ldl", "-lm",
         f"-o{executable}",
     ]
+
+
+def standard_command(
+    source, library, include_dir, executable, language, standard,
+    compiler="cc", cxx_compiler="c++", extra_flags=(),
+):
+    """Return the POSIX command that compiles and links the smoke test as ``language``
+    ``standard`` (``"c"`` through ``compiler``, ``"c++"`` through ``cxx_compiler``).
+
+    The C++ form needs both ``-x`` tokens: the source keeps its ``.c`` name, and without the
+    ``-x none`` reset the driver would parse the static library as C++ source.
+    """
+    if language == "c":
+        return [
+            compiler, f"-std={standard}", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+            *extra_flags,
+            f"-I{include_dir}", str(source), str(library), "-lpthread", "-ldl", "-lm",
+            f"-o{executable}",
+        ]
+    if language != "c++":
+        raise ValueError(f"unknown smoke-test language {language!r}")
+    return [
+        cxx_compiler, f"-std={standard}", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+        *extra_flags,
+        f"-I{include_dir}", "-x", "c++", str(source), "-x", "none", str(library),
+        "-lpthread", "-ldl", "-lm",
+        f"-o{executable}",
+    ]
+
+
+def standard_executable(executable, standard):
+    """Return the smoke executable for ``standard`` beside the default ``executable``
+    (``c_smoke_c99`` next to ``c_smoke``, ``c_smoke_c++17.exe`` next to ``c_smoke.exe``)."""
+    executable = Path(executable)
+    return executable.with_name(f"{executable.stem}_{standard}{executable.suffix}")
 
 
 def parse_native_static_libs(output):
@@ -145,22 +188,45 @@ def vs_installation_path(vswhere):
     return Path(completed.stdout.strip().splitlines()[0])
 
 
-def msvc_batch(source, library, include_dir, executable, vcvars, native_libs):
-    """Return a Windows batch script that enters the MSVC environment and builds the smoke test."""
+def msvc_batch(source, library, include_dir, executable, vcvars, native_libs, standards=MSVC_STANDARDS):
+    """Return a Windows batch script that enters the MSVC environment and builds the smoke test
+    as C11 and then as every ``standards`` entry, an iterable of ``(language, standard)`` pairs.
+
+    ``/TP`` makes ``cl`` compile the ``.c`` source as C++; without it ``cl`` picks C for a
+    ``.c`` file regardless of ``/std:c++*``.
+    """
     link_libs = " ".join([f'"{library}"', *native_libs])
-    return "\n".join(
-        [
-            "@echo off",
-            f'call "{vcvars}"',
-            "if errorlevel 1 exit /b 1",
-            # /MD matches the dynamic CRT that Rust's MSVC staticlib links by default.
-            (
-                f'cl /nologo /std:c11 /W4 /WX /MD /I"{include_dir}" '
-                f'"{source}" {link_libs} /Fe:"{executable}"'
-            ),
-            "if errorlevel 1 exit /b 1",
-        ]
-    )
+    # /MD matches the dynamic CRT that Rust's MSVC staticlib links by default.
+    common = f'/W4 /WX /MD /I"{include_dir}" "{source}" {link_libs}'
+    lines = [
+        "@echo off",
+        f'call "{vcvars}"',
+        "if errorlevel 1 exit /b 1",
+        f"cl /nologo /std:c11 {common} /Fe:\"{executable}\"",
+        "if errorlevel 1 exit /b 1",
+    ]
+    for language, standard in standards:
+        cxx = "/TP /EHsc " if language == "c++" else ""
+        target = standard_executable(executable, standard)
+        lines.append(f"cl /nologo {cxx}/std:{standard} {common} /Fe:\"{target}\"")
+        lines.append("if errorlevel 1 exit /b 1")
+    return "\n".join(lines)
+
+
+def run_smoke(executable, working_dir):
+    """Run a built smoke executable, echo its output, and return its exit status.
+
+    A binary that exits 0 without reporting ``EXPECTED_OUTPUT`` counts as a failure (1).
+    """
+    ran = subprocess.run([str(executable)], cwd=working_dir, capture_output=True, text=True)
+    sys.stdout.write(ran.stdout)
+    sys.stderr.write(ran.stderr)
+    if ran.returncode:
+        return ran.returncode
+    if EXPECTED_OUTPUT not in ran.stdout:
+        sys.stderr.write(f"smoke binary ran without reporting '{EXPECTED_OUTPUT}': {executable}\n")
+        return 1
+    return 0
 
 
 def run_batch(script_text, working_dir):
@@ -178,10 +244,11 @@ def main(argv=None):
     parser.add_argument("--toolchain", help="rustup toolchain used to report native static libraries")
     parser.add_argument("--skip-build", action="store_true", help="do not rebuild the static library")
     parser.add_argument("--compiler", default="cc", help="POSIX C compiler (default: cc)")
+    parser.add_argument("--cxx", default="c++", help="POSIX C++ compiler (default: c++)")
     parser.add_argument(
         "--extra-flags",
         default="",
-        help="extra compiler and linker flags for the POSIX build, for sanitizer runs",
+        help="extra compiler and linker flags for the POSIX builds, for sanitizer runs",
     )
     args = parser.parse_args(argv)
 
@@ -220,30 +287,48 @@ def main(argv=None):
             )
             if run_batch(script, exe_dir):
                 return 1
+            for target in [executable, *(standard_executable(executable, standard) for _, standard in MSVC_STANDARDS)]:
+                status = run_smoke(target, exe_dir)
+                if status:
+                    return status
         else:
-            if shutil.which(args.compiler) is None:
-                sys.stderr.write(f"{args.compiler} not found on PATH\n")
-                return 1
-            command = posix_command(
-                REPO / SMOKE_SOURCE,
-                REPO / library,
-                REPO / HEADER_DIR,
-                executable,
-                compiler=args.compiler,
-                extra_flags=shlex.split(args.extra_flags),
-            )
-            compiled = subprocess.run(command, cwd=REPO)
-            if compiled.returncode:
-                return compiled.returncode
-
-        ran = subprocess.run([str(executable)], cwd=exe_dir, capture_output=True, text=True)
-        sys.stdout.write(ran.stdout)
-        sys.stderr.write(ran.stderr)
-        if ran.returncode:
-            return ran.returncode
-        if EXPECTED_OUTPUT not in ran.stdout:
-            sys.stderr.write(f"smoke binary ran without reporting '{EXPECTED_OUTPUT}'\n")
-            return 1
+            for name in (args.compiler, args.cxx):
+                if shutil.which(name) is None:
+                    sys.stderr.write(f"{name} not found on PATH\n")
+                    return 1
+            extra_flags = shlex.split(args.extra_flags)
+            # The default C11 build, then every STANDARDS entry, each run as soon as it links.
+            targets = [
+                (executable, posix_command(
+                    REPO / SMOKE_SOURCE,
+                    REPO / library,
+                    REPO / HEADER_DIR,
+                    executable,
+                    compiler=args.compiler,
+                    extra_flags=extra_flags,
+                )),
+                *(
+                    (standard_executable(executable, standard), standard_command(
+                        REPO / SMOKE_SOURCE,
+                        REPO / library,
+                        REPO / HEADER_DIR,
+                        standard_executable(executable, standard),
+                        language,
+                        standard,
+                        compiler=args.compiler,
+                        cxx_compiler=args.cxx,
+                        extra_flags=extra_flags,
+                    ))
+                    for language, standard in STANDARDS
+                ),
+            ]
+            for target, command in targets:
+                compiled = subprocess.run(command, cwd=REPO)
+                if compiled.returncode:
+                    return compiled.returncode
+                status = run_smoke(target, exe_dir)
+                if status:
+                    return status
     return 0
 
 

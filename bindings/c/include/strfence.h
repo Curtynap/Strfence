@@ -44,6 +44,14 @@ extern "C" {
  * - Aliasing contract: destination (`dst`) and source (`input`) buffers passed
  *   to `*_write_*` functions must not overlap in memory; overlapping non-empty
  *   ranges return STRFENCE_STATUS_INVALID_ARGUMENT.
+ * - Short destination: only `strfence_stream_clamper_copy` with
+ *   `dst_len < retained_len` and the stream chunker constructors with a buffer
+ *   under 4 bytes return STRFENCE_STATUS_BUFFER_TOO_SMALL. `*_write_into`,
+ *   `strfence_cstr_write_*`, and the in-place writers never do: a `dst` too
+ *   short for the whole encoded output, even `dst_len == 0`, is not an error
+ *   but truncation -- STRFENCE_STATUS_OK with `was_truncated = true`, after
+ *   writing only whole escape items (a scalar, escape sequence, or entity
+ *   reference is never split).
  * - Validation contract: every function taking `(input, input_len)` validates all
  *   `input_len` bytes as strict UTF-8 before computing anything, whatever
  *   `max_bytes`, `max_chars`, or `index` say. A malformed byte anywhere -- past
@@ -161,9 +169,13 @@ typedef struct StrfenceStreamUtf8Error {
 
 /** Result of clamping a slice to a UTF-8 prefix (`input[0..retained_len]`). */
 typedef struct StrfenceClampResult {
+    /** Byte length of the retained UTF-8 prefix (`input[0..retained_len]`). */
     size_t retained_len;
+    /** Length of the whole `input` in bytes (`input_len`). */
     size_t original_len;
+    /** `original_len - retained_len`: the input bytes the cap removed. */
     size_t dropped_bytes;
+    /** True when the cap removed any input bytes (`retained_len < original_len`). */
     bool was_truncated;
 } StrfenceClampResult;
 
@@ -197,10 +209,15 @@ typedef struct StrfenceChunkSpan {
  * and unmodified for the lifetime of the cursor. Treat all fields as private.
  */
 typedef struct StrfenceChunkCursor {
+    /** Private cursor state: callers must neither read nor write it. */
     const uint8_t *base;
+    /** Private cursor state: callers must neither read nor write it. */
     size_t total_len;
+    /** Private cursor state: callers must neither read nor write it. */
     size_t offset;
+    /** Private cursor state: callers must neither read nor write it. */
     size_t max_bytes;
+    /** Private cursor state: callers must neither read nor write it. */
     uint64_t magic;
 } StrfenceChunkCursor;
 
@@ -214,103 +231,165 @@ typedef struct StrfenceStreamChunkError {
 
 /** Result of finalizing a `StrfenceStreamClamper`. */
 typedef struct StrfenceStreamClampResult {
+    /** Total byte length of the validated stream (the sum of every accepted `chunk_len`). */
     uint64_t original_len;
+    /** `original_len - retained_len`: the stream bytes the `max_bytes` cap omitted. */
     uint64_t dropped_bytes;
+    /** Byte length of the retained UTF-8 prefix (the first `retained_len` bytes of the buffer). */
     size_t retained_len;
+    /** True when clamping removed any bytes from the stream. */
     bool was_truncated;
 } StrfenceStreamClampResult;
 
 /** Result of clamping UTF-8 text to a UTF-16 code-unit budget. */
 typedef struct StrfenceUtf16ClampResult {
+    /** Byte length of the retained UTF-8 prefix (`input[0..retained_len]`); never splits a
+     * scalar. */
     size_t retained_len;
+    /** Exact number of UTF-16 code units needed to encode that prefix (`<= max_units`). */
     size_t utf16_len;
+    /** Length of the whole `input` in UTF-8 bytes. */
     size_t original_len;
+    /** UTF-8 bytes omitted from the retained prefix (`original_len - retained_len`). */
     size_t dropped_bytes;
+    /** True when clamping omitted any input bytes. */
     bool was_truncated;
 } StrfenceUtf16ClampResult;
 
 /** Result of clamping UTF-8 text against an RFC 8259 JSON-escaped byte budget. */
 typedef struct StrfenceEscapedClampResult {
+    /** Byte length of the retained unescaped UTF-8 prefix (`input[0..retained_len]`). */
     size_t retained_len;
+    /** UTF-8 byte length of that prefix after RFC 8259 JSON escaping (excluding the
+     * surrounding quotes). */
     size_t escaped_len;
+    /** Length of the whole unescaped `input` in bytes. */
     size_t original_len;
+    /** Unescaped input bytes omitted from the retained prefix (`original_len - retained_len`). */
     size_t dropped_bytes;
+    /** True when the budget removed any input bytes. */
     bool was_truncated;
 } StrfenceEscapedClampResult;
 
 /** Result of writing RFC 8259 JSON-escaped text into a fixed caller buffer. */
 typedef struct StrfenceEscapedWriteResult {
+    /** JSON-escaped UTF-8 bytes written to `dst` (`dst[0..written_bytes]`). */
     size_t written_bytes;
+    /** Byte length of the unescaped `input` prefix that the written bytes represent. */
     size_t raw_prefix_len;
+    /** Length of the whole unescaped `input` in bytes. */
     size_t original_len;
+    /** Unescaped input bytes omitted (`original_len - raw_prefix_len`). */
     size_t dropped_bytes;
+    /** True when `dst` was too short for the whole escaped input. */
     bool was_truncated;
 } StrfenceEscapedWriteResult;
 
 /** Result of clamping UTF-8 text against an RFC 4180 CSV field byte budget. */
 typedef struct StrfenceCsvClampResult {
+    /** Byte length of the retained raw UTF-8 prefix (`input[0..retained_len]`). */
     size_t retained_len;
+    /** UTF-8 byte length of that prefix after RFC 4180 field encoding, including the surrounding
+     * quotes and doubled `"` bytes when `needs_quoting` is true. */
     size_t encoded_len;
+    /** Length of the whole raw `input` in UTF-8 bytes. */
     size_t original_len;
+    /** Raw input bytes omitted from the retained prefix (`original_len - retained_len`). */
     size_t dropped_bytes;
+    /** True when the retained prefix needs surrounding double quotes because it contains `,`,
+     * `"`, `\r`, or `\n`. */
     bool needs_quoting;
+    /** True when the budget removed any input bytes. */
     bool was_truncated;
 } StrfenceCsvClampResult;
 
 /** Result of writing an RFC 4180 CSV field into a fixed caller buffer. */
 typedef struct StrfenceCsvWriteResult {
+    /** RFC 4180 encoded UTF-8 bytes written to `dst` (quotes and doubled `"` included). */
     size_t written_bytes;
+    /** Byte length of the raw UTF-8 prefix that the written field represents. */
     size_t raw_prefix_len;
+    /** Length of the whole raw `input` in UTF-8 bytes. */
     size_t original_len;
+    /** Raw input bytes omitted (`original_len - raw_prefix_len`). */
     size_t dropped_bytes;
+    /** True when the written field was enclosed in RFC 4180 double quotes. */
     bool quoted;
+    /** True when `dst` was too short for the whole encoded field. */
     bool was_truncated;
 } StrfenceCsvWriteResult;
 
 /** Result of clamping UTF-8 text against an RFC 3986 percent-encoded byte budget. */
 typedef struct StrfenceUrlClampResult {
+    /** Byte length of the retained unencoded UTF-8 prefix (`input[0..retained_len]`). */
     size_t retained_len;
+    /** ASCII byte length of that prefix after RFC 3986 percent-encoding. */
     size_t encoded_len;
+    /** Length of the whole unencoded `input` in UTF-8 bytes. */
     size_t original_len;
+    /** Unencoded input bytes omitted from the retained prefix (`original_len - retained_len`). */
     size_t dropped_bytes;
+    /** True when the budget removed any input bytes. */
     bool was_truncated;
 } StrfenceUrlClampResult;
 
 /** Result of writing RFC 3986 percent-encoded text into a fixed caller buffer. */
 typedef struct StrfenceUrlWriteResult {
+    /** Percent-encoded ASCII bytes written to `dst`. */
     size_t written_bytes;
+    /** Byte length of the unencoded UTF-8 prefix that the written bytes represent. */
     size_t raw_prefix_len;
+    /** Length of the whole unencoded `input` in UTF-8 bytes. */
     size_t original_len;
+    /** Unencoded input bytes omitted (`original_len - raw_prefix_len`). */
     size_t dropped_bytes;
+    /** True when `dst` was too short for the whole percent-encoded input. */
     bool was_truncated;
 } StrfenceUrlWriteResult;
 
 /** Result of clamping UTF-8 text against an XML/HTML-escaped byte budget. */
 typedef struct StrfenceXmlClampResult {
+    /** Byte length of the retained unescaped UTF-8 prefix (`input[0..retained_len]`). */
     size_t retained_len;
+    /** UTF-8 byte length of that prefix after XML/HTML escaping. */
     size_t escaped_len;
+    /** Length of the whole unescaped `input` in bytes. */
     size_t original_len;
+    /** Unescaped input bytes omitted from the retained prefix (`original_len - retained_len`). */
     size_t dropped_bytes;
+    /** True when the budget removed any input bytes. */
     bool was_truncated;
 } StrfenceXmlClampResult;
 
 /** Result of writing XML/HTML-escaped text into a fixed caller buffer. */
 typedef struct StrfenceXmlWriteResult {
+    /** XML/HTML-escaped UTF-8 bytes written to `dst`. */
     size_t written_bytes;
+    /** Byte length of the unescaped prefix that the written bytes represent. */
     size_t raw_prefix_len;
+    /** Length of the whole unescaped `input` in bytes. */
     size_t original_len;
+    /** Unescaped input bytes omitted (`original_len - raw_prefix_len`). */
     size_t dropped_bytes;
+    /** True when `dst` was too short for the whole escaped input. */
     bool was_truncated;
 } StrfenceXmlWriteResult;
 
 /** Result of writing a NUL-terminated UTF-8 prefix via `strfence_cstr_write_prefix` or
  * `strfence_cstr_write_prefix_for_suffix`. */
 typedef struct StrfenceCStrWriteResult {
+    /** UTF-8 payload bytes written, excluding the trailing `\0` and including a truncation
+     * suffix when `suffix_applied` is true. */
     size_t written_bytes;
+    /** Length of the whole `input` in bytes. */
     size_t original_len;
+    /** Original input bytes omitted (`original_len - retained_prefix_bytes`). */
     size_t dropped_bytes;
+    /** True when a trailing `\0` was written (false only when `dst_len == 0`). */
     bool nul_terminated;
+    /** True when the written prefix stopped immediately before an interior `\0` of `input`. */
     bool truncated_at_nul;
+    /** True when clamping or the `\0` stop omitted any input bytes. */
     bool was_truncated;
     /** Input bytes retained in the payload before any truncation suffix (`written_bytes`
      * minus the suffix length). */
@@ -322,11 +401,18 @@ typedef struct StrfenceCStrWriteResult {
 
 /** Plan describing a `\0`-to-U+FFFD sanitized prefix within a byte budget. */
 typedef struct StrfenceNulSanitizedPlan {
+    /** Byte length of the raw input prefix (`input[0..retained_len]`) whose sanitized output
+     * fits within `max_bytes`. */
     size_t retained_len;
+    /** UTF-8 byte length of that prefix after replacing each `\0` with U+FFFD (3 bytes). */
     size_t sanitized_len;
+    /** Length of the whole `input` in bytes. */
     size_t original_len;
+    /** Input bytes omitted from the retained prefix (`original_len - retained_len`). */
     size_t dropped_bytes;
+    /** True when the retained prefix contains at least one `\0`, which the output replaces. */
     bool had_nul;
+    /** True when the budget removed any input bytes. */
     bool was_truncated;
 } StrfenceNulSanitizedPlan;
 
@@ -349,49 +435,85 @@ typedef struct StrfenceUntilNulPlan {
 
 /** Result of writing `\0`-to-U+FFFD sanitized text into a caller buffer. */
 typedef struct StrfenceNulSanitizedWriteResult {
+    /** Sanitized UTF-8 payload bytes written to `dst`, excluding any trailing `\0`. */
     size_t written_bytes;
+    /** Byte length of the raw `input` prefix that the written output represents. */
     size_t raw_prefix_len;
+    /** Length of the whole `input` in bytes. */
     size_t original_len;
+    /** Input bytes omitted (`original_len - raw_prefix_len`). */
     size_t dropped_bytes;
+    /** True when an interior `\0` in the written prefix was replaced with U+FFFD. */
     bool had_nul;
+    /** True when a trailing `\0` byte was written after the payload. */
     bool nul_terminated;
+    /** True when `dst` was too short for the whole sanitized input. */
     bool was_truncated;
 } StrfenceNulSanitizedWriteResult;
 
 /** Match result for display hygiene `first_*` functions. */
 typedef struct StrfenceHygieneMatch {
+    /** True when a control was found; every other field is zero when it is false. */
     bool found;
+    /** Byte offset of the found control within `input`. */
     size_t byte_offset;
+    /** Code point of the found control. */
     uint32_t codepoint;
 } StrfenceHygieneMatch;
 
 /** Result of finalizing an in-place JSON-, URL-, or XML-encoded writer. */
 typedef struct StrfenceEncodedWriteResult {
+    /** Encoded UTF-8 bytes written into `dst` (JSON-escaped, percent-encoded, or XML-escaped). */
     size_t written_bytes;
+    /** Raw unencoded input bytes represented by the output written so far. */
     size_t retained_raw_bytes;
+    /** Total raw bytes passed to the writer across all `*_writer_write` calls, dropped bytes
+     * included. */
     size_t original_len;
+    /** Raw input bytes omitted from the output (`original_len - retained_raw_bytes`). */
     size_t dropped_bytes;
+    /** True when any formatted scalar could not fit within the capacity after encoding. */
     bool was_truncated;
 } StrfenceEncodedWriteResult;
 
 /** Result of finalizing an in-place bounded UTF-8 writer with optional suffix. */
 typedef struct StrfenceBoundedWriteResult {
+    /** UTF-8 bytes written into `dst`: the retained prefix plus any appended truncation suffix. */
     size_t written_bytes;
+    /** Original formatted input bytes retained in `dst` before any appended truncation suffix. */
     size_t retained_prefix_bytes;
+    /** Total formatted bytes passed to the writer, including bytes received after truncation
+     * began. */
     size_t original_len;
+    /** Original input bytes omitted (`original_len - retained_prefix_bytes`); an appended
+     * truncation suffix is not counted. */
     size_t dropped_bytes;
+    /** True when any formatted bytes exceeded the `dst` capacity. */
     bool was_truncated;
+    /** True when the truncation suffix was appended after the retained prefix. */
     bool suffix_applied;
 } StrfenceBoundedWriteResult;
 
 /** Result of finalizing an in-place NUL-terminated C-FFI writer. */
 typedef struct StrfenceBoundedCStrResult {
+    /** UTF-8 payload bytes written into `dst`, excluding the trailing `\0` and including an
+     * appended truncation suffix. */
     size_t written_bytes;
+    /** Raw formatted input bytes represented by the payload before any appended truncation
+     * suffix. */
     size_t retained_raw_bytes;
+    /** Total raw bytes passed to the writer across all `*_writer_write` calls, dropped bytes
+     * included. */
     size_t original_len;
+    /** Raw input bytes omitted from the payload (`original_len - retained_raw_bytes`); an
+     * appended truncation suffix is not counted. */
     size_t dropped_bytes;
+    /** True when payload capacity or an interior `\0` omitted any formatted input bytes. */
     bool was_truncated;
+    /** True when a trailing `\0` was written (false only when `dst_len == 0`). */
     bool nul_terminated;
+    /** True when an interior `\0` was encountered: it stopped the `nul_sanitized = false`
+     * policy, or was replaced with U+FFFD under `nul_sanitized = true`. */
     bool had_nul;
     /** True when a truncation suffix was appended before the `\0`: payload capacity (never an
      * interior `\0`) truncated the formatted input and the suffix fits the payload capacity.
@@ -932,6 +1054,12 @@ void strfence_stream_chunker_deinit(StrfenceStreamChunker *storage);
 /* Preview: Line & Word Clamping                                              */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to the longest
+ * prefix of whole LF/CRLF lines within `max_bytes`, backing up to the last `\n` inside the cap
+ * and never leaving an orphan `\r` of a `\r\n`. When the first line alone exceeds the cap,
+ * falls back to a scalar boundary. `input_len` and `max_bytes` are UTF-8 bytes.
+ */
 StrfenceStatus strfence_preview_clamp_lines(
     const uint8_t *input,
     size_t input_len,
@@ -940,6 +1068,12 @@ StrfenceStatus strfence_preview_clamp_lines(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to whole LF/CRLF
+ * lines within `max_bytes`, reserving `suffix_bytes` of that budget only when truncation
+ * occurs, so the retained prefix then ends a line within `max_bytes - suffix_bytes`
+ * (saturating). `input_len`, `max_bytes`, and `suffix_bytes` are UTF-8 bytes.
+ */
 StrfenceStatus strfence_preview_clamp_lines_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -949,6 +1083,13 @@ StrfenceStatus strfence_preview_clamp_lines_for_suffix(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to at most
+ * `max_lines` lines (a trailing `\n` or `\r\n` terminates the last line rather than starting a
+ * new one) and at most `max_bytes`, cutting before the `max_lines`-th line terminator or at
+ * the last whole line within the byte cap, whichever comes first. `input_len` and `max_bytes`
+ * are UTF-8 bytes; `max_lines` counts lines.
+ */
 StrfenceStatus strfence_preview_clamp_max_lines(
     const uint8_t *input,
     size_t input_len,
@@ -958,6 +1099,12 @@ StrfenceStatus strfence_preview_clamp_max_lines(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to a Unicode
+ * whitespace word boundary within `max_bytes`, trimming the whitespace before the cut. When
+ * no non-empty word boundary exists inside the cap, falls back to a scalar boundary.
+ * `input_len` and `max_bytes` are UTF-8 bytes.
+ */
 StrfenceStatus strfence_preview_clamp_words(
     const uint8_t *input,
     size_t input_len,
@@ -966,6 +1113,11 @@ StrfenceStatus strfence_preview_clamp_words(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to a Unicode
+ * whitespace word boundary within `max_bytes`, reserving `suffix_bytes` of that budget only
+ * when truncation occurs. `input_len`, `max_bytes`, and `suffix_bytes` are UTF-8 bytes.
+ */
 StrfenceStatus strfence_preview_clamp_words_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -979,6 +1131,12 @@ StrfenceStatus strfence_preview_clamp_words_for_suffix(
 /* UTF-16 Code-Unit Budgets                                                   */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes its exact UTF-16
+ * length to `*out_utf16_len`: one code unit per scalar below U+10000 and two (a surrogate
+ * pair) per supplementary scalar. `input_len` is the UTF-8 byte length of `input`;
+ * `*out_utf16_len` counts UTF-16 code units.
+ */
 StrfenceStatus strfence_utf16_len(
     const uint8_t *input,
     size_t input_len,
@@ -986,6 +1144,11 @@ StrfenceStatus strfence_utf16_len(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to the longest
+ * prefix whose UTF-16 encoding uses at most `max_units` code units, never splitting a scalar
+ * or a surrogate pair. `input_len` is UTF-8 bytes; `max_units` counts UTF-16 code units.
+ */
 StrfenceStatus strfence_utf16_clamp(
     const uint8_t *input,
     size_t input_len,
@@ -994,6 +1157,13 @@ StrfenceStatus strfence_utf16_clamp(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to at most
+ * `max_units` UTF-16 code units, reserving `suffix_units` of them only when the input exceeds
+ * `max_units` (`was_truncated`), so the retained prefix then fits within
+ * `max_units - suffix_units` (saturating). `input_len` is UTF-8 bytes; `max_units` and
+ * `suffix_units` count UTF-16 code units.
+ */
 StrfenceStatus strfence_utf16_clamp_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -1007,6 +1177,13 @@ StrfenceStatus strfence_utf16_clamp_for_suffix(
 /* RFC 8259 JSON Escaping Budgets                                             */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes the exact byte
+ * length of its RFC 8259 JSON string escaping to `*out_escaped_len`, excluding the
+ * surrounding quotes: `"` and `\` escape to 2 bytes, `\b`, `\t`, `\n`, `\f`, and `\r` to 2
+ * bytes, every other control byte `0x00..=0x1F` to a 6-byte `\u00xx`, and every other scalar
+ * passes through verbatim. `input_len` is UTF-8 bytes; `*out_escaped_len` counts escaped bytes.
+ */
 StrfenceStatus strfence_json_escaped_len(
     const uint8_t *input,
     size_t input_len,
@@ -1014,6 +1191,12 @@ StrfenceStatus strfence_json_escaped_len(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to the longest
+ * prefix whose RFC 8259 JSON escaping (excluding the surrounding quotes) fits within
+ * `max_escaped_bytes`; an escape sequence is never split. `input_len` is UTF-8 bytes;
+ * `max_escaped_bytes` counts escaped bytes.
+ */
 StrfenceStatus strfence_json_clamp(
     const uint8_t *input,
     size_t input_len,
@@ -1022,6 +1205,12 @@ StrfenceStatus strfence_json_clamp(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to an RFC 8259
+ * JSON-escaped budget of `max_escaped_bytes`, reserving `suffix_escaped_bytes` of it only
+ * when truncation occurs (`was_truncated`). `input_len` is UTF-8 bytes; `max_escaped_bytes`
+ * and `suffix_escaped_bytes` count escaped bytes.
+ */
 StrfenceStatus strfence_json_clamp_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -1031,6 +1220,16 @@ StrfenceStatus strfence_json_clamp_for_suffix(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes the longest fitting
+ * RFC 8259 JSON-escaped prefix into `dst`. A `dst` too short for the whole escaped input, even
+ * `dst_len == 0`, is not an error (see the Short destination contract): the function returns
+ * STRFENCE_STATUS_OK with `was_truncated = true` after writing only whole escape sequences.
+ * The only error statuses are STRFENCE_STATUS_NULL_POINTER,
+ * STRFENCE_STATUS_LENGTH_OVERFLOW, STRFENCE_STATUS_INVALID_ARGUMENT (overlapping `dst` and
+ * `input`, or a misaligned out-pointer), and STRFENCE_STATUS_INVALID_UTF8. `dst_len` and
+ * `input_len` are bytes.
+ */
 StrfenceStatus strfence_json_write_into(
     uint8_t *dst,
     size_t dst_len,
@@ -1044,6 +1243,11 @@ StrfenceStatus strfence_json_write_into(
 /* RFC 4180 CSV Field Budgets                                                 */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes `true` to
+ * `*out_needs_quoting` if and only if `input` contains `,`, `"`, `\r`, or `\n`.
+ * `input_len` is UTF-8 bytes.
+ */
 StrfenceStatus strfence_csv_needs_quoting(
     const uint8_t *input,
     size_t input_len,
@@ -1051,6 +1255,12 @@ StrfenceStatus strfence_csv_needs_quoting(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes its exact RFC 4180
+ * field byte length to `*out_encoded_len`: the 2 surrounding quote bytes when `input` contains
+ * `,`, `"`, `\r`, or `\n`, plus 2 bytes for every `"` (each doubles to `""`). `input_len` is
+ * UTF-8 bytes; `*out_encoded_len` counts encoded bytes.
+ */
 StrfenceStatus strfence_csv_field_len(
     const uint8_t *input,
     size_t input_len,
@@ -1058,6 +1268,14 @@ StrfenceStatus strfence_csv_field_len(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to the longest
+ * prefix whose RFC 4180 field encoding fits within `max_encoded_bytes`, never leaving an
+ * unclosed quote or splitting a scalar. When the budget cannot hold the 2-byte quote transition
+ * that the first `,`, `"`, `\r`, or `\n` triggers, the prefix stops before it and stays
+ * unquoted (`needs_quoting = false`). `input_len` is UTF-8 bytes; `max_encoded_bytes` counts
+ * encoded bytes.
+ */
 StrfenceStatus strfence_csv_clamp(
     const uint8_t *input,
     size_t input_len,
@@ -1066,6 +1284,14 @@ StrfenceStatus strfence_csv_clamp(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to an RFC 4180
+ * field budget of `max_encoded_bytes`, reserving `suffix_bytes` of it only when truncation
+ * occurs (`was_truncated`). `suffix_bytes` is the length of a plain marker that contains none
+ * of `,`, `"`, `\r`, or `\n`; when `needs_quoting` is true the caller emits that marker
+ * inside the closing quote. `input_len` is UTF-8 bytes; `max_encoded_bytes` and
+ * `suffix_bytes` count bytes.
+ */
 StrfenceStatus strfence_csv_clamp_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -1075,6 +1301,16 @@ StrfenceStatus strfence_csv_clamp_for_suffix(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes the longest fitting
+ * RFC 4180 CSV field into `dst`, quoted with doubled `"` bytes when the written prefix needs
+ * quoting. A `dst` too short for the whole encoded field, even `dst_len == 0`, is not an error
+ * (see the Short destination contract): the function returns STRFENCE_STATUS_OK with
+ * `was_truncated = true` after writing only whole escape items. The only error statuses are
+ * STRFENCE_STATUS_NULL_POINTER, STRFENCE_STATUS_LENGTH_OVERFLOW,
+ * STRFENCE_STATUS_INVALID_ARGUMENT (overlapping `dst` and `input`, or a misaligned
+ * out-pointer), and STRFENCE_STATUS_INVALID_UTF8. `dst_len` and `input_len` are bytes.
+ */
 StrfenceStatus strfence_csv_write_into(
     uint8_t *dst,
     size_t dst_len,
@@ -1088,6 +1324,13 @@ StrfenceStatus strfence_csv_write_into(
 /* RFC 3986 URL Percent-Encoding Budgets                                      */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes its exact RFC 3986
+ * percent-encoded byte length to `*out_encoded_len`: every byte outside the unreserved set
+ * `A-Z a-z 0-9 - . _ ~` becomes a 3-byte uppercase `%XX` triplet, so a UTF-8 scalar of
+ * `k` bytes expands to `3 * k` encoded bytes. `input_len` is UTF-8 bytes;
+ * `*out_encoded_len` counts encoded bytes.
+ */
 StrfenceStatus strfence_url_percent_encoded_len(
     const uint8_t *input,
     size_t input_len,
@@ -1095,6 +1338,12 @@ StrfenceStatus strfence_url_percent_encoded_len(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to the longest
+ * prefix whose RFC 3986 percent-encoding fits within `max_encoded_bytes`; a scalar and its
+ * `%XX` triplets are never split. `input_len` is UTF-8 bytes; `max_encoded_bytes` counts
+ * encoded bytes.
+ */
 StrfenceStatus strfence_url_clamp(
     const uint8_t *input,
     size_t input_len,
@@ -1103,6 +1352,12 @@ StrfenceStatus strfence_url_clamp(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to an RFC 3986
+ * percent-encoded budget of `max_encoded_bytes`, reserving `suffix_encoded_bytes` of it only
+ * when truncation occurs (`was_truncated`). `input_len` is UTF-8 bytes; `max_encoded_bytes`
+ * and `suffix_encoded_bytes` count encoded bytes.
+ */
 StrfenceStatus strfence_url_clamp_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -1112,6 +1367,16 @@ StrfenceStatus strfence_url_clamp_for_suffix(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes the longest fitting
+ * RFC 3986 percent-encoded prefix into `dst`. A `dst` too short for the whole encoded input,
+ * even `dst_len == 0`, is not an error (see the Short destination contract): the function
+ * returns STRFENCE_STATUS_OK with `was_truncated = true` after writing only whole escape
+ * items. The only error statuses are STRFENCE_STATUS_NULL_POINTER,
+ * STRFENCE_STATUS_LENGTH_OVERFLOW, STRFENCE_STATUS_INVALID_ARGUMENT (overlapping `dst` and
+ * `input`, or a misaligned out-pointer), and STRFENCE_STATUS_INVALID_UTF8. `dst_len` and
+ * `input_len` are bytes.
+ */
 StrfenceStatus strfence_url_write_into(
     uint8_t *dst,
     size_t dst_len,
@@ -1125,6 +1390,12 @@ StrfenceStatus strfence_url_write_into(
 /* XML/HTML Escaping Budgets                                                  */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes its exact XML/HTML
+ * escaped byte length to `*out_escaped_len`: `&` becomes `&amp;`, `<` `&lt;`, `>` `&gt;`,
+ * `"` `&quot;`, and `'` `&#39;`, while every other scalar passes through verbatim.
+ * `input_len` is UTF-8 bytes; `*out_escaped_len` counts escaped bytes.
+ */
 StrfenceStatus strfence_xml_escaped_len(
     const uint8_t *input,
     size_t input_len,
@@ -1132,6 +1403,11 @@ StrfenceStatus strfence_xml_escaped_len(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to the longest
+ * prefix whose XML/HTML escaping fits within `max_escaped_bytes`; an entity reference is never
+ * split. `input_len` is UTF-8 bytes; `max_escaped_bytes` counts escaped bytes.
+ */
 StrfenceStatus strfence_xml_clamp(
     const uint8_t *input,
     size_t input_len,
@@ -1140,6 +1416,12 @@ StrfenceStatus strfence_xml_clamp(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to an XML/HTML
+ * escaped budget of `max_escaped_bytes`, reserving `suffix_escaped_bytes` of it only when
+ * truncation occurs (`was_truncated`). `input_len` is UTF-8 bytes; `max_escaped_bytes` and
+ * `suffix_escaped_bytes` count escaped bytes.
+ */
 StrfenceStatus strfence_xml_clamp_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -1149,6 +1431,15 @@ StrfenceStatus strfence_xml_clamp_for_suffix(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes the longest fitting
+ * XML/HTML-escaped prefix into `dst`. A `dst` too short for the whole escaped input, even
+ * `dst_len == 0`, is not an error (see the Short destination contract): the function returns
+ * STRFENCE_STATUS_OK with `was_truncated = true` after writing only whole escape items. The
+ * only error statuses are STRFENCE_STATUS_NULL_POINTER, STRFENCE_STATUS_LENGTH_OVERFLOW,
+ * STRFENCE_STATUS_INVALID_ARGUMENT (overlapping `dst` and `input`, or a misaligned
+ * out-pointer), and STRFENCE_STATUS_INVALID_UTF8. `dst_len` and `input_len` are bytes.
+ */
 StrfenceStatus strfence_xml_write_into(
     uint8_t *dst,
     size_t dst_len,
@@ -1166,7 +1457,10 @@ StrfenceStatus strfence_xml_write_into(
  * Validates the whole of `input` (see the Validation contract) and clamps to the longest
  * NUL-free prefix within `max_bytes`: the first `\0`, or `max_bytes` floored to a scalar
  * boundary, whichever comes first. A malformed byte past the `\0` or past `max_bytes`
- * still returns STRFENCE_STATUS_INVALID_UTF8.
+ * still returns STRFENCE_STATUS_INVALID_UTF8. `out_result->was_truncated` is true whenever
+ * an interior `\0` or the byte cap stopped the scan (`retained_len < input_len`); use
+ * `strfence_cstr_clamp_until_nul_plan` to tell the two apart. `input_len` and `max_bytes`
+ * are UTF-8 bytes.
  */
 StrfenceStatus strfence_cstr_clamp_until_nul(
     const uint8_t *input,
@@ -1225,8 +1519,13 @@ StrfenceStatus strfence_cstr_clamp_until_nul_trusted(
 
 /**
  * Validates the whole of `input` (see the Validation contract) and writes a NUL-free,
- * scalar-clamped prefix plus a trailing `\0` into `dst`. An undersized `dst` reports
- * truncation, never STRFENCE_STATUS_BUFFER_TOO_SMALL.
+ * scalar-clamped prefix plus a trailing `\0` into `dst`. A `dst` too short for the whole
+ * input, even `dst_len == 0`, is not an error (see the Short destination contract): the
+ * function returns STRFENCE_STATUS_OK with `was_truncated = true`, never
+ * STRFENCE_STATUS_BUFFER_TOO_SMALL. The only error statuses are STRFENCE_STATUS_NULL_POINTER,
+ * STRFENCE_STATUS_LENGTH_OVERFLOW, STRFENCE_STATUS_INVALID_ARGUMENT (overlapping `dst` and
+ * `input`, or a misaligned out-pointer), and STRFENCE_STATUS_INVALID_UTF8. `dst_len` and
+ * `input_len` are bytes.
  */
 StrfenceStatus strfence_cstr_write_prefix(
     uint8_t *dst,
@@ -1291,7 +1590,13 @@ StrfenceStatus strfence_cstr_clamp_nul_sanitized_for_suffix(
 /**
  * Validates the whole of `input` (see the Validation contract) and writes a `\0`-to-U+FFFD
  * sanitized prefix into `dst`, with a trailing `\0` when `nul_terminate` is true and
- * `dst_len > 0`.
+ * `dst_len > 0`. A `dst` too short for the whole sanitized input, even `dst_len == 0`, is not
+ * an error (see the Short destination contract): the function returns STRFENCE_STATUS_OK with
+ * `was_truncated = true` after writing only whole items, so a U+FFFD replacement is never
+ * split. The only error statuses are STRFENCE_STATUS_NULL_POINTER,
+ * STRFENCE_STATUS_LENGTH_OVERFLOW, STRFENCE_STATUS_INVALID_ARGUMENT (overlapping `dst` and
+ * `input`, or a misaligned out-pointer), and STRFENCE_STATUS_INVALID_UTF8. `dst_len` and
+ * `input_len` are bytes.
  */
 StrfenceStatus strfence_cstr_write_nul_sanitized(
     uint8_t *dst,
@@ -1319,57 +1624,125 @@ StrfenceStatus strfence_cstr_write_nul_sanitized(
  * truncation and ignores later payload while still counting `original_len`.
  */
 
+/** Byte size of an in-place `StrfenceJsonWriter` (<= STRFENCE_WRITER_SIZE). */
 size_t strfence_json_writer_sizeof(void);
+/** Required alignment of an in-place `StrfenceJsonWriter` (<= STRFENCE_WRITER_ALIGN). */
 size_t strfence_json_writer_alignof(void);
+/**
+ * Initializes an in-place RFC 8259 JSON-escaping writer over `dst` (at most `dst_len` bytes) in
+ * caller-provided storage (`STRFENCE_WRITER_STORAGE`). Performs no heap allocation. `dst` must
+ * remain valid and unmodified until `strfence_json_writer_finish`. `dst_len` is bytes.
+ */
 StrfenceStatus strfence_json_writer_init(StrfenceJsonWriter *writer, uint8_t *dst, size_t dst_len);
+/** Returns in `*out` the total encoded byte capacity of `writer`: the `dst_len` passed to
+ * `strfence_json_writer_init`. */
 StrfenceStatus strfence_json_writer_capacity(const StrfenceJsonWriter *writer, size_t *out);
+/** Returns in `*out` the JSON-escaped bytes written so far. */
 StrfenceStatus strfence_json_writer_written_bytes(const StrfenceJsonWriter *writer, size_t *out);
+/** Returns in `*out` the raw unescaped input bytes represented by the output written so far. */
 StrfenceStatus strfence_json_writer_retained_raw_bytes(const StrfenceJsonWriter *writer, size_t *out);
+/** Returns in `*out` the total raw bytes passed to `writer`, including dropped bytes. */
 StrfenceStatus strfence_json_writer_original_len(const StrfenceJsonWriter *writer, size_t *out);
+/** Returns in `*out` whether encoded output has exceeded the writer capacity. */
 StrfenceStatus strfence_json_writer_was_truncated(const StrfenceJsonWriter *writer, bool *out);
+/**
+ * Validates `input` as strict UTF-8 completely (`input_len` is its byte length), then encodes
+ * it into `writer` without splitting a scalar or escape sequence. A failed validation leaves
+ * `writer` untouched.
+ */
 StrfenceStatus strfence_json_writer_write(
     StrfenceJsonWriter *writer,
     const uint8_t *input,
     size_t input_len,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
+/** Finalizes `writer` and writes the summary to `out_result`. The storage may be reused
+ * afterwards. */
 StrfenceStatus strfence_json_writer_finish(StrfenceJsonWriter *writer, StrfenceEncodedWriteResult *out_result);
 
+/** Byte size of an in-place `StrfenceUrlWriter` (<= STRFENCE_WRITER_SIZE). */
 size_t strfence_url_writer_sizeof(void);
+/** Required alignment of an in-place `StrfenceUrlWriter` (<= STRFENCE_WRITER_ALIGN). */
 size_t strfence_url_writer_alignof(void);
+/**
+ * Initializes an in-place RFC 3986 percent-encoding writer over `dst` (at most `dst_len` bytes)
+ * in caller-provided storage (`STRFENCE_WRITER_STORAGE`). Performs no heap allocation. `dst`
+ * must remain valid and unmodified until `strfence_url_writer_finish`. `dst_len` is bytes.
+ */
 StrfenceStatus strfence_url_writer_init(StrfenceUrlWriter *writer, uint8_t *dst, size_t dst_len);
+/** Returns in `*out` the total encoded byte capacity of `writer`: the `dst_len` passed to
+ * `strfence_url_writer_init`. */
 StrfenceStatus strfence_url_writer_capacity(const StrfenceUrlWriter *writer, size_t *out);
+/** Returns in `*out` the percent-encoded bytes written so far. */
 StrfenceStatus strfence_url_writer_written_bytes(const StrfenceUrlWriter *writer, size_t *out);
+/** Returns in `*out` the raw unencoded input bytes represented by the output written so far. */
 StrfenceStatus strfence_url_writer_retained_raw_bytes(const StrfenceUrlWriter *writer, size_t *out);
+/** Returns in `*out` the total raw bytes passed to `writer`, including dropped bytes. */
 StrfenceStatus strfence_url_writer_original_len(const StrfenceUrlWriter *writer, size_t *out);
+/** Returns in `*out` whether encoded output has exceeded the writer capacity. */
 StrfenceStatus strfence_url_writer_was_truncated(const StrfenceUrlWriter *writer, bool *out);
+/**
+ * Validates `input` as strict UTF-8 completely (`input_len` is its byte length), then encodes
+ * it into `writer` without splitting a scalar or `%XX` triplet. A failed validation leaves
+ * `writer` untouched.
+ */
 StrfenceStatus strfence_url_writer_write(
     StrfenceUrlWriter *writer,
     const uint8_t *input,
     size_t input_len,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
+/** Finalizes `writer` and writes the summary to `out_result`. The storage may be reused
+ * afterwards. */
 StrfenceStatus strfence_url_writer_finish(StrfenceUrlWriter *writer, StrfenceEncodedWriteResult *out_result);
 
+/** Byte size of an in-place `StrfenceXmlWriter` (<= STRFENCE_WRITER_SIZE). */
 size_t strfence_xml_writer_sizeof(void);
+/** Required alignment of an in-place `StrfenceXmlWriter` (<= STRFENCE_WRITER_ALIGN). */
 size_t strfence_xml_writer_alignof(void);
+/**
+ * Initializes an in-place XML/HTML-escaping writer over `dst` (at most `dst_len` bytes) in
+ * caller-provided storage (`STRFENCE_WRITER_STORAGE`). Performs no heap allocation. `dst` must
+ * remain valid and unmodified until `strfence_xml_writer_finish`. `dst_len` is bytes.
+ */
 StrfenceStatus strfence_xml_writer_init(StrfenceXmlWriter *writer, uint8_t *dst, size_t dst_len);
+/** Returns in `*out` the total encoded byte capacity of `writer`: the `dst_len` passed to
+ * `strfence_xml_writer_init`. */
 StrfenceStatus strfence_xml_writer_capacity(const StrfenceXmlWriter *writer, size_t *out);
+/** Returns in `*out` the XML/HTML-escaped bytes written so far. */
 StrfenceStatus strfence_xml_writer_written_bytes(const StrfenceXmlWriter *writer, size_t *out);
+/** Returns in `*out` the raw unescaped input bytes represented by the output written so far. */
 StrfenceStatus strfence_xml_writer_retained_raw_bytes(const StrfenceXmlWriter *writer, size_t *out);
+/** Returns in `*out` the total raw bytes passed to `writer`, including dropped bytes. */
 StrfenceStatus strfence_xml_writer_original_len(const StrfenceXmlWriter *writer, size_t *out);
+/** Returns in `*out` whether encoded output has exceeded the writer capacity. */
 StrfenceStatus strfence_xml_writer_was_truncated(const StrfenceXmlWriter *writer, bool *out);
+/**
+ * Validates `input` as strict UTF-8 completely (`input_len` is its byte length), then encodes
+ * it into `writer` without splitting a scalar or entity reference. A failed validation leaves
+ * `writer` untouched.
+ */
 StrfenceStatus strfence_xml_writer_write(
     StrfenceXmlWriter *writer,
     const uint8_t *input,
     size_t input_len,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
+/** Finalizes `writer` and writes the summary to `out_result`. The storage may be reused
+ * afterwards. */
 StrfenceStatus strfence_xml_writer_finish(StrfenceXmlWriter *writer, StrfenceEncodedWriteResult *out_result);
 
+/** Byte size of an in-place `StrfenceCStrWriter` (<= STRFENCE_WRITER_SIZE). */
 size_t strfence_cstr_writer_sizeof(void);
+/** Required alignment of an in-place `StrfenceCStrWriter` (<= STRFENCE_WRITER_ALIGN). */
 size_t strfence_cstr_writer_alignof(void);
-/** `nul_sanitized = false` stops before the first interior `\0`; `true` replaces each with U+FFFD. */
+/**
+ * Initializes an in-place NUL-terminated C-FFI writer over `dst` (at most `dst_len` bytes) in
+ * caller-provided storage (`STRFENCE_WRITER_STORAGE`), reserving one trailing `\0` byte
+ * whenever `dst_len > 0`. `nul_sanitized = false` stops before the first interior `\0`; `true`
+ * replaces each with U+FFFD. Performs no heap allocation. `dst` must remain valid and
+ * unmodified until `strfence_cstr_writer_finish`. `dst_len` is bytes.
+ */
 StrfenceStatus strfence_cstr_writer_init(
     StrfenceCStrWriter *writer,
     uint8_t *dst,
@@ -1398,15 +1771,27 @@ StrfenceStatus strfence_cstr_writer_init_with_suffix(
     size_t suffix_len,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
+/** Returns in `*out` the total byte capacity of `writer`, the `dst_len` passed to
+ * `strfence_cstr_writer_init`, including the reserved trailing `\0`. */
 StrfenceStatus strfence_cstr_writer_capacity(const StrfenceCStrWriter *writer, size_t *out);
-/** Returns the payload capacity (`dst_len - 1`) of `writer`; a suffix passed to
+/** Returns the payload capacity (`dst_len - 1`) of `writer` in `*out`; a suffix passed to
  * `strfence_cstr_writer_init_with_suffix` is carved out of it only once output overflows. */
 StrfenceStatus strfence_cstr_writer_payload_capacity(const StrfenceCStrWriter *writer, size_t *out);
+/** Returns in `*out` the payload bytes written so far, excluding the trailing `\0`. */
 StrfenceStatus strfence_cstr_writer_written_bytes(const StrfenceCStrWriter *writer, size_t *out);
+/** Returns in `*out` the raw input bytes represented by the payload written so far. */
 StrfenceStatus strfence_cstr_writer_retained_raw_bytes(const StrfenceCStrWriter *writer, size_t *out);
+/** Returns in `*out` the total raw bytes passed to `writer`, including dropped bytes. */
 StrfenceStatus strfence_cstr_writer_original_len(const StrfenceCStrWriter *writer, size_t *out);
+/** Returns in `*out` whether payload capacity or an interior `\0` has truncated `writer`: an
+ * interior `\0` counts as truncation under both policies. */
 StrfenceStatus strfence_cstr_writer_was_truncated(const StrfenceCStrWriter *writer, bool *out);
+/** Returns in `*out` whether an interior `\0` has been encountered by `writer`. */
 StrfenceStatus strfence_cstr_writer_had_nul(const StrfenceCStrWriter *writer, bool *out);
+/**
+ * Validates `input` as strict UTF-8 completely (`input_len` is its byte length), then writes it
+ * into the C-FFI `writer` under its NUL policy. A failed validation leaves `writer` untouched.
+ */
 StrfenceStatus strfence_cstr_writer_write(
     StrfenceCStrWriter *writer,
     const uint8_t *input,
@@ -1418,7 +1803,9 @@ StrfenceStatus strfence_cstr_writer_write(
  * which `retained_raw_bytes` and `dropped_bytes` do not. */
 StrfenceStatus strfence_cstr_writer_finish(StrfenceCStrWriter *writer, StrfenceBoundedCStrResult *out_result);
 
+/** Byte size of an in-place `StrfenceBoundedWriter` (<= STRFENCE_WRITER_SIZE). */
 size_t strfence_bounded_writer_sizeof(void);
+/** Required alignment of an in-place `StrfenceBoundedWriter` (<= STRFENCE_WRITER_ALIGN). */
 size_t strfence_bounded_writer_alignof(void);
 /**
  * Initializes a bounded UTF-8 writer with an optional truncation `suffix` (appended only once
@@ -1435,20 +1822,34 @@ StrfenceStatus strfence_bounded_writer_init(
 );
 /** Returns the `dst_len` passed to `strfence_bounded_writer_init`; the suffix is reserved only once output overflows. */
 StrfenceStatus strfence_bounded_writer_capacity(const StrfenceBoundedWriter *writer, size_t *out);
+/** Returns in `*out` the total raw bytes passed to `writer`, including dropped bytes. */
 StrfenceStatus strfence_bounded_writer_original_len(const StrfenceBoundedWriter *writer, size_t *out);
+/** Returns in `*out` whether formatted output has exceeded the writer capacity. */
 StrfenceStatus strfence_bounded_writer_was_truncated(const StrfenceBoundedWriter *writer, bool *out);
+/**
+ * Validates `input` as strict UTF-8 completely (`input_len` is its byte length), then writes it
+ * into the bounded `writer`. A failed validation leaves `writer` untouched.
+ */
 StrfenceStatus strfence_bounded_writer_write(
     StrfenceBoundedWriter *writer,
     const uint8_t *input,
     size_t input_len,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
+/** Finalizes `writer`, appending the suffix when applicable, and reports the summary to
+ * `out_result`. */
 StrfenceStatus strfence_bounded_writer_finish(StrfenceBoundedWriter *writer, StrfenceBoundedWriteResult *out_result);
 
 /* -------------------------------------------------------------------------- */
 /* Display Hygiene                                                            */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes `true` to
+ * `*out_found` when it contains any of the 12 Unicode bidirectional formatting, override,
+ * isolate, and mark controls covered by Trojan Source (`CVE-2021-42574`). `input_len` is UTF-8
+ * bytes.
+ */
 StrfenceStatus strfence_hygiene_contains_bidi_control(
     const uint8_t *input,
     size_t input_len,
@@ -1456,6 +1857,11 @@ StrfenceStatus strfence_hygiene_contains_bidi_control(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and fills `out_match` with the
+ * byte offset and code point of the first Unicode bidirectional control, or with `found = false`
+ * (all other fields zero) when there is none. `input_len` is UTF-8 bytes.
+ */
 StrfenceStatus strfence_hygiene_first_bidi_control(
     const uint8_t *input,
     size_t input_len,
@@ -1463,6 +1869,12 @@ StrfenceStatus strfence_hygiene_first_bidi_control(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes `true` to
+ * `*out_found` when it contains an unsafe display control: a C0 control other than `\t`, `\n`,
+ * and `\r` (including `\0` and ESC `\x1b`), ASCII DEL (`\x7f`), a C1 control
+ * (`U+0080..=U+009F`), or a bidirectional control. `input_len` is UTF-8 bytes.
+ */
 StrfenceStatus strfence_hygiene_contains_unsafe_display_control(
     const uint8_t *input,
     size_t input_len,
@@ -1470,6 +1882,12 @@ StrfenceStatus strfence_hygiene_contains_unsafe_display_control(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and fills `out_match` with the
+ * first unsafe display control (the class of `strfence_hygiene_contains_unsafe_display_control`),
+ * or with `found = false` when all of `input` is safe for plain display. `input_len` is UTF-8
+ * bytes.
+ */
 StrfenceStatus strfence_hygiene_first_unsafe_display_control(
     const uint8_t *input,
     size_t input_len,
@@ -1477,6 +1895,11 @@ StrfenceStatus strfence_hygiene_first_unsafe_display_control(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes `true` to
+ * `*out_found` when it contains `U+2028` (line separator) or `U+2029` (paragraph separator).
+ * `input_len` is UTF-8 bytes.
+ */
 StrfenceStatus strfence_hygiene_contains_line_separator_control(
     const uint8_t *input,
     size_t input_len,
@@ -1484,6 +1907,11 @@ StrfenceStatus strfence_hygiene_contains_line_separator_control(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and fills `out_match` with the
+ * first `U+2028`/`U+2029` separator, or with `found = false` when there is none. `input_len`
+ * is UTF-8 bytes.
+ */
 StrfenceStatus strfence_hygiene_first_line_separator_control(
     const uint8_t *input,
     size_t input_len,
@@ -1491,6 +1919,11 @@ StrfenceStatus strfence_hygiene_first_line_separator_control(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes `true` to
+ * `*out_found` when it contains a bare carriage return (a `\r` not followed by `\n`).
+ * `input_len` is UTF-8 bytes.
+ */
 StrfenceStatus strfence_hygiene_contains_bare_cr(
     const uint8_t *input,
     size_t input_len,
@@ -1498,6 +1931,11 @@ StrfenceStatus strfence_hygiene_contains_bare_cr(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and fills `out_match` with the
+ * byte offset and code point (`\r`) of the first bare carriage return, or with `found = false`
+ * when there is none. `input_len` is UTF-8 bytes.
+ */
 StrfenceStatus strfence_hygiene_first_bare_cr(
     const uint8_t *input,
     size_t input_len,

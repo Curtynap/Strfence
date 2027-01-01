@@ -141,8 +141,11 @@ cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.
 ### C99/C11 FFI bindings (`bindings/c`)
 
 Run the offline FFI Rust tests, formatter, and Clippy, then build the release
-static library and run the C11 smoke test through the driver, which uses `cc`
-on POSIX hosts and MSVC through `vswhere` on Windows:
+static library and run the smoke test through the driver, which uses `cc`
+and `c++` on POSIX hosts and MSVC through `vswhere` on Windows. The driver
+links and runs the smoke test as strict C11 and then as strict C99, C17,
+C++17, and C++20 (MSVC has no C99 mode, so the Windows matrix is C11, C17,
+C++17, and C++20), enforcing the compatibility promise of the header:
 
 ```sh
 cargo +stable test --offline --manifest-path bindings/c/Cargo.toml
@@ -174,10 +177,12 @@ repository, the C FFI glue:
 rustup toolchain install nightly-2026-12-30 --profile minimal --component miri --component rust-src
 cargo +nightly-2026-12-30 miri test --offline --manifest-path bindings/c/Cargo.toml --target-dir target/miri
 RUSTFLAGS="-Zsanitizer=address" cargo +nightly-2026-12-30 test --offline --manifest-path bindings/c/Cargo.toml --target aarch64-apple-darwin --target-dir target/asan
-python3 -EB dev/c_smoke.py --compiler clang --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all"
+python3 -EB dev/c_smoke.py --compiler clang --cxx clang++ --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all"
 ```
 
 Use `--target x86_64-unknown-linux-gnu` for the AddressSanitizer run on Linux.
+Pass `--cxx clang++` whenever the library is built with `clang`, so the C++
+modes of the smoke matrix link the matching sanitizer runtime.
 
 ### Python bindings (`bindings/python`)
 

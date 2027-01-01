@@ -539,11 +539,21 @@ and Windows (`stable`) with pinned Python `3.14`:
 - **C99/C11 FFI verification (`bindings/c`):** runs offline debug and
   `--release` `bindings/c` tests across all four core `Test` matrix entries,
   then on every operating system builds the `--release --offline` static
-  library through `dev/c_smoke.py` and compiles and runs
-  `bindings/c/tests/c_smoke.c` in a temporary directory (`cc -std=c11 -Wall
-  -Wextra -Wpedantic -Werror` on Linux/macOS, `cl /std:c11 /W4 /WX /MD`
-  inside the Visual Studio developer environment located through `vswhere`
-  on Windows). `dev/install_c_bindings.py --verify` then installs the header
+  library through `dev/c_smoke.py` and compiles, links, and runs
+  `bindings/c/tests/c_smoke.c` in a temporary directory once as C11
+  (`cc -std=c11 -Wall -Wextra -Wpedantic -Werror` on Linux/macOS,
+  `cl /std:c11 /W4 /WX /MD` on Windows) and then in every mode of the
+  driver's `STANDARDS` matrix: strict C99, C17, C++17, and C++20 are linked
+  and run on Linux/macOS with `cc -std=c17` / `c++ -std=c++17` (the same
+  warning flags, `-x c++` before the source and `-x none` before the static
+  library), and MSVC runs `/std:c17`, `/TP /EHsc /std:c++17`, and
+  `/TP /EHsc /std:c++20` (`/W4 /WX /MD`) inside the Visual Studio developer
+  environment located through `vswhere` on Windows, where C99 is skipped
+  because MSVC has no C99 mode. Each mode is linked rather than only
+  compiled, so dropping the header's `extern "C"` guards fails there; the
+  MSVC modes cannot be built on a macOS or Linux host and are confirmed only
+  by the Windows CI leg.
+  `dev/install_c_bindings.py --verify` then installs the header
   and static library with pkg-config and CMake metadata into a temporary
   prefix and builds and runs the same smoke test through
   `pkg-config --cflags/--static --libs` and
@@ -569,7 +579,9 @@ and Windows (`stable`) with pinned Python `3.14`:
 - **Sanitizers (advisory `sanitizers` job):** on `ubuntu-latest` with a pinned
   nightly toolchain, runs Miri over the `bindings/c` FFI test suite and
   AddressSanitizer over the same tests, and runs the C smoke test with
-  UndefinedBehaviorSanitizer. The job is deliberately not a required check.
+  UndefinedBehaviorSanitizer, with `--compiler clang --cxx clang++` so the
+  C++ modes of the standards matrix link the clang UBSan runtime. The job is
+  deliberately not a required check.
 - **PyPy refusal (advisory `bindings-python-pypy` job):** on `ubuntu-latest`
   with PyPy 3.11, runs `cargo +stable build --locked --offline` and checks
   that it fails printing exactly the sentence `bindings/python/build.rs`

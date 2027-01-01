@@ -46,6 +46,37 @@
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/c/` every declaration and every struct field documented:**
+  each of the 149 `strfence_*` declarations and every field of the 25 result
+  and error structs in `strfence.h` now carries its own `/** */` doc comment
+  (mirroring the Rust docs), stating the units of every `*_len` and `max_*`
+  parameter (UTF-8 bytes, UTF-16 code units, or escaped/encoded bytes) and
+  what each `written_bytes`, `raw_prefix_len`, `retained_raw_bytes`,
+  `original_len`, `dropped_bytes`, `encoded_len`, and `sanitized_len` counts.
+  The General contracts gain a *Short destination* contract: only
+  `strfence_stream_clamper_copy` with `dst_len < retained_len` and the stream
+  chunker constructors with a buffer under 4 bytes return
+  `STRFENCE_STATUS_BUFFER_TOO_SMALL`; `*_write_into`, `strfence_cstr_write_*`,
+  and the in-place writers treat a `dst` too short for the whole encoded
+  output, even `dst_len == 0`, as truncation (`STRFENCE_STATUS_OK` with
+  `was_truncated = true`, only whole escape items written), and their only
+  error statuses are `NULL_POINTER`, `LENGTH_OVERFLOW`, `INVALID_ARGUMENT`
+  (overlap or a misaligned out-pointer), and `INVALID_UTF8`.
+  `strfence_cstr_clamp_until_nul` now states that `was_truncated` is true
+  whenever an interior `\0` or the byte cap stopped the scan.
+  `dev/test_c_smoke.py` keeps the header that way (a declaration or field
+  without its own `/** */` block, or one block shared by two declarations,
+  fails the test). No ABI or behaviour change: comment-only header edits.
+- **`bindings/c/` writer accessors and the chunk-limit query are tested:**
+  the URL, XML, and C-string in-place writers are now polled through their
+  full accessor set (`*_writer_capacity`, `_written_bytes`,
+  `_retained_raw_bytes`, `_original_len`, `_was_truncated`, and
+  `_had_nul`/`_payload_capacity`) in both the Rust FFI tests and the C smoke
+  test, agreeing with the `finish` results (an interior `\0` stop counts as
+  truncation), the `sizeof`/`alignof` queries are compared with the exact
+  Rust layout for all five writers, and `strfence_stream_chunker_max_bytes`
+  is exercised for every chunker constructor plus its NULL contracts. No
+  exported C function is untested any more.
 - **`bindings/c/` NUL-fenced stop reason and truncation marker:** Adds
   `StrfenceUntilNulPlan` (`retained_len`, `original_len`, `dropped_bytes`,
   `was_truncated`, `stopped_at_nul`) filled by the new
@@ -220,6 +251,17 @@
 
 ### CI and documentation
 
+- The C smoke driver enforces the header's compatibility claim on every OS:
+  `dev/c_smoke.py` links and runs `bindings/c/tests/c_smoke.c` once as strict
+  C11 and then as strict C99, C17, C++17, and C++20 (`STANDARDS`), with
+  `--cxx` selecting the POSIX C++ compiler (default `c++`) beside
+  `--compiler`; MSVC has no C99 mode, so the Windows matrix is C11, C17,
+  C++17, and C++20 (`/std:c17`, `/TP /EHsc /std:c++17`, `/TP /EHsc
+  /std:c++20`). Linking rather than compiling only is what catches a header
+  that loses its `extern "C"` guards, and the UBSan smoke run passes
+  `--cxx clang++` so the C++ modes link the clang runtime. A mocked
+  `main()` test pins the five build-and-run invocations and the failure
+  paths, so the matrix cannot be dropped silently.
 - Run offline `bindings/c` debug/release tests, the C11 smoke test through
   `dev/c_smoke.py`, and the install plus pkg-config/CMake consumer
   verification on Linux, macOS, and Windows for both toolchains; replace the

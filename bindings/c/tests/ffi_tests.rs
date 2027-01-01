@@ -590,10 +590,22 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
     assert_eq!(status, StrfenceStatus::BufferTooSmall);
     assert_eq!(err.provided_bytes, 3);
 
+    // The chunk-limit query follows the same strict pointer contract as every other accessor.
+    let mut max_bytes = 0_usize;
+    assert_eq!(
+        unsafe { strfence_stream_chunker_max_bytes(ptr::null(), &mut max_bytes) },
+        StrfenceStatus::NullPointer
+    );
+
     // Callback mode
     let cb_chunker = unsafe { strfence_stream_chunker_new(4, &mut status, &mut err) };
     assert!(!cb_chunker.is_null());
     assert_eq!(status, StrfenceStatus::Ok);
+    assert_chunker_max_bytes(cb_chunker, 4);
+    assert_eq!(
+        unsafe { strfence_stream_chunker_max_bytes(cb_chunker, ptr::null_mut()) },
+        StrfenceStatus::NullPointer
+    );
     let mut collected: Vec<String> = Vec::new();
     let ctx = (&raw mut collected).cast::<core::ffi::c_void>();
 
@@ -644,6 +656,7 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
     // Pull mode + one-shot recover
     let pull = unsafe { strfence_stream_chunker_new(4, &mut status, &mut err) };
     assert!(!pull.is_null());
+    assert_chunker_max_bytes(pull, 4);
     assert_eq!(
         unsafe {
             strfence_stream_chunker_push(
@@ -703,6 +716,7 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
 
     // Re-entrant callback guard
     let guard_chunker = unsafe { strfence_stream_chunker_new(4, &mut status, &mut err) };
+    assert_chunker_max_bytes(guard_chunker, 4);
     let mut state = (guard_chunker, StrfenceStatus::Ok);
     assert_eq!(
         unsafe {
@@ -1390,6 +1404,16 @@ fn aligned_in_place_storage<const N: usize>() -> [u64; N] {
     [0_u64; N]
 }
 
+/// Asserts that `strfence_stream_chunker_max_bytes` succeeds and reports `expected` for `handle`.
+fn assert_chunker_max_bytes(handle: *const StrfenceStreamChunker, expected: usize) {
+    let mut max_bytes = 0_usize;
+    assert_eq!(
+        unsafe { strfence_stream_chunker_max_bytes(handle, &mut max_bytes) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(max_bytes, expected);
+}
+
 #[test]
 fn floor_char_boundary_and_scalar_clamping_parity() {
     let mut boundary = 0_usize;
@@ -1910,6 +1934,7 @@ fn in_place_streaming_handles_borrow_caller_buffers_without_heap_handles() {
         unsafe { strfence_stream_chunker_init(kptr, chunk_buf.as_mut_ptr(), 4, &mut scerr) },
         StrfenceStatus::Ok
     );
+    assert_chunker_max_bytes(kptr, 4);
     let mut acc = CollectedChunks::default();
     let acc_ptr: *mut CollectedChunks = &mut acc;
     let got = unsafe {
@@ -1948,6 +1973,7 @@ fn in_place_streaming_handles_borrow_caller_buffers_without_heap_handles() {
         StrfenceStatus::Ok
     );
     assert_eq!(status, StrfenceStatus::Ok);
+    assert_chunker_max_bytes(hkptr, 4);
     unsafe { strfence_stream_chunker_deinit(hkptr) };
 }
 
@@ -1973,6 +1999,23 @@ fn in_place_encoded_writers_match_core_semantics() {
     let mut err = StrfenceUtf8Error::default();
     let mut n = 0_usize;
     let mut b = false;
+
+    // Calls a writer accessor, requires STRFENCE_STATUS_OK, and compares the out-value with the
+    // expectation, so every writer below is polled through its full accessor set.
+    macro_rules! accessor {
+        ($call:expr, $out:ident, $expected:expr) => {{
+            assert_eq!(unsafe { $call }, StrfenceStatus::Ok);
+            assert_eq!($out, $expected);
+        }};
+        ($call:expr, $out:ident is true) => {{
+            assert_eq!(unsafe { $call }, StrfenceStatus::Ok);
+            assert!($out);
+        }};
+        ($call:expr, $out:ident is false) => {{
+            assert_eq!(unsafe { $call }, StrfenceStatus::Ok);
+            assert!(!$out);
+        }};
+    }
 
     // JSON: invalid UTF-8 is rejected before any write; truncation latches and keeps counting.
     let mut jstore = aligned_in_place_storage::<12>();
@@ -2054,7 +2097,7 @@ fn in_place_encoded_writers_match_core_semantics() {
         StrfenceStatus::NullPointer
     );
 
-    // URL
+    // URL: the accessor set reports the same state that finish confirms.
     let mut ustore = aligned_in_place_storage::<12>();
     let uptr = ustore.as_mut_ptr().cast::<StrfenceUrlWriter>();
     let mut udst = [0_u8; 6];
@@ -2062,18 +2105,28 @@ fn in_place_encoded_writers_match_core_semantics() {
         unsafe { strfence_url_writer_init(uptr, udst.as_mut_ptr(), 6) },
         StrfenceStatus::Ok
     );
+    accessor!(strfence_url_writer_capacity(uptr, &mut n), n, 6);
     assert_eq!(
         unsafe { strfence_url_writer_write(uptr, "a é".as_ptr(), 4, &mut err) },
         StrfenceStatus::Ok
     );
+    accessor!(strfence_url_writer_written_bytes(uptr, &mut n), n, 4);
+    accessor!(strfence_url_writer_retained_raw_bytes(uptr, &mut n), n, 2);
+    accessor!(strfence_url_writer_original_len(uptr, &mut n), n, 4);
+    accessor!(strfence_url_writer_was_truncated(uptr, &mut b), b is true);
     let mut ur = StrfenceEncodedWriteResult::default();
     assert_eq!(
         unsafe { strfence_url_writer_finish(uptr, &mut ur) },
         StrfenceStatus::Ok
     );
     assert_eq!(
-        (ur.written_bytes, ur.retained_raw_bytes, ur.original_len),
-        (4, 2, 4)
+        (
+            ur.written_bytes,
+            ur.retained_raw_bytes,
+            ur.original_len,
+            ur.was_truncated
+        ),
+        (4, 2, 4, true)
     );
     assert_eq!(&udst[..4], b"a%20");
 
@@ -2085,18 +2138,29 @@ fn in_place_encoded_writers_match_core_semantics() {
         unsafe { strfence_xml_writer_init(xptr, xdst.as_mut_ptr(), 8) },
         StrfenceStatus::Ok
     );
+    accessor!(strfence_xml_writer_capacity(xptr, &mut n), n, 8);
     assert_eq!(
         unsafe { strfence_xml_writer_write(xptr, "a&🦀".as_ptr(), 6, &mut err) },
         StrfenceStatus::Ok
     );
+    accessor!(strfence_xml_writer_written_bytes(xptr, &mut n), n, 6);
+    accessor!(strfence_xml_writer_retained_raw_bytes(xptr, &mut n), n, 2);
+    accessor!(strfence_xml_writer_original_len(xptr, &mut n), n, 6);
+    accessor!(strfence_xml_writer_was_truncated(xptr, &mut b), b is true);
     let mut xr = StrfenceEncodedWriteResult::default();
     assert_eq!(
         unsafe { strfence_xml_writer_finish(xptr, &mut xr) },
         StrfenceStatus::Ok
     );
     assert_eq!(
-        (xr.written_bytes, xr.retained_raw_bytes, xr.dropped_bytes),
-        (6, 2, 4)
+        (
+            xr.written_bytes,
+            xr.retained_raw_bytes,
+            xr.original_len,
+            xr.dropped_bytes,
+            xr.was_truncated
+        ),
+        (6, 2, 6, 4, true)
     );
     assert_eq!(&xdst[..6], b"a&amp;");
 
@@ -2108,11 +2172,9 @@ fn in_place_encoded_writers_match_core_semantics() {
         unsafe { strfence_cstr_writer_init(cptr, cdst.as_mut_ptr(), 6, true) },
         StrfenceStatus::Ok
     );
-    assert_eq!(
-        unsafe { strfence_cstr_writer_payload_capacity(cptr, &mut n) },
-        StrfenceStatus::Ok
-    );
-    assert_eq!(n, 5);
+    // The total capacity keeps the reserved `\0`; the payload capacity is one byte less.
+    accessor!(strfence_cstr_writer_capacity(cptr, &mut n), n, 6);
+    accessor!(strfence_cstr_writer_payload_capacity(cptr, &mut n), n, 5);
     let a_nul = [b'a', 0];
     assert_eq!(
         unsafe { strfence_cstr_writer_write(cptr, a_nul.as_ptr(), a_nul.len(), &mut err) },
@@ -2122,11 +2184,11 @@ fn in_place_encoded_writers_match_core_semantics() {
         unsafe { strfence_cstr_writer_write(cptr, b"bc".as_ptr(), 2, &mut err) },
         StrfenceStatus::Ok
     );
-    assert_eq!(
-        unsafe { strfence_cstr_writer_had_nul(cptr, &mut b) },
-        StrfenceStatus::Ok
-    );
-    assert!(b);
+    accessor!(strfence_cstr_writer_written_bytes(cptr, &mut n), n, 5);
+    accessor!(strfence_cstr_writer_retained_raw_bytes(cptr, &mut n), n, 3);
+    accessor!(strfence_cstr_writer_original_len(cptr, &mut n), n, 4);
+    accessor!(strfence_cstr_writer_was_truncated(cptr, &mut b), b is true);
+    accessor!(strfence_cstr_writer_had_nul(cptr, &mut b), b is true);
     let mut cr = StrfenceBoundedCStrResult::default();
     assert_eq!(
         unsafe { strfence_cstr_writer_finish(cptr, &mut cr) },
@@ -2154,13 +2216,24 @@ fn in_place_encoded_writers_match_core_semantics() {
         unsafe { strfence_cstr_writer_write(cptr, b"ab\0cd".as_ptr(), 5, &mut err) },
         StrfenceStatus::Ok
     );
+    // An interior `\0` stops the policy and counts as truncation, like a capacity stop.
+    accessor!(strfence_cstr_writer_written_bytes(cptr, &mut n), n, 2);
+    accessor!(strfence_cstr_writer_retained_raw_bytes(cptr, &mut n), n, 2);
+    accessor!(strfence_cstr_writer_original_len(cptr, &mut n), n, 5);
+    accessor!(strfence_cstr_writer_was_truncated(cptr, &mut b), b is true);
     assert_eq!(
         unsafe { strfence_cstr_writer_finish(cptr, &mut cr) },
         StrfenceStatus::Ok
     );
     assert_eq!(
-        (cr.written_bytes, cr.original_len, cr.had_nul),
-        (2, 5, true)
+        (
+            cr.written_bytes,
+            cr.retained_raw_bytes,
+            cr.original_len,
+            cr.was_truncated,
+            cr.had_nul
+        ),
+        (2, 2, 5, true, true)
     );
     assert_eq!(&cdst[..3], b"ab\0");
 
@@ -2236,17 +2309,36 @@ fn in_place_encoded_writers_match_core_semantics() {
         },
         StrfenceStatus::InvalidUtf8
     );
-    // sizeof/alignof queries agree with the real layouts.
-    assert_eq!(
-        strfence_json_writer_sizeof(),
-        size_of::<StrfenceJsonWriter>()
+    // sizeof/alignof queries agree with the real layouts of every writer. The handles are
+    // opaque in C, so the exact comparison is only possible from here; the header's
+    // STRFENCE_WRITER_SIZE / STRFENCE_WRITER_ALIGN are the bounds every target must keep.
+    macro_rules! assert_layout {
+        ($($sizeof:ident, $alignof:ident, $handle:ty),* $(,)?) => {
+            $(
+                assert_eq!($sizeof(), size_of::<$handle>());
+                assert_eq!($alignof(), align_of::<$handle>());
+                assert!(size_of::<$handle>() <= 96);
+                assert!(align_of::<$handle>() <= 8);
+            )*
+        };
+    }
+    assert_layout!(
+        strfence_json_writer_sizeof,
+        strfence_json_writer_alignof,
+        StrfenceJsonWriter,
+        strfence_url_writer_sizeof,
+        strfence_url_writer_alignof,
+        StrfenceUrlWriter,
+        strfence_xml_writer_sizeof,
+        strfence_xml_writer_alignof,
+        StrfenceXmlWriter,
+        strfence_cstr_writer_sizeof,
+        strfence_cstr_writer_alignof,
+        StrfenceCStrWriter,
+        strfence_bounded_writer_sizeof,
+        strfence_bounded_writer_alignof,
+        StrfenceBoundedWriter,
     );
-    assert_eq!(
-        strfence_bounded_writer_alignof(),
-        align_of::<StrfenceBoundedWriter>()
-    );
-    assert!(size_of::<StrfenceBoundedWriter>() <= 96);
-    assert!(align_of::<StrfenceCStrWriter>() <= 8);
 }
 
 #[test]

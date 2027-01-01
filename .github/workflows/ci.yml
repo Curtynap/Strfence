@@ -507,7 +507,7 @@ jobs:
       - name: Run the C smoke test under UndefinedBehaviorSanitizer
         run: |
           cargo +stable build --release --offline --manifest-path bindings/c/Cargo.toml
-          python3 -EB dev/c_smoke.py --toolchain stable --compiler clang --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all" --skip-build
+          python3 -EB dev/c_smoke.py --toolchain stable --compiler clang --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all" --skip-build --cxx clang++
       - name: Check that the sanitizer runs left the checkout clean
         run: |
           if [ -n "$(git status --porcelain)" ]; then
