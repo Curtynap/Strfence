@@ -515,3 +515,49 @@ jobs:
             git status --porcelain >&2
             exit 1
           fi
+
+  bindings-python-pypy:
+    needs: privacy
+    name: Python bindings refuse PyPy (ubuntu-latest, PyPy 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: pypy-3.11
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Check that a PyPy build stops with the one documented message
+        run: |
+          set -euo pipefail
+          python -c "import platform, sys; assert platform.python_implementation() == 'PyPy', sys.version"
+          py_exe=$(python -c "import sys; print(sys.executable)")
+          cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
+          log="$RUNNER_TEMP/pypy-build.log"
+          if PYO3_PYTHON="${py_exe%$'\r'}" cargo +stable build --locked --offline --manifest-path bindings/python/Cargo.toml >"$log" 2>&1; then
+            echo "The bindings built under PyPy; build.rs should have refused it." >&2
+            exit 1
+          fi
+          message="strfence's Python bindings target CPython 3.9-3.14 (including free-threaded builds); PyPy lacks the PEP 393 and buffer-protocol C APIs they rely on"
+          if ! grep -q -F -- "$message" "$log"; then
+            echo "The PyPy build failed without printing the documented refusal:" >&2
+            grep '^error' "$log" >&2 || true
+            exit 1
+          fi
+          # The refusal must be the whole output. build.rs has to stop cargo before
+          # rustc compiles the crate and reports missing-method errors behind the
+          # message; the only other error line is cargo's fixed build-script summary.
+          other=$(grep '^error' "$log" | grep -v -F -- "$message" | grep -v -x -F 'error: build script logged errors' || true)
+          if [ -n "$other" ]; then
+            printf 'The PyPy build printed errors beyond the documented refusal:\n%s\n' "$other" >&2
+            exit 1
+          fi
+      - name: Check that the refusal left the checkout clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "The PyPy build created untracked files or changed sources." >&2
+            git status --porcelain >&2
+            exit 1
+          fi

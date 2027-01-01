@@ -35,7 +35,9 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 - **CPython only.** Wheels target CPython 3.9–3.14 including free-threaded
   3.14t. PyPy is unsupported: the bindings read CPython's PEP 393 string
   representation and use the buffer protocol, which PyO3 does not provide on
-  PyPy, so a PyPy build stops at compile time with an explicit message.
+  PyPy, so `build.rs` refuses a PyPy build with a single `cargo::error`
+  before the crate compiles. An advisory CI job builds under PyPy to check
+  that this message is the only error.
 - **Fail-closed by design; lossy decoding is opt-in.** Invalid UTF-8 raises
   `StrfenceUtf8Error` and lone surrogates raise `UnicodeEncodeError`; the
   clampers, chunkers, and writers have no `errors=` policy flags. The single
@@ -92,7 +94,7 @@ PYO3_PYTHON=$(command -v python3) cargo +stable clippy --locked --offline --mani
 cargo +stable fmt --manifest-path bindings/python/Cargo.toml --check
 ```
 
-CI builds wheels from the checkout and from the sdist for CPython 3.9–3.14 and 3.14t on Linux plus 3.14 on macOS and Windows, installs them with `pip`, and runs the suite with `-X dev`.
+CI builds wheels from the checkout and from the sdist for CPython 3.9–3.14 and 3.14t on Linux plus 3.14 on macOS and Windows, installs them with `pip`, and runs the suite with `-X dev`. An advisory job builds under PyPy and checks that the build stops with the single refusal above.
 
 ## Quick Example
 

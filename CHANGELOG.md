@@ -91,8 +91,9 @@
   installed package. The sdist bundles the core crate and builds standalone.
   Wheels are verified on CPython 3.9–3.14 and free-threaded 3.14t; PyPy is
   unsupported (PyO3 exposes neither PEP 393 string data nor the buffer
-  protocol there), and a PyPy build now stops with an explicit `compile_error!`
-  instead of an opaque missing-method error.
+  protocol there), and `build.rs` now refuses a PyPy build with a single
+  `cargo::error` before the crate compiles: a crate-level `compile_error!`
+  still let the missing-method errors through behind the message.
 
 ### CI and documentation
 
@@ -107,9 +108,11 @@
   that fetches the locked dependency set, runs Clippy, builds real wheels
   from the checkout and (on
   one entry) from a standalone sdist, and verifies each with
-  `dev/verify_wheel.py`; and add an advisory `sanitizers` job on a pinned
+  `dev/verify_wheel.py`; add an advisory `sanitizers` job on a pinned
   nightly (Miri and AddressSanitizer over the C FFI tests, UBSan over the C
-  smoke test) that is deliberately not a required check.
+  smoke test) that is deliberately not a required check; and add an advisory
+  `bindings-python-pypy` job that builds under PyPy 3.11 and checks that the
+  refusal is the only error printed.
 - `dev/rulesets/integration.json` and `docs/launch.md` now require eleven
   checks: the previous six plus `Python bindings (ubuntu-24.04, 3.9)`,
   `(ubuntu-latest, 3.14)`, `(ubuntu-latest, 3.14t)`, `(macos-latest, 3.14)`,

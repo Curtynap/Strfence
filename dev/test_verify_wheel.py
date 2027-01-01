@@ -191,6 +191,28 @@ class PackageMetadataTests(unittest.TestCase):
         self.assertIn("fail-fast: false", job)
         self.assertNotIn("EXT_SUFFIX", job, "CI must install real wheels instead of staging a shared library")
 
+    def test_ci_checks_that_a_pypy_build_stops_with_the_one_documented_message(self):
+        workflow = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        match = re.search(
+            r"(?ms)^  bindings-python-pypy:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow
+        )
+        self.assertIsNotNone(match, "missing bindings-python-pypy job")
+        job = match.group(1)
+        self.assertIn("needs: privacy", job)
+        self.assertIn("python-version: pypy-3.11", job)
+        self.assertIn("cargo +stable build --locked --offline --manifest-path bindings/python/Cargo.toml", job)
+        # The job asserts the exact sentence build.rs prints, so the two cannot drift apart.
+        build_script = (BINDINGS / "build.rs").read_text(encoding="utf-8")
+        refusal = re.search(r'const PYPY_REFUSAL: &str = "([^"]+)"', build_script)
+        self.assertIsNotNone(refusal, "build.rs no longer declares the PyPy refusal")
+        self.assertIn('message="' + refusal.group(1) + '"', job)
+        self.assertIn('cargo::error={PYPY_REFUSAL}', build_script)
+        # The refusal has to stop cargo before the crate compiles: a crate-level
+        # cfg(PyPy) compile_error! let the E0599 missing-method errors through.
+        self.assertNotIn("cfg(PyPy)", (BINDINGS / "src/lib.rs").read_text(encoding="utf-8"))
+        readme = (BINDINGS / "README.md").read_text(encoding="utf-8")
+        self.assertIn("PyPy is unsupported", readme)
+
 
 if __name__ == "__main__":
     unittest.main()

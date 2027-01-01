@@ -1,13 +1,8 @@
 //! Python extension bindings for `strfence`.
-
-// The ASCII fast path reads CPython's PEP 393 string representation and the byte
-// inputs rely on the buffer protocol; PyO3 exposes neither on PyPy, so fail at
-// build time with one clear message instead of an opaque `E0599` deep in `input.rs`.
-#[cfg(PyPy)]
-compile_error!(
-    "strfence's Python bindings target CPython 3.9-3.14 (including free-threaded builds); \
-     PyPy lacks the PEP 393 and buffer-protocol C APIs they rely on"
-);
+//!
+//! CPython only: the ASCII fast path reads CPython's PEP 393 string representation
+//! and the byte inputs rely on the buffer protocol, neither of which `PyO3` exposes
+//! on PyPy. `build.rs` refuses a PyPy build before this crate compiles.
 
 mod error;
 mod input;

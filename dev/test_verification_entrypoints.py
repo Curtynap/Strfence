@@ -737,8 +737,8 @@ class VerificationEntrypointTests(unittest.TestCase):
                                "Python bindings (windows-latest, 3.14)"])
         self.assertEqual(len({job["integration_id"] for job in settings["required_status_checks"]}), 1)
         # Every required check must be a job the workflow can actually report; a check
-        # that never reports would wait forever. The in-between interpreter versions and
-        # the nightly sanitizer job stay advisory.
+        # that never reports would wait forever. The in-between interpreter versions, the
+        # nightly sanitizer job, and the PyPy refusal job stay advisory.
         workflow = (DEV.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         templates = set(re.findall(r"^    name: (.+)$", workflow, re.MULTILINE))
         python_jobs = _python_binding_job_names(workflow)

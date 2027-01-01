@@ -526,6 +526,11 @@ and Windows (`stable`) with pinned Python `3.14`:
   nightly toolchain, runs Miri over the `bindings/c` FFI test suite and
   AddressSanitizer over the same tests, and runs the C smoke test with
   UndefinedBehaviorSanitizer. The job is deliberately not a required check.
+- **PyPy refusal (advisory `bindings-python-pypy` job):** on `ubuntu-latest`
+  with PyPy 3.11, runs `cargo +stable build --locked --offline` and checks
+  that it fails printing exactly the sentence `bindings/python/build.rs`
+  declares, with no rustc diagnostics behind it. The job is deliberately not
+  a required check.
 - **2-run showcase repeatability:** runs `dev/run_showcase.py` twice into fresh
   output directories across Linux, macOS, and Windows and asserts byte-for-byte
   equality of the complete output trees.
