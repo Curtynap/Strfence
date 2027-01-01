@@ -2,6 +2,7 @@
 
 import array
 import ast
+import codecs
 import gc
 import inspect
 import io
@@ -1372,6 +1373,94 @@ class TestIoAdapters(unittest.TestCase):
         self.assertEqual(out.original_len, len(big))
         self.assertEqual(strfence.io.read_utf8_stream(io.BytesIO(big), len(big)),
                          big.decode("utf-8"))
+
+    def test_read_utf8_stream_opt_in_error_handlers(self):
+        read = strfence.io.read_utf8_stream
+        # Invalid start byte, a truncated sequence, and an encoded surrogate.
+        lossy = b"caf\xc3\xa9 \xff ok \xe2\x82 end \xc3 \xed\xa0\x80"
+        self.assertEqual(
+            inspect.signature(read).parameters["errors"].default, "strict"
+        )
+
+        class ByteReader:
+            """Returns one byte per read and counts the calls."""
+
+            def __init__(self, payload):
+                self.payload = payload
+                self.reads = 0
+
+            def read(self, n=-1):
+                self.reads += 1
+                out, self.payload = self.payload[:1], self.payload[1:]
+                return out
+
+        # The default, None, and "strict" stay fail-closed and fail fast: the reader is not
+        # consulted again once an invalid chunk has been seen.
+        strict = ByteReader(b"a\xffb")
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            read(strict, 64)
+        self.assertEqual(ctx.exception.valid_up_to, 1)
+        self.assertEqual(strict.reads, 2)
+        for errors in (None, "strict"):
+            with self.subTest(errors=errors), self.assertRaises(strfence.StrfenceUtf8Error):
+                read(io.BytesIO(lossy), 64, errors=errors)
+
+        # Every opt-in handler yields exactly what bytes.decode yields for the same bytes,
+        # including the exception raised by an encode-only handler.
+        def outcome(call):
+            try:
+                return "ok", call()
+            except Exception as exc:  # the stdlib result is the oracle, whatever it is
+                return "raises", type(exc), str(exc)
+
+        for handler in (
+            "replace",
+            "ignore",
+            "backslashreplace",
+            "surrogateescape",
+            "surrogatepass",
+            "xmlcharrefreplace",
+        ):
+            with self.subTest(handler=handler):
+                self.assertEqual(
+                    outcome(lambda: read(io.BytesIO(lossy), 64, errors=handler)),
+                    outcome(lambda: lossy.decode("utf-8", handler)),
+                )
+
+        # Lossy mode reads the whole bounded stream before decoding, so a sequence split
+        # across reads is still one character, and surrogateescape round-trips the bytes.
+        self.assertEqual(read(ByteReader(b"a\xff\xe2\x82\xac"), 64, errors="replace"), "a\ufffd€")
+        self.assertEqual(
+            read(io.BytesIO(lossy), 64, errors="surrogateescape").encode(
+                "utf-8", "surrogateescape"
+            ),
+            lossy,
+        )
+        big = b"x" * 20_000 + b"\xff" + "é".encode("utf-8")
+        self.assertEqual(
+            read(io.BytesIO(big), len(big), errors="replace"), big.decode("utf-8", "replace")
+        )
+
+        # A handler registered with codecs.register_error is honoured like any other.
+        codecs.register_error("strfence_test_drop", lambda exc: ("", exc.end))
+        self.assertEqual(read(io.BytesIO(b"a\xffb\xffc"), 64, errors="strfence_test_drop"), "abc")
+
+        # The input ceiling applies to the raw bytes in lossy mode too.
+        with self.assertRaises(strfence.InputLimitExceededError) as ctx:
+            read(io.BytesIO(b"abcde\xff"), 4, errors="replace")
+        self.assertEqual(ctx.exception.max_input_bytes, 4)
+        self.assertEqual(read(io.BytesIO(b"a\xffb"), 3, errors="replace"), "a\ufffdb")
+        self.assertEqual(read(io.BytesIO(b""), 0, errors="ignore"), "")
+
+        # A bad handler name or type is rejected before anything is read.
+        class Unread:
+            def read(self, n=-1):
+                raise AssertionError("reader.read() must not be called")
+
+        with self.assertRaises(LookupError):
+            read(Unread(), 64, errors="no-such-handler")
+        with self.assertRaises(TypeError):
+            read(Unread(), 64, errors=1)
 
     def test_gil_released_during_large_chunk_validation(self):
         ticks = 0

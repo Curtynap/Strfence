@@ -266,7 +266,9 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   `BoundedCStrResult` byte accounting; and `strfence.io` adapts any
   `read(n)`/`write(b)` object (`clamp_reader`, `read_utf8_stream`, and the
   file-like `ChunkWriter`) with bounded reads and an `InputLimitExceededError`
-  guard. `dev/verify_wheel.py` installs a built wheel into a temporary
+  guard. `read_utf8_stream` is the only lossy path and only by opt-in: its
+  `errors` parameter defaults to the fail-fast strict validation, and any
+  other stdlib handler decodes the bounded bytes through CPython's decoder. `dev/verify_wheel.py` installs a built wheel into a temporary
   directory and runs the suite against the installed package; the wheel carries
   `py.typed`, the stub, and both license files, and the sdist bundles the
   core crate so it builds without the repository root.

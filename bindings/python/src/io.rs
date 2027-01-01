@@ -24,6 +24,17 @@ use crate::stream::{ChunkStorage, ChunkerOp, ChunkerState, clamp_prefix_end, run
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
+/// Read size that probes at most one byte past the remaining input ceiling (`None` = unbounded)
+/// so exceeding it is detected immediately.
+fn probe_read(remaining: Option<u64>) -> usize {
+    match remaining {
+        Some(0) => 1,
+        Some(rem) => usize::try_from(rem.saturating_add(1))
+            .map_or(READ_CHUNK_BYTES, |cap| cap.min(READ_CHUNK_BYTES)),
+        None => READ_CHUNK_BYTES,
+    }
+}
+
 /// Reads one chunk from a binary file-like object, retrying on `InterruptedError`.
 ///
 /// `None` (non-blocking raw stream) is rejected rather than treated as end of input so a
@@ -60,15 +71,7 @@ fn clamp_reader_impl(
     let mut remaining = max_input_bytes;
 
     loop {
-        // Probe at most one byte past the limit so exceeding it is detected immediately.
-        let max_read = match remaining {
-            Some(0) => 1,
-            Some(rem) => usize::try_from(rem.saturating_add(1))
-                .map_or(READ_CHUNK_BYTES, |cap| cap.min(READ_CHUNK_BYTES)),
-            None => READ_CHUNK_BYTES,
-        };
-
-        let chunk = read_chunk(reader, py, max_read)?;
+        let chunk = read_chunk(reader, py, probe_read(remaining))?;
         if chunk.is_empty() {
             break;
         }
@@ -139,19 +142,64 @@ fn clamp_reader(
     })
 }
 
-/// Reads a complete UTF-8 stream bounded to at most `max_input_bytes` with fail-fast
-/// per-chunk validation.
+/// Reads a binary reader to EOF without validating it, failing as soon as the stream exceeds
+/// `max_input_bytes`.
+fn read_bytes_stream(
+    py: Python<'_>,
+    reader: &Bound<'_, PyAny>,
+    max_input_bytes: u64,
+) -> PyResult<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut remaining = max_input_bytes;
+    loop {
+        let chunk = read_chunk(reader, py, probe_read(Some(remaining)))?;
+        if chunk.is_empty() {
+            break;
+        }
+        let count = chunk.len() as u64;
+        if count > remaining {
+            return Err(input_limit_exceeded_to_py(py, max_input_bytes));
+        }
+        remaining -= count;
+        out.try_reserve(chunk.len())
+            .map_err(|_| PyMemoryError::new_err("failed to reserve memory for stream bytes"))?;
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Reads a complete UTF-8 stream bounded to at most `max_input_bytes`.
+///
+/// With the default `errors="strict"` (or `None`) every chunk is validated fail-fast: the
+/// first invalid byte raises `StrfenceUtf8Error` and nothing further is read. Any other
+/// stdlib error handler (`"replace"`, `"ignore"`, `"surrogateescape"`, a name registered with
+/// `codecs.register_error`, ...) is opt-in; the bounded input bytes are then decoded by
+/// `CPython`'s own decoder, so the result equals `data.decode("utf-8", errors)`. Unknown
+/// handler names raise `LookupError` before anything is read.
 #[pyfunction]
+#[pyo3(signature = (reader, max_input_bytes, errors = "strict"))]
 fn read_utf8_stream(
     py: Python<'_>,
     reader: &Bound<'_, PyAny>,
     max_input_bytes: usize,
+    errors: Option<&str>,
 ) -> PyResult<Py<PyString>> {
     check_reader(reader)?;
     let limit = u64::try_from(max_input_bytes)
         .map_err(|_| pyo3::exceptions::PyOverflowError::new_err("max_input_bytes exceeds u64"))?;
-    let (text, _) = clamp_reader_impl(py, reader, max_input_bytes, Some(limit))?;
-    Ok(PyString::new(py, &text).unbind())
+    match errors {
+        None | Some("strict") => {
+            let (text, _) = clamp_reader_impl(py, reader, max_input_bytes, Some(limit))?;
+            Ok(PyString::new(py, &text).unbind())
+        }
+        Some(errors) => {
+            py.import("codecs")?
+                .call_method1("lookup_error", (errors,))?;
+            let bytes = read_bytes_stream(py, reader, limit)?;
+            let decoded = PyBytes::new(py, &bytes).call_method1("decode", ("utf-8", errors))?;
+            Ok(decoded.cast_into::<PyString>()?.unbind())
+        }
+    }
 }
 
 /// `strfence.io` submodule: reader adapters and the chunking sink writer.

@@ -71,7 +71,11 @@
   `max_bytes` bytes of a caller's `bytearray` as scratch space instead of
   allocating (a held buffer export keeps it alive and makes every resize raise
   `BufferError` until the chunker is collected; `borrows_buffer` reports the
-  mode), `floor_char_boundary`,
+  mode), an opt-in `errors=` handler on `strfence.io.read_utf8_stream`
+  (`"strict"` by default and fail-fast; any other handler accepted by
+  `bytes.decode` decodes the bounded input through CPython's own decoder so
+  `surrogateescape`/`replace` match the stdlib, and an unknown name raises
+  `LookupError` before anything is read), `floor_char_boundary`,
   `truncate_chars`, `truncate_chars_for_suffix`, the hygiene
   single-character predicates `is_bidi_control`, `is_unsafe_display_control`,
   and `is_line_separator_control` with the `BIDI_CONTROLS` and

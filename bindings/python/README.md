@@ -14,7 +14,7 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 - **Zero-copy byte slicing:** Result objects expose `.end` (UTF-8 byte boundary offset), `.text`, `.original_len`, `.was_truncated`, `.dropped_bytes`, and `.slice(buf)` returning a zero-copy `memoryview`.
 - **Pull-based streaming:** `Utf8StreamValidator`, `StreamClamper`, and `StreamChunker` (`push`, `flush`, `finish`, `recover`, `total_bytes`) avoid per-chunk Python callback GIL roundtrips. `StreamChunker` and `chunk()` emit `str` by default or `bytes` with `output="bytes"`, so pipelines that write to sockets or files never pay a decode. `StreamChunker(max_bytes, buffer=bytearray(...))` and `ChunkWriter(sink, max_bytes, buffer=...)` borrow caller-managed scratch space instead of allocating it.
 - **Incremental writers:** `strfence.writer.BoundedWriter`, and `strfence.json.JsonWriter`, `strfence.url.UrlWriter`, `strfence.xml.XmlWriter`, `strfence.cstr.CStrWriter` mirror the Rust `core::fmt::Write` adapters: feed text in pieces, then `finish()` returns the encoded bytes and byte-accounting metadata (`EncodedWriteResult`, `BoundedWriteResult`, `BoundedCStrResult`).
-- **`io` adapters:** `strfence.io.clamp_reader(reader, max_prefix_bytes, max_input_bytes=None)` and `strfence.io.read_utf8_stream(reader, max_input_bytes)` read any `read()`-style object in bounded chunks, and `strfence.io.ChunkWriter` is a file-like object (`.write` returns the chunk count, `.flush`, `.finish`, `.recover`, `.close`, context manager) that pushes lossless UTF-8 chunks of at most `max_bytes` to any binary sink.
+- **`io` adapters:** `strfence.io.clamp_reader(reader, max_prefix_bytes, max_input_bytes=None)` and `strfence.io.read_utf8_stream(reader, max_input_bytes, errors="strict")` read any `read()`-style object in bounded chunks, and `strfence.io.ChunkWriter` is a file-like object (`.write` returns the chunk count, `.flush`, `.finish`, `.recover`, `.close`, context manager) that pushes lossless UTF-8 chunks of at most `max_bytes` to any binary sink. `read_utf8_stream` is the one opt-in lossy path: pass `errors="replace"`, `"ignore"`, `"surrogateescape"`, or any handler `bytes.decode` accepts to decode the bounded input through CPython's own decoder.
 
 ## Known limitations
 
@@ -36,11 +36,19 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
   3.14t. PyPy is unsupported: the bindings read CPython's PEP 393 string
   representation and use the buffer protocol, which PyO3 does not provide on
   PyPy, so a PyPy build stops at compile time with an explicit message.
-- **Fail-closed by design.** There are no lossy modes: no
-  `errors="replace"`, `"ignore"`, or `"surrogateescape"` policy flags.
-  Invalid UTF-8 raises `StrfenceUtf8Error` and lone surrogates raise
-  `UnicodeEncodeError`; decode lossily in Python first if you need those
-  semantics. The wire budgets follow their RFCs rather than the stdlib
+- **Fail-closed by design; lossy decoding is opt-in.** Invalid UTF-8 raises
+  `StrfenceUtf8Error` and lone surrogates raise `UnicodeEncodeError`; the
+  clampers, chunkers, and writers have no `errors=` policy flags. The single
+  exception is `strfence.io.read_utf8_stream(reader, max_input_bytes,
+  errors=...)`: it defaults to `"strict"` (fail-fast, nothing further is
+  read), and any other handler `bytes.decode` accepts (`"replace"`,
+  `"ignore"`, `"surrogateescape"`, a name registered with
+  `codecs.register_error`, ...) decodes the bounded input with CPython's
+  decoder, so the result equals `data.decode("utf-8", errors)`; an unknown
+  handler raises `LookupError` before anything is read. The input ceiling
+  counts raw bytes in every mode. To lossily bound a prefix, read with
+  `errors=` and then clamp the result with `truncate` or `truncate_chars`.
+  The wire budgets follow their RFCs rather than the stdlib
   defaults: `json` never escapes non-ASCII (`ensure_ascii=False`), `url`
   percent-encodes `/` (there is no `safe=`), and `xml` escapes `'` as `&#39;`
   (not `&#x27;`).
@@ -118,4 +126,8 @@ assert chunker.borrows_buffer
 
 clamped = strfence.io.clamp_reader(io.BytesIO(b"caf\xc3\xa9 ok"), 4)
 assert clamped.text == "caf" and clamped.was_truncated
+
+# Lossy decoding is opt-in and delegated to CPython's decoder; the default stays strict.
+lossy = strfence.io.read_utf8_stream(io.BytesIO(b"caf\xc3\xa9 \xff"), 64, errors="replace")
+assert lossy == "café \ufffd"
 ```
