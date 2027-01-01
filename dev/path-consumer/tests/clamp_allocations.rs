@@ -295,54 +295,115 @@ fn specialized_no_std_apis_make_no_allocation_request() {
 
 #[test]
 fn cstr_until_nul_planners_and_suffix_writes_make_no_allocation_request() {
-    let text = "error: café \"quote\" \x1b[31m \0 日本語 🦀 \u{202e}tail";
+    const CAP: usize = 24;
+    const SUFFIX_BYTES: usize = 3;
+
+    // NUL-free and longer than `CAP`, so the byte cap truncates every plan below and the
+    // suffix reservation (the re-plan and the suffix-applying write) really runs.
+    let text = "error: café \"quote\" \x1b[31m 日本語 🦀 \u{202e}tail";
     let bytes = text.as_bytes();
-    let mut c_buf = [0_u8; 32];
+    assert!(!bytes.contains(&0));
+    assert!(bytes.len() > CAP);
+    let mut c_buf = [0xAA_u8; CAP + 1];
 
-    // The NUL-fenced planners (plain and suffix-reserving) and the suffix write.
-    let (c_plan, allocated) =
-        observe(|| strfence::cstr::clamp_utf8_until_nul_plan(black_box(bytes), black_box(64)));
+    // The plain planners, `&str` and bytes alike.
+    let (str_plan, allocated) =
+        observe(|| strfence::cstr::clamp_str_until_nul_plan(black_box(text), black_box(CAP)));
     assert!(!allocated);
-    let c_plan = c_plan.unwrap();
+    assert!(str_plan.was_truncated() && !str_plan.stopped_at_nul());
+    assert!(str_plan.text().len() <= CAP);
+    assert_eq!(str_plan.original_len(), bytes.len());
     assert_eq!(
-        c_plan.text(),
-        strfence::cstr::clamp_str_until_nul(text, 64).text()
+        str_plan.dropped_bytes(),
+        bytes.len() - str_plan.text().len()
     );
-    assert_eq!(
-        c_plan.stopped_at_nul(),
-        bytes.get(c_plan.text().len()) == Some(&0)
-    );
-    assert_eq!(c_plan.original_len(), bytes.len());
+    let (utf8_plan, allocated) =
+        observe(|| strfence::cstr::clamp_utf8_until_nul_plan(black_box(bytes), black_box(CAP)));
+    assert!(!allocated);
+    assert_eq!(utf8_plan.unwrap(), str_plan);
 
-    let (c_suffix_plan, allocated) = observe(|| {
-        strfence::cstr::clamp_utf8_until_nul_for_suffix(
-            black_box(bytes),
-            black_box(64),
-            black_box(3),
+    // The suffix planners: a capacity truncation reserves `SUFFIX_BYTES` of the cap.
+    let (str_suffix_plan, allocated) = observe(|| {
+        strfence::cstr::clamp_str_until_nul_for_suffix(
+            black_box(text),
+            black_box(CAP),
+            black_box(SUFFIX_BYTES),
         )
     });
     assert!(!allocated);
-    let c_suffix_plan = c_suffix_plan.unwrap();
-    assert_eq!(
-        c_suffix_plan,
-        strfence::cstr::clamp_str_until_nul_for_suffix(text, 64, 3)
-    );
-    if c_suffix_plan.was_truncated() && !c_suffix_plan.stopped_at_nul() {
-        assert!(c_suffix_plan.text().len() + 3 <= 64);
-    }
+    assert!(str_suffix_plan.was_truncated() && !str_suffix_plan.stopped_at_nul());
+    assert!(str_suffix_plan.text().len() + SUFFIX_BYTES <= CAP);
+    assert!(str_suffix_plan.text().len() < str_plan.text().len());
+    let (utf8_suffix_plan, allocated) = observe(|| {
+        strfence::cstr::clamp_utf8_until_nul_for_suffix(
+            black_box(bytes),
+            black_box(CAP),
+            black_box(SUFFIX_BYTES),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(utf8_suffix_plan.unwrap(), str_suffix_plan);
 
+    // The suffix-applying write: the payload cap is `CAP`, so the marker is reserved.
     let (c_suffix_w, allocated) = observe(|| {
         strfence::cstr::write_cstr_prefix_for_suffix(black_box(&mut c_buf), black_box(text), "...")
     });
     assert!(!allocated);
     assert!(c_suffix_w.nul_terminated());
+    assert!(c_suffix_w.suffix_applied());
+    assert_eq!(
+        c_suffix_w.retained_prefix_bytes(),
+        str_suffix_plan.text().len()
+    );
+    assert_eq!(
+        c_suffix_w.written_bytes(),
+        c_suffix_w.retained_prefix_bytes() + SUFFIX_BYTES
+    );
     assert!(c_suffix_w.written_bytes() < c_buf.len());
-    if c_suffix_w.suffix_applied() {
-        assert_eq!(
-            c_suffix_w.written_bytes(),
-            c_suffix_w.retained_prefix_bytes() + 3
-        );
-    }
+    assert_eq!(
+        c_suffix_w.dropped_bytes(),
+        bytes.len() - str_suffix_plan.text().len()
+    );
+    assert_eq!(
+        &c_buf[..c_suffix_w.retained_prefix_bytes()],
+        str_suffix_plan.text().as_bytes()
+    );
+    assert_eq!(
+        &c_buf[c_suffix_w.retained_prefix_bytes()..c_suffix_w.written_bytes()],
+        b"..."
+    );
+    assert_eq!(c_buf[c_suffix_w.written_bytes()], 0);
+
+    // The NUL-stop branch: an interior `\0` within the cap keeps the whole NUL-fenced
+    // prefix, so no room is reserved, in the planners and in the write alike.
+    let nul_text = "error: café \0\"quote\" \x1b[31m 日本語 🦀 \u{202e}tail";
+    let (nul_plan, allocated) =
+        observe(|| strfence::cstr::clamp_str_until_nul_plan(black_box(nul_text), black_box(CAP)));
+    assert!(!allocated);
+    assert!(nul_plan.was_truncated() && nul_plan.stopped_at_nul());
+    assert_eq!(nul_plan.text(), "error: café ");
+    let (nul_suffix_plan, allocated) = observe(|| {
+        strfence::cstr::clamp_str_until_nul_for_suffix(
+            black_box(nul_text),
+            black_box(CAP),
+            black_box(SUFFIX_BYTES),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(nul_suffix_plan, nul_plan);
+    let (c_nul_w, allocated) = observe(|| {
+        strfence::cstr::write_cstr_prefix_for_suffix(
+            black_box(&mut c_buf),
+            black_box(nul_text),
+            "...",
+        )
+    });
+    assert!(!allocated);
+    assert!(c_nul_w.nul_terminated() && c_nul_w.truncated_at_nul());
+    assert!(!c_nul_w.suffix_applied());
+    assert_eq!(c_nul_w.written_bytes(), c_nul_w.retained_prefix_bytes());
+    assert_eq!(&c_buf[..c_nul_w.written_bytes()], b"error: caf\xC3\xA9 ");
+    assert_eq!(c_buf[c_nul_w.written_bytes()], 0);
 }
 
 #[test]
