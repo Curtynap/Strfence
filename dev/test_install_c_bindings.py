@@ -89,7 +89,7 @@ class RenderTests(unittest.TestCase):
             "add_library(strfence::strfence STATIC IMPORTED)",
             'IMPORTED_LOCATION "/opt/strfence/lib/libstrfence_ffi.a"',
             'INTERFACE_INCLUDE_DIRECTORIES "/opt/strfence/include"',
-            'INTERFACE_LINK_LIBRARIES "-lSystem -lc"',
+            'INTERFACE_LINK_LIBRARIES "-lSystem;-lc"',
             "set(STRFENCE_FOUND TRUE)",
         ):
             self.assertIn(fragment, config, fragment)

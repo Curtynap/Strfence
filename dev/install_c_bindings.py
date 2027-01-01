@@ -114,7 +114,9 @@ def render_cmake(prefix, libdir, library_name, version, private_flags):
             "VERSION": version,
             "PREFIX": str(prefix).replace("\\", "/"),
             "LIBRARY_PATH": (Path(prefix) / libdir / library_name).as_posix(),
-            "PRIVATE_LIBS_SPACE": " ".join(private_flags),
+            # CMake lists are semicolon-separated; a space-separated string is one
+            # item, which MSBuild then rejects as a single unknown library name.
+            "PRIVATE_LIBS": ";".join(private_flags),
         },
     )
     version_file = render(
