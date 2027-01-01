@@ -1477,6 +1477,332 @@ fn floor_char_boundary_and_scalar_clamping_parity() {
 }
 
 #[test]
+fn trusted_variants_skip_validation_and_match_parity() {
+    // 64 KiB rather than the 1 MiB a native run could afford: Miri executes this suite.
+    const FILLER_LEN: usize = 64 * 1024;
+    let mut filler = vec![b'x'; FILLER_LEN];
+    let mut boundary = 0_usize;
+    let mut trusted = StrfenceClampResult::default();
+    let mut validated = StrfenceClampResult::default();
+    let mut err = StrfenceUtf8Error::default();
+
+    // Every byte from 0x80 to 0xFF is malformed as a lone trailing byte. The trusted forms
+    // answer from the bytes they need and never report InvalidUtf8 (no `out_error` exists).
+    for bad in 0x80_u8..=0xFF {
+        filler[FILLER_LEN - 1] = bad;
+        let filler_ptr = filler.as_ptr();
+        assert_eq!(
+            unsafe {
+                strfence_floor_char_boundary_trusted(filler_ptr, FILLER_LEN, 4, &mut boundary)
+            },
+            StrfenceStatus::Ok
+        );
+        assert_eq!(boundary, 4);
+        assert_eq!(
+            unsafe { strfence_truncate_utf8_trusted(filler_ptr, FILLER_LEN, 64, &mut trusted) },
+            StrfenceStatus::Ok
+        );
+        assert_eq!(trusted.retained_len, 64);
+        assert_eq!(
+            unsafe {
+                strfence_cstr_clamp_until_nul_trusted(filler_ptr, FILLER_LEN, 16, &mut trusted)
+            },
+            StrfenceStatus::Ok
+        );
+        assert_eq!(trusted.retained_len, 16);
+        assert_eq!(
+            unsafe { strfence_clamp_chars_trusted(filler_ptr, FILLER_LEN, 4, &mut trusted) },
+            StrfenceStatus::Ok
+        );
+        assert_eq!(trusted.retained_len, 4);
+    }
+    // The validating siblings scan the whole buffer before answering, and reject it.
+    filler[FILLER_LEN - 1] = 0xFF;
+    let filler_ptr = filler.as_ptr();
+    assert_eq!(
+        unsafe { strfence_truncate_utf8(filler_ptr, FILLER_LEN, 64, &mut validated, &mut err) },
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!(err.valid_up_to, FILLER_LEN - 1);
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary(filler_ptr, FILLER_LEN, 4, &mut boundary, &mut err) },
+        StrfenceStatus::InvalidUtf8
+    );
+
+    // The answer depends only on the bytes up to the NUL, yet the validating form still
+    // rejects the malformed byte after it.
+    let nul_then_bad = b"abc\0x\xff";
+    assert_eq!(
+        unsafe {
+            strfence_cstr_clamp_until_nul_trusted(nul_then_bad.as_ptr(), 6, 16, &mut trusted)
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        trusted,
+        StrfenceClampResult {
+            retained_len: 3,
+            original_len: 6,
+            dropped_bytes: 3,
+            was_truncated: true
+        }
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_clamp_until_nul(nul_then_bad.as_ptr(), 6, 16, &mut validated, &mut err)
+        },
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!(err.valid_up_to, 5);
+
+    // Field-for-field parity with the validating forms on valid input.
+    let inputs: [&[u8]; 5] = [
+        b"ascii text".as_slice(),
+        "café".as_bytes(),
+        "aé€🦀z".as_bytes(),
+        "Go🦀!".as_bytes(),
+        b"abc\0tail".as_slice(),
+    ];
+    for input in inputs {
+        let len = input.len();
+        for cap in [0, 1, 2, 3, 4, 5, 7, len, len + 5] {
+            assert_eq!(
+                unsafe {
+                    strfence_truncate_utf8(input.as_ptr(), len, cap, &mut validated, &mut err)
+                },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(
+                unsafe { strfence_truncate_utf8_trusted(input.as_ptr(), len, cap, &mut trusted) },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(trusted, validated, "truncate {input:?} at {cap}");
+            for suffix_bytes in [0, 1, 3] {
+                assert_eq!(
+                    unsafe {
+                        strfence_clamp_utf8_for_suffix(
+                            input.as_ptr(),
+                            len,
+                            cap,
+                            suffix_bytes,
+                            &mut validated,
+                            &mut err,
+                        )
+                    },
+                    StrfenceStatus::Ok
+                );
+                assert_eq!(
+                    unsafe {
+                        strfence_clamp_utf8_for_suffix_trusted(
+                            input.as_ptr(),
+                            len,
+                            cap,
+                            suffix_bytes,
+                            &mut trusted,
+                        )
+                    },
+                    StrfenceStatus::Ok
+                );
+                assert_eq!(
+                    trusted, validated,
+                    "suffix {input:?} at {cap}+{suffix_bytes}"
+                );
+            }
+            assert_eq!(
+                unsafe {
+                    strfence_cstr_clamp_until_nul(
+                        input.as_ptr(),
+                        len,
+                        cap,
+                        &mut validated,
+                        &mut err,
+                    )
+                },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(
+                unsafe {
+                    strfence_cstr_clamp_until_nul_trusted(input.as_ptr(), len, cap, &mut trusted)
+                },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(trusted, validated, "until_nul {input:?} at {cap}");
+            assert_eq!(
+                unsafe { strfence_clamp_chars(input.as_ptr(), len, cap, &mut validated, &mut err) },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(
+                unsafe { strfence_clamp_chars_trusted(input.as_ptr(), len, cap, &mut trusted) },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(trusted, validated, "chars {input:?} at {cap}");
+        }
+        for index in 0..=len + 1 {
+            assert_eq!(
+                unsafe {
+                    strfence_floor_char_boundary(
+                        input.as_ptr(),
+                        len,
+                        index,
+                        &mut boundary,
+                        &mut err,
+                    )
+                },
+                StrfenceStatus::Ok
+            );
+            let expected = boundary;
+            assert_eq!(
+                unsafe {
+                    strfence_floor_char_boundary_trusted(input.as_ptr(), len, index, &mut boundary)
+                },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(boundary, expected, "floor {input:?} at {index}");
+        }
+        for (max_chars, suffix_chars) in [(0, 0), (1, 0), (2, 1), (3, 3), (2, 5), (5, 1), (len, 0)]
+        {
+            assert_eq!(
+                unsafe {
+                    strfence_clamp_chars_for_suffix(
+                        input.as_ptr(),
+                        len,
+                        max_chars,
+                        suffix_chars,
+                        &mut validated,
+                        &mut err,
+                    )
+                },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(
+                unsafe {
+                    strfence_clamp_chars_for_suffix_trusted(
+                        input.as_ptr(),
+                        len,
+                        max_chars,
+                        suffix_chars,
+                        &mut trusted,
+                    )
+                },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(
+                trusted, validated,
+                "chars_suffix {input:?} at {max_chars}+{suffix_chars}"
+            );
+        }
+    }
+
+    // Garbage stays in bounds and keeps its arithmetic consistent: floor backs off at most
+    // 3 steps instead of walking to 0, and the two offsets always add up.
+    fn assert_in_bounds(result: &StrfenceClampResult, label: &str, cap: usize) {
+        assert_eq!(result.original_len, 32, "{label}");
+        assert!(
+            result.retained_len <= cap,
+            "{label}: {}",
+            result.retained_len
+        );
+        assert_eq!(result.dropped_bytes, 32 - result.retained_len, "{label}");
+        assert_eq!(result.was_truncated, result.retained_len < 32, "{label}");
+    }
+    let garbage = [0x80_u8; 32];
+    let garbage_ptr = garbage.as_ptr();
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary_trusted(garbage_ptr, 32, 10, &mut boundary) },
+        StrfenceStatus::Ok
+    );
+    assert!(boundary <= 10);
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary_trusted(garbage_ptr, 32, 32, &mut boundary) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(boundary, 32);
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary_trusted(garbage_ptr, 32, usize::MAX, &mut boundary) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(boundary, 32);
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary_trusted(garbage_ptr, 0, 0, &mut boundary) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(boundary, 0);
+
+    assert_eq!(
+        unsafe { strfence_truncate_utf8_trusted(garbage_ptr, 32, 0, &mut trusted) },
+        StrfenceStatus::Ok
+    );
+    assert_in_bounds(&trusted, "max_bytes 0", 0);
+    assert_eq!(trusted.retained_len, 0);
+    assert_eq!(
+        unsafe { strfence_truncate_utf8_trusted(garbage_ptr, 32, 20, &mut trusted) },
+        StrfenceStatus::Ok
+    );
+    assert_in_bounds(&trusted, "truncate", 20);
+    assert_eq!(
+        unsafe { strfence_clamp_utf8_for_suffix_trusted(garbage_ptr, 32, 20, 5, &mut trusted) },
+        StrfenceStatus::Ok
+    );
+    assert_in_bounds(&trusted, "suffix", 15);
+    assert_eq!(
+        unsafe { strfence_cstr_clamp_until_nul_trusted(garbage_ptr, 32, 9, &mut trusted) },
+        StrfenceStatus::Ok
+    );
+    assert_in_bounds(&trusted, "until_nul", 9);
+    assert_eq!(
+        unsafe { strfence_clamp_chars_trusted(garbage_ptr, 32, 4, &mut trusted) },
+        StrfenceStatus::Ok
+    );
+    assert_in_bounds(&trusted, "chars", 32);
+    assert_eq!(
+        unsafe { strfence_clamp_chars_for_suffix_trusted(garbage_ptr, 32, 4, 1, &mut trusted) },
+        StrfenceStatus::Ok
+    );
+    assert_in_bounds(&trusted, "chars_suffix", 32);
+
+    // The pointer contracts are the validating forms' minus `out_error`.
+    assert_eq!(
+        unsafe { strfence_truncate_utf8_trusted(ptr::null(), 0, 4, &mut trusted) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_floor_char_boundary_trusted(ptr::null(), 0, 0, &mut boundary) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_clamp_until_nul_trusted(garbage_ptr, 32, 4, ptr::null_mut()) },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe { strfence_clamp_chars_trusted(garbage_ptr, usize::MAX, 4, &mut trusted) },
+        StrfenceStatus::LengthOverflow
+    );
+    assert_eq!(
+        unsafe {
+            strfence_clamp_chars_for_suffix_trusted(garbage_ptr, usize::MAX, 4, 1, &mut trusted)
+        },
+        StrfenceStatus::LengthOverflow
+    );
+    assert_eq!(
+        unsafe {
+            strfence_clamp_utf8_for_suffix_trusted(garbage_ptr, usize::MAX, 4, 1, &mut trusted)
+        },
+        StrfenceStatus::LengthOverflow
+    );
+    // A misaligned `out_result` is refused before anything is written. The backing is a
+    // `[u64; 8]`, aligned at least as strictly as `StrfenceClampResult`, so one byte past its
+    // start is misaligned wherever the stack slot itself lands.
+    let mut aligned_buf = aligned_in_place_storage::<8>();
+    let unaligned_ptr =
+        unsafe { aligned_buf.as_mut_ptr().cast::<u8>().add(1) }.cast::<StrfenceClampResult>();
+    assert_eq!(
+        unsafe { strfence_truncate_utf8_trusted(garbage_ptr, 32, 4, unaligned_ptr) },
+        StrfenceStatus::InvalidArgument
+    );
+    assert!(aligned_buf.iter().all(|word| *word == 0));
+}
+
+#[test]
 fn in_place_streaming_handles_borrow_caller_buffers_without_heap_handles() {
     let mut serr = StrfenceStreamUtf8Error::default();
     let mut scerr = StrfenceStreamChunkError::default();

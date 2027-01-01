@@ -21,6 +21,17 @@ static void on_chunk(const uint8_t *chunk, size_t chunk_len, void *user_data) {
     acc->count += 1;
 }
 
+/* Filler for the trusted-variant asserts. It is file-scope static rather than an automatic
+ * array in `main` because the MSVC-linked smoke executable has a 1 MiB default stack on the
+ * Windows CI leg, and a few KiB are enough to show the whole-buffer validation cost. */
+static uint8_t trusted_filler[8192];
+
+/* Field-for-field comparison: `StrfenceClampResult` has padding after `was_truncated`. */
+static int same_clamp(const StrfenceClampResult *a, const StrfenceClampResult *b) {
+    return a->retained_len == b->retained_len && a->original_len == b->original_len &&
+           a->dropped_bytes == b->dropped_bytes && a->was_truncated == b->was_truncated;
+}
+
 int main(void) {
     /* Diagnostics: the library reports the header's version, every enumerator names itself,
      * a code outside the enum is a defined "UNKNOWN" rather than undefined behaviour, and
@@ -295,6 +306,103 @@ int main(void) {
         assert(strfence_clamp_chars_for_suffix(scalars, 11, 2, 5, &cr, &err) == STRFENCE_STATUS_OK);
         assert(cr.retained_len == 0 && cr.was_truncated);
         assert(strfence_clamp_chars(bad, 3, 1, &cr, &err) == STRFENCE_STATUS_INVALID_UTF8);
+    }
+
+    /* Trusted variants: the whole-buffer validation is skipped, so a malformed last byte no
+     * longer decides the answer, and on valid input every field matches the validating forms. */
+    {
+        StrfenceUtf8Error err;
+        StrfenceClampResult res;
+        StrfenceClampResult trusted;
+        size_t boundary = 0;
+
+        memset(trusted_filler, 'x', sizeof(trusted_filler));
+        trusted_filler[sizeof(trusted_filler) - 1] = 0xFF;
+        /* The validating forms scan all 8 KiB and reject the buffer for that one byte ... */
+        assert(strfence_truncate_utf8(trusted_filler, sizeof(trusted_filler), 64, &res, &err) ==
+               STRFENCE_STATUS_INVALID_UTF8);
+        assert(err.valid_up_to == sizeof(trusted_filler) - 1);
+        assert(strfence_floor_char_boundary(trusted_filler, sizeof(trusted_filler), 4, &boundary, &err) ==
+               STRFENCE_STATUS_INVALID_UTF8);
+        /* ... while the trusted forms answer from the bytes they need and never report it. */
+        assert(strfence_truncate_utf8_trusted(trusted_filler, sizeof(trusted_filler), 64, &trusted) ==
+               STRFENCE_STATUS_OK);
+        assert(trusted.retained_len == 64 && trusted.original_len == sizeof(trusted_filler));
+        assert(trusted.dropped_bytes == sizeof(trusted_filler) - 64 && trusted.was_truncated);
+        assert(strfence_floor_char_boundary_trusted(trusted_filler, sizeof(trusted_filler), 4, &boundary) ==
+               STRFENCE_STATUS_OK && boundary == 4);
+        assert(strfence_cstr_clamp_until_nul_trusted(trusted_filler, sizeof(trusted_filler), 16, &trusted) ==
+               STRFENCE_STATUS_OK && trusted.retained_len == 16);
+        assert(strfence_clamp_chars_trusted(trusted_filler, sizeof(trusted_filler), 4, &trusted) ==
+               STRFENCE_STATUS_OK && trusted.retained_len == 4);
+
+        /* Parity on valid input: ASCII, accented text, and a truncated 4-byte scalar that
+         * backs off to its own boundary. */
+        const uint8_t ascii[] = "ascii text";
+        assert(strfence_truncate_utf8(ascii, sizeof(ascii) - 1, 4, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_truncate_utf8_trusted(ascii, sizeof(ascii) - 1, 4, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 4);
+
+        const uint8_t cafe[] = "caf\xC3\xA9";
+        assert(strfence_truncate_utf8(cafe, 5, 4, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_truncate_utf8_trusted(cafe, 5, 4, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 3);
+        assert(strfence_clamp_utf8_for_suffix(cafe, 5, 4, 2, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_clamp_utf8_for_suffix_trusted(cafe, 5, 4, 2, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 2 && res.was_truncated);
+
+        const uint8_t crab[] = "Go\xF0\x9F\xA6\x80!";
+        assert(strfence_floor_char_boundary_trusted(crab, 7, 4, &boundary) == STRFENCE_STATUS_OK && boundary == 2);
+        assert(strfence_floor_char_boundary_trusted(crab, 7, 5, &boundary) == STRFENCE_STATUS_OK && boundary == 2);
+        assert(strfence_floor_char_boundary_trusted(crab, 7, 6, &boundary) == STRFENCE_STATUS_OK && boundary == 6);
+        assert(strfence_floor_char_boundary_trusted(crab, 7, 99, &boundary) == STRFENCE_STATUS_OK && boundary == 7);
+        assert(strfence_floor_char_boundary(crab, 7, 4, &boundary, &err) == STRFENCE_STATUS_OK && boundary == 2);
+        assert(strfence_truncate_utf8(crab, 7, 4, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_truncate_utf8_trusted(crab, 7, 4, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 2);
+        assert(strfence_clamp_utf8_for_suffix(crab, 7, 6, 1, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_clamp_utf8_for_suffix_trusted(crab, 7, 6, 1, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 2);
+        const uint8_t unicode_scalars[] = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\xA6\x80z";
+        assert(strfence_clamp_chars(unicode_scalars, 11, 3, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_clamp_chars_trusted(unicode_scalars, 11, 3, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 6);
+        assert(strfence_clamp_chars_for_suffix(unicode_scalars, 11, 4, 3, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_clamp_chars_for_suffix_trusted(unicode_scalars, 11, 4, 3, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 1);
+        assert(strfence_clamp_chars_for_suffix(unicode_scalars, 11, 5, 3, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_clamp_chars_for_suffix_trusted(unicode_scalars, 11, 5, 3, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && !res.was_truncated);
+
+        /* An interior NUL ends the answer, so a malformed byte after it no longer matters. */
+        const uint8_t nul_in[] = "abc\0tail";
+        assert(strfence_cstr_clamp_until_nul(nul_in, sizeof(nul_in) - 1, 16, &res, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_clamp_until_nul_trusted(nul_in, sizeof(nul_in) - 1, 16, &trusted) == STRFENCE_STATUS_OK);
+        assert(same_clamp(&res, &trusted) && res.retained_len == 3 && res.was_truncated);
+        const uint8_t nul_then_bad[] = { 'a', 'b', 'c', 0, 'x', 0xFF };
+        assert(strfence_cstr_clamp_until_nul_trusted(nul_then_bad, sizeof(nul_then_bad), 16, &trusted) ==
+               STRFENCE_STATUS_OK);
+        assert(trusted.retained_len == 3 && trusted.original_len == sizeof(nul_then_bad) && trusted.was_truncated);
+        assert(strfence_cstr_clamp_until_nul(nul_then_bad, sizeof(nul_then_bad), 16, &res, &err) ==
+               STRFENCE_STATUS_INVALID_UTF8);
+        assert(err.valid_up_to == 5);
+
+        /* Garbage stays in bounds, and the pointer and length contracts are unchanged. */
+        memset(trusted_filler, 0x80, sizeof(trusted_filler));
+        assert(strfence_floor_char_boundary_trusted(trusted_filler, 32, 10, &boundary) == STRFENCE_STATUS_OK);
+        assert(boundary <= 10);
+        assert(strfence_floor_char_boundary_trusted(trusted_filler, 32, 99, &boundary) == STRFENCE_STATUS_OK && boundary == 32);
+        assert(strfence_truncate_utf8_trusted(trusted_filler, 32, 0, &trusted) == STRFENCE_STATUS_OK);
+        assert(trusted.retained_len == 0 && trusted.dropped_bytes == 32 && trusted.was_truncated);
+        assert(strfence_truncate_utf8_trusted(NULL, 0, 4, &trusted) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_clamp_utf8_for_suffix_trusted(NULL, 0, 4, 1, &trusted) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_floor_char_boundary_trusted(NULL, 0, 0, &boundary) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_clamp_chars_trusted(NULL, 0, 4, &trusted) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_clamp_chars_for_suffix_trusted(NULL, 0, 4, 1, &trusted) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_cstr_clamp_until_nul_trusted(NULL, 0, 4, &trusted) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_cstr_clamp_until_nul_trusted(trusted_filler, 32, 4, NULL) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_truncate_utf8_trusted(trusted_filler, SIZE_MAX, 4, &trusted) == STRFENCE_STATUS_LENGTH_OVERFLOW);
+        assert(strfence_cstr_clamp_until_nul_trusted(trusted_filler, SIZE_MAX, 4, &trusted) == STRFENCE_STATUS_LENGTH_OVERFLOW);
     }
 
     /* Per-scalar hygiene predicates and control tables: one code point in, no scratch encoding */

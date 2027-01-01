@@ -304,7 +304,16 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   pairs. Enforces strict non-null pointer and `PTRDIFF_MAX` length checks,
   rejects overlapping buffers, catches Rust panics at the `extern "C"`
   boundary (`STRFENCE_STATUS_INTERNAL_ERROR`), and keeps all status/error
-  outputs free of payload bytes. `strfence_status_name` takes a plain
+  outputs free of payload bytes. Every `(input, input_len)` function
+  validates the whole buffer as strict UTF-8 first at `O(input_len)` cost; a
+  runtime that already guarantees UTF-8 opts out through the byte-level
+  `*_trusted` variants (`strfence_truncate_utf8_trusted`,
+  `strfence_clamp_utf8_for_suffix_trusted`,
+  `strfence_floor_char_boundary_trusted`, `strfence_clamp_chars_trusted`,
+  `strfence_clamp_chars_for_suffix_trusted`, and
+  `strfence_cstr_clamp_until_nul_trusted`), which never validate, never
+  return `STRFENCE_STATUS_INVALID_UTF8`, and stay in bounds on arbitrary
+  bytes. `strfence_status_name` takes a plain
   `uint32_t` and returns `"UNKNOWN"` for codes outside `StrfenceStatus`
   instead of undefined behaviour, and `STRFENCE_VERSION_MAJOR`/`_MINOR`/`_PATCH`
   and `STRFENCE_VERSION_STRING` let a consumer compare its header with

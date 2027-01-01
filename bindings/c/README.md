@@ -133,6 +133,29 @@ was initialized — never pass such handles to `*_free`.
   the address space return `STRFENCE_STATUS_LENGTH_OVERFLOW`. Overlapping
   non-empty `dst` and `input` buffers in `*_write_*` functions return
   `STRFENCE_STATUS_INVALID_ARGUMENT`.
+- **Validation and `*_trusted` variants:** Every function taking
+  `(input, input_len)` validates all `input_len` bytes as strict UTF-8 before
+  computing anything, whatever `max_bytes`, `max_chars`, or `index` say. A
+  malformed byte anywhere (past the cap, or past an interior `\0`) returns
+  `STRFENCE_STATUS_INVALID_UTF8` and writes no result, and the validation
+  costs `O(input_len)` even for a tiny cap, so bound the input itself to bound
+  the work. A runtime that already guarantees UTF-8 (CPython `str`, the JVM,
+  .NET, JavaScript) opts out through six byte-level `*_trusted` entry points:
+  `strfence_truncate_utf8_trusted`, `strfence_clamp_utf8_for_suffix_trusted`,
+  and `strfence_floor_char_boundary_trusted` (`O(1)`; the last backs up at
+  most 3 bytes), `strfence_clamp_chars_trusted` and
+  `strfence_clamp_chars_for_suffix_trusted` (`O(max_chars)`), and
+  `strfence_cstr_clamp_until_nul_trusted` (`O(min(max_bytes, input_len))`).
+  They take no `out_error`, never validate, and never return
+  `STRFENCE_STATUS_INVALID_UTF8`. The input must be valid UTF-8 for a
+  meaningful result; on malformed input the result is an unspecified offset
+  that is always in bounds and never undefined behaviour, because they compute
+  from raw bytes and never build a `&str`. The suffix is `_trusted` rather
+  than the core's `_str`, which in a C header reads as a NUL-terminated string.
+  No `*_trusted` form exists for the encoded (`json`, `csv`, `url`, `xml`),
+  `preview`, `utf16`, `chunk`, or `nul_sanitized` entry points: they need a
+  real `&str`, and a sound prefix-validating design needs per-function
+  lookahead analysis.
 - **Unwind & privacy safety:** All FFI entrypoints catch unexpected Rust panics
   at the `extern "C"` boundary (`STRFENCE_STATUS_INTERNAL_ERROR`) and never
   include input payload bytes in diagnostics or status strings.

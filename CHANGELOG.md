@@ -4,6 +4,25 @@
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/c/` whole-buffer validation contract and `*_trusted` variants:**
+  The header's General contracts now state that every `(input, input_len)`
+  function validates all `input_len` bytes as strict UTF-8 before computing
+  anything, at `O(input_len)` cost, and that a malformed byte anywhere (past
+  the cap or past an interior `\0`) returns `STRFENCE_STATUS_INVALID_UTF8`
+  with no result written. A runtime that already guarantees UTF-8 can opt out
+  through six new byte-level entry points: `strfence_truncate_utf8_trusted`,
+  `strfence_clamp_utf8_for_suffix_trusted`, and
+  `strfence_floor_char_boundary_trusted` (`O(1)`);
+  `strfence_clamp_chars_trusted` and
+  `strfence_clamp_chars_for_suffix_trusted` (`O(max_chars)`); and
+  `strfence_cstr_clamp_until_nul_trusted` (`O(min(max_bytes, input_len))`).
+  They take no `out_error`, never validate, never return
+  `STRFENCE_STATUS_INVALID_UTF8`, and stay in bounds on arbitrary bytes
+  because they never build a `&str`. The previously undocumented
+  `strfence_cstr_*` declarations now state the validation contract, and
+  `strfence_floor_char_boundary` no longer describes itself as its own
+  mirror. No `*_trusted` form exists for the encoded, preview, `utf16`,
+  `chunk`, or `nul_sanitized` entry points, which need a real `&str`.
 - **`bindings/python/` borrowed scratch can no longer alias the input:**
   `StreamChunker.push` and `strfence.io.ChunkWriter.write` raise `BufferError`,
   before consuming any byte, when the input is the `bytearray` lent as

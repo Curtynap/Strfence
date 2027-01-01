@@ -234,7 +234,18 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   the `STRFENCE_*_SIZE`/`_ALIGN` constants are target-independent lower
   bounds with `strfence_*_sizeof()`/`alignof()` reporting exact values.
   `strfence_floor_char_boundary` and `strfence_clamp_chars*` mirror the
-  core scalar-boundary helpers. `dev/install_c_bindings.py` installs the
+  core scalar-boundary helpers. Every `(input, input_len)` entry point
+  validates the whole buffer first (`O(input_len)`, the header's Validation
+  contract); the byte-level `*_trusted` variants
+  (`strfence_truncate_utf8_trusted`,
+  `strfence_clamp_utf8_for_suffix_trusted`,
+  `strfence_floor_char_boundary_trusted`, `strfence_clamp_chars_trusted`,
+  `strfence_clamp_chars_for_suffix_trusted`, and
+  `strfence_cstr_clamp_until_nul_trusted`) skip that for runtimes that
+  already guarantee UTF-8, never return `STRFENCE_STATUS_INVALID_UTF8`, and
+  stay in bounds on arbitrary bytes because they never build a `&str`. The
+  encoded, preview, `utf16`, `chunk`, and `nul_sanitized` entry points have
+  no such form. `dev/install_c_bindings.py` installs the
   header and static library with pkg-config (`strfence.pc`) and CMake
   (`strfenceConfig.cmake`, imported target `strfence::strfence`) metadata,
   and `--verify` builds and runs the C smoke test through both as a consumer.

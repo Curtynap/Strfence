@@ -44,6 +44,17 @@ extern "C" {
  * - Aliasing contract: destination (`dst`) and source (`input`) buffers passed
  *   to `*_write_*` functions must not overlap in memory; overlapping non-empty
  *   ranges return STRFENCE_STATUS_INVALID_ARGUMENT.
+ * - Validation contract: every function taking `(input, input_len)` validates all
+ *   `input_len` bytes as strict UTF-8 before computing anything, whatever
+ *   `max_bytes`, `max_chars`, or `index` say. A malformed byte anywhere -- past
+ *   the cap, or past an interior `\0` -- returns STRFENCE_STATUS_INVALID_UTF8 and
+ *   writes no result (only `out_error` is populated). That validation costs
+ *   O(input_len) even for a tiny cap, so bound the input itself to bound the
+ *   work. The `*_trusted` functions (`strfence_truncate_utf8_trusted`,
+ *   `strfence_clamp_utf8_for_suffix_trusted`, `strfence_floor_char_boundary_trusted`,
+ *   `strfence_clamp_chars_trusted`, `strfence_clamp_chars_for_suffix_trusted`,
+ *   `strfence_cstr_clamp_until_nul_trusted`) are the only exception: they never
+ *   validate, never return STRFENCE_STATUS_INVALID_UTF8, and take no `out_error`.
  * - Privacy contract: error diagnostics and status names never contain input
  *   payload bytes.
  * - Optional error out-parameters (`out_error`, `out_status`) are zeroed on
@@ -435,6 +446,21 @@ StrfenceStatus strfence_truncate_utf8(
 );
 
 /**
+ * Trusted form of `strfence_truncate_utf8`: computes the longest scalar-boundary
+ * prefix <= `max_bytes` without validating. `input` MUST be valid UTF-8 for a
+ * meaningful result. Does not validate and never returns
+ * STRFENCE_STATUS_INVALID_UTF8; on malformed input `retained_len` is an
+ * unspecified offset within [0, min(max_bytes, input_len)] (always in bounds,
+ * never undefined behaviour). Runs in O(1).
+ */
+StrfenceStatus strfence_truncate_utf8_trusted(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceClampResult *out_result
+);
+
+/**
  * Validates `input` as strict UTF-8 and clamps within `max_bytes`, reserving
  * `suffix_bytes` only when truncation occurs.
  */
@@ -445,6 +471,23 @@ StrfenceStatus strfence_clamp_utf8_for_suffix(
     size_t suffix_bytes,
     StrfenceClampResult *out_result,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Trusted form of `strfence_clamp_utf8_for_suffix`: keeps everything when
+ * `input_len <= max_bytes`, otherwise floors `max_bytes - suffix_bytes` (saturating)
+ * to a scalar boundary, without validating. `input` MUST be valid UTF-8 for a
+ * meaningful result. Does not validate and never returns
+ * STRFENCE_STATUS_INVALID_UTF8; on malformed input `retained_len` is an
+ * unspecified offset within [0, min(max_bytes, input_len)] (always in bounds,
+ * never undefined behaviour). Runs in O(1).
+ */
+StrfenceStatus strfence_clamp_utf8_for_suffix_trusted(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    size_t suffix_bytes,
+    StrfenceClampResult *out_result
 );
 
 /**
@@ -473,7 +516,10 @@ StrfenceStatus strfence_chunk_cursor_next(
 
 /**
  * Validates `input` as strict UTF-8 and writes the largest scalar-boundary offset
- * `<= min(index, input_len)` to `out_boundary`. Mirrors `strfence_floor_char_boundary`.
+ * `<= min(index, input_len)` to `out_boundary`. Mirrors `strfence::floor_char_boundary`
+ * in result only: this form validates the whole buffer first (see the Validation
+ * contract), so it costs O(input_len) instead of O(1). Use
+ * `strfence_floor_char_boundary_trusted` when the input is already known to be valid.
  */
 StrfenceStatus strfence_floor_char_boundary(
     const uint8_t *input,
@@ -481,6 +527,22 @@ StrfenceStatus strfence_floor_char_boundary(
     size_t index,
     size_t *out_boundary,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Trusted form of `strfence_floor_char_boundary`: writes the largest
+ * scalar-boundary offset `<= min(index, input_len)` to `out_boundary`, backing up
+ * at most 3 bytes, without validating. `input` MUST be valid UTF-8 for a
+ * meaningful result. Does not validate and never returns
+ * STRFENCE_STATUS_INVALID_UTF8; on malformed input the boundary is an
+ * unspecified offset within [0, min(index, input_len)] (always in bounds, never
+ * undefined behaviour). Runs in O(1).
+ */
+StrfenceStatus strfence_floor_char_boundary_trusted(
+    const uint8_t *input,
+    size_t input_len,
+    size_t index,
+    size_t *out_boundary
 );
 
 /**
@@ -506,6 +568,38 @@ StrfenceStatus strfence_clamp_chars_for_suffix(
     size_t suffix_chars,
     StrfenceClampResult *out_result,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Trusted form of `strfence_clamp_chars`: clamps to at most `max_chars` Unicode
+ * scalar values, counted by lead bytes, without validating. `input` MUST be valid
+ * UTF-8 for a meaningful result. Does not validate and never returns
+ * STRFENCE_STATUS_INVALID_UTF8; on malformed input `retained_len` is an
+ * unspecified offset within [0, input_len] (always in bounds, never undefined
+ * behaviour). Runs in O(max_chars).
+ */
+StrfenceStatus strfence_clamp_chars_trusted(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_chars,
+    StrfenceClampResult *out_result
+);
+
+/**
+ * Trusted form of `strfence_clamp_chars_for_suffix`: keeps everything when `input`
+ * holds at most `max_chars` scalars, otherwise clamps to at most
+ * `max_chars - suffix_chars` (saturating) of them, counted by lead bytes, without
+ * validating. `input` MUST be valid UTF-8 for a meaningful result. Does not
+ * validate and never returns STRFENCE_STATUS_INVALID_UTF8; on malformed input
+ * `retained_len` is an unspecified offset within [0, input_len] (always in
+ * bounds, never undefined behaviour). Runs in O(max_chars).
+ */
+StrfenceStatus strfence_clamp_chars_for_suffix_trusted(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_chars,
+    size_t suffix_chars,
+    StrfenceClampResult *out_result
 );
 
 /* -------------------------------------------------------------------------- */
@@ -1039,6 +1133,12 @@ StrfenceStatus strfence_xml_write_into(
 /* C-FFI NUL Handling                                                         */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps to the longest
+ * NUL-free prefix within `max_bytes`: the first `\0`, or `max_bytes` floored to a scalar
+ * boundary, whichever comes first. A malformed byte past the `\0` or past `max_bytes`
+ * still returns STRFENCE_STATUS_INVALID_UTF8.
+ */
 StrfenceStatus strfence_cstr_clamp_until_nul(
     const uint8_t *input,
     size_t input_len,
@@ -1047,6 +1147,27 @@ StrfenceStatus strfence_cstr_clamp_until_nul(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Trusted form of `strfence_cstr_clamp_until_nul`: the first `\0` within the first
+ * `max_bytes` bytes, otherwise `min(max_bytes, input_len)` floored to a scalar
+ * boundary, without validating. `input` MUST be valid UTF-8 for a meaningful
+ * result. Does not validate and never returns STRFENCE_STATUS_INVALID_UTF8, not
+ * even for a malformed byte past the `\0`; on malformed input `retained_len` is
+ * an unspecified offset within [0, min(max_bytes, input_len)] (always in bounds,
+ * never undefined behaviour). Runs in O(min(max_bytes, input_len)).
+ */
+StrfenceStatus strfence_cstr_clamp_until_nul_trusted(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceClampResult *out_result
+);
+
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes a NUL-free,
+ * scalar-clamped prefix plus a trailing `\0` into `dst`. An undersized `dst` reports
+ * truncation, never STRFENCE_STATUS_BUFFER_TOO_SMALL.
+ */
 StrfenceStatus strfence_cstr_write_prefix(
     uint8_t *dst,
     size_t dst_len,
@@ -1056,6 +1177,11 @@ StrfenceStatus strfence_cstr_write_prefix(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and plans the longest
+ * prefix whose `\0`-to-U+FFFD sanitized output fits within `max_bytes`. A malformed
+ * byte past `max_bytes` still returns STRFENCE_STATUS_INVALID_UTF8.
+ */
 StrfenceStatus strfence_cstr_clamp_nul_sanitized(
     const uint8_t *input,
     size_t input_len,
@@ -1064,6 +1190,12 @@ StrfenceStatus strfence_cstr_clamp_nul_sanitized(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and plans a `\0`-to-U+FFFD
+ * sanitized prefix fitting within `max_bytes`, reserving `suffix_bytes` only when
+ * truncation occurs. A malformed byte past `max_bytes` still returns
+ * STRFENCE_STATUS_INVALID_UTF8.
+ */
 StrfenceStatus strfence_cstr_clamp_nul_sanitized_for_suffix(
     const uint8_t *input,
     size_t input_len,
@@ -1073,6 +1205,11 @@ StrfenceStatus strfence_cstr_clamp_nul_sanitized_for_suffix(
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
 
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes a `\0`-to-U+FFFD
+ * sanitized prefix into `dst`, with a trailing `\0` when `nul_terminate` is true and
+ * `dst_len > 0`.
+ */
 StrfenceStatus strfence_cstr_write_nul_sanitized(
     uint8_t *dst,
     size_t dst_len,

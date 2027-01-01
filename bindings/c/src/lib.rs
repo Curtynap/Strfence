@@ -500,6 +500,101 @@ fn map_clamp_result(res: ClampResult<'_>) -> StrfenceClampResult {
     }
 }
 
+/// Fills a [`StrfenceClampResult`] from two byte offsets without going through a `&str`.
+///
+/// A core `ClampResult<'_>` can only be built from a `&str`, so the `*_trusted` entry points,
+/// which compute over bytes that were never validated, cannot use [`map_clamp_result`].
+/// Every caller passes `retained_len <= original_len`.
+fn clamp_result_from_lens(retained_len: usize, original_len: usize) -> StrfenceClampResult {
+    StrfenceClampResult {
+        retained_len,
+        original_len,
+        dropped_bytes: original_len - retained_len,
+        was_truncated: retained_len < original_len,
+    }
+}
+
+/// Byte-level mirror of `strfence::floor_char_boundary` for input that was never validated.
+///
+/// Returns `bytes.len()` when `index >= bytes.len()`, otherwise backs off from `index` over
+/// continuation bytes (`0b10xxxxxx`) for at most 3 steps, the widest UTF-8 scalar minus its
+/// lead byte. The cap keeps a buffer made of nothing but continuation bytes at O(1) instead
+/// of walking back to 0, and leaves the result at an in-bounds offset on every input. Only
+/// `bytes[index]`, `bytes[index - 1]`, and `bytes[index - 2]` are ever read, never below 0.
+fn trusted_floor_boundary(bytes: &[u8], index: usize) -> usize {
+    if index >= bytes.len() {
+        return bytes.len();
+    }
+    let mut end = index;
+    let mut backoff = 0_usize;
+    while end > 0 && backoff < 3 && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+        backoff += 1;
+    }
+    end
+}
+
+/// Byte-level mirror of `strfence::clamp_str_chars`: the byte offset just past the first
+/// `max_chars` scalar values, or `bytes.len()` when the buffer holds no more than that.
+///
+/// Scalar values are counted by their lead bytes (anything but `0b10xxxxxx`) and the scan
+/// stops at the `max_chars + 1`-th of them. It also stops after `4 * (max_chars + 1)` bytes,
+/// the most that many scalar values can occupy, so garbage without lead bytes stays
+/// O(max_chars).
+fn trusted_chars_boundary(bytes: &[u8], max_chars: usize) -> usize {
+    // Every scalar value is at least one byte, so the whole buffer fits without scanning.
+    if bytes.len() <= max_chars {
+        return bytes.len();
+    }
+    let scan_end = bytes.len().min((max_chars + 1).saturating_mul(4));
+    let mut leads = 0_usize;
+    for (idx, &byte) in bytes[..scan_end].iter().enumerate() {
+        if (byte & 0xC0) != 0x80 {
+            if leads == max_chars {
+                return idx;
+            }
+            leads += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Byte-level mirror of `strfence::clamp_str_chars_for_suffix`: when the buffer holds more
+/// than `max_chars` scalar values, the byte offset just past the first
+/// `max_chars.saturating_sub(suffix_chars)` of them; otherwise `bytes.len()` (nothing is
+/// dropped, so no suffix is reserved).
+fn trusted_chars_boundary_for_suffix(bytes: &[u8], max_chars: usize, suffix_chars: usize) -> usize {
+    if bytes.len() <= max_chars {
+        return bytes.len();
+    }
+    let prefix_chars = max_chars.saturating_sub(suffix_chars);
+    let scan_end = bytes.len().min((max_chars + 1).saturating_mul(4));
+    let mut prefix_end = 0_usize;
+    let mut leads = 0_usize;
+    for (idx, &byte) in bytes[..scan_end].iter().enumerate() {
+        if (byte & 0xC0) != 0x80 {
+            if leads == prefix_chars {
+                prefix_end = idx;
+            }
+            if leads == max_chars {
+                return prefix_end;
+            }
+            leads += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Byte-level mirror of `strfence::cstr::clamp_str_until_nul`: the first `\0` within the first
+/// `max_bytes` bytes, otherwise the scalar boundary at or before that cap.
+fn trusted_nul_boundary(bytes: &[u8], max_bytes: usize) -> usize {
+    let scan_end = bytes.len().min(max_bytes);
+    match bytes[..scan_end].iter().position(|&byte| byte == 0) {
+        Some(nul_pos) => nul_pos,
+        None => trusted_floor_boundary(bytes, scan_end),
+    }
+}
+
 unsafe fn record_utf8_error(out_error: *mut StrfenceUtf8Error, err: Utf8Error) -> StrfenceStatus {
     if !out_error.is_null() && out_error.is_aligned() {
         // SAFETY: Checked non-null and aligned.
@@ -612,6 +707,33 @@ where
                 Err(s) => s,
             },
             Err(err) => unsafe { record_utf8_error(out_error, err) },
+        }
+    })
+}
+
+/// Shared body of the `*_trusted` entry points: [`run_str_query`] without the UTF-8
+/// validation and without `out_error`, because these entry points never fail on encoding.
+/// `op` sees the raw bytes and must build a `&str`-free result from them.
+unsafe fn run_trusted_query<'a, T, F>(
+    input: *const u8,
+    input_len: usize,
+    out_result: *mut T,
+    op: F,
+) -> StrfenceStatus
+where
+    F: FnOnce(&'a [u8]) -> T,
+{
+    ffi_guard(|| {
+        if let Err(s) = check_out_ptr(out_result) {
+            return s;
+        }
+        let bytes = match unsafe { raw_slice(input, input_len) } {
+            Ok(b) => b,
+            Err(s) => return s,
+        };
+        match unsafe { write_out(out_result, op(bytes)) } {
+            Ok(()) => StrfenceStatus::Ok,
+            Err(s) => s,
         }
     })
 }
@@ -778,6 +900,31 @@ pub unsafe extern "C" fn strfence_truncate_utf8(
     }
 }
 
+/// Trusted form of [`strfence_truncate_utf8`]: the longest scalar-boundary prefix of at most
+/// `max_bytes`, computed over the raw bytes without validating them. Runs in O(1).
+///
+/// `input` must be valid UTF-8 for a meaningful result. Never returns
+/// [`StrfenceStatus::InvalidUtf8`]; on malformed input `retained_len` is an unspecified offset
+/// within `[0, min(max_bytes, input_len)]`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_truncate_utf8_trusted(
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    out_result: *mut StrfenceClampResult,
+) -> StrfenceStatus {
+    unsafe {
+        run_trusted_query(input, input_len, out_result, |bytes| {
+            clamp_result_from_lens(trusted_floor_boundary(bytes, max_bytes), bytes.len())
+        })
+    }
+}
+
 /// Validates `input` as strict UTF-8 and clamps within `max_bytes`, reserving `suffix_bytes` on truncation.
 ///
 /// # Safety
@@ -796,6 +943,38 @@ pub unsafe extern "C" fn strfence_clamp_utf8_for_suffix(
     unsafe {
         run_clamp_op(input, input_len, out_result, out_error, |b| {
             clamp_utf8_for_suffix(b, max_bytes, suffix_bytes)
+        })
+    }
+}
+
+/// Trusted form of [`strfence_clamp_utf8_for_suffix`]: keeps everything when
+/// `input_len <= max_bytes`, otherwise floors `max_bytes.saturating_sub(suffix_bytes)` to a
+/// scalar boundary, without validating the bytes. Runs in O(1).
+///
+/// `input` must be valid UTF-8 for a meaningful result. Never returns
+/// [`StrfenceStatus::InvalidUtf8`]; on malformed input `retained_len` is an unspecified offset
+/// within `[0, min(max_bytes, input_len)]`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_clamp_utf8_for_suffix_trusted(
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    suffix_bytes: usize,
+    out_result: *mut StrfenceClampResult,
+) -> StrfenceStatus {
+    unsafe {
+        run_trusted_query(input, input_len, out_result, |bytes| {
+            let retained_len = if bytes.len() <= max_bytes {
+                bytes.len()
+            } else {
+                trusted_floor_boundary(bytes, max_bytes.saturating_sub(suffix_bytes))
+            };
+            clamp_result_from_lens(retained_len, bytes.len())
         })
     }
 }
@@ -987,6 +1166,32 @@ pub unsafe extern "C" fn strfence_floor_char_boundary(
     }
 }
 
+/// Trusted form of [`strfence_floor_char_boundary`]: the largest scalar-boundary offset
+/// `<= min(index, input_len)`, backing up at most 3 bytes without validating the buffer.
+/// Runs in O(1).
+///
+/// `input` must be valid UTF-8 for a meaningful result. Never returns
+/// [`StrfenceStatus::InvalidUtf8`]; on malformed input the boundary is an unspecified offset
+/// within `[0, min(index, input_len)]`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_boundary` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_floor_char_boundary_trusted(
+    input: *const u8,
+    input_len: usize,
+    index: usize,
+    out_boundary: *mut usize,
+) -> StrfenceStatus {
+    unsafe {
+        run_trusted_query(input, input_len, out_boundary, |bytes| {
+            trusted_floor_boundary(bytes, index)
+        })
+    }
+}
+
 /// Validates `input` and clamps to at most `max_chars` Unicode scalar values.
 ///
 /// `retained_len` in `out_result` is the UTF-8 byte length of the retained prefix.
@@ -1030,6 +1235,62 @@ pub unsafe extern "C" fn strfence_clamp_chars_for_suffix(
         run_clamp_op(input, input_len, out_result, out_error, |bytes| {
             core::str::from_utf8(bytes)
                 .map(|text| clamp_str_chars_for_suffix(text, max_chars, suffix_chars))
+        })
+    }
+}
+
+/// Trusted form of [`strfence_clamp_chars`]: the prefix of at most `max_chars` scalar values,
+/// counted by lead bytes without validating the buffer. Runs in O(max_chars).
+///
+/// `input` must be valid UTF-8 for a meaningful result. Never returns
+/// [`StrfenceStatus::InvalidUtf8`]; on malformed input `retained_len` is an unspecified offset
+/// within `[0, input_len]`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_clamp_chars_trusted(
+    input: *const u8,
+    input_len: usize,
+    max_chars: usize,
+    out_result: *mut StrfenceClampResult,
+) -> StrfenceStatus {
+    unsafe {
+        run_trusted_query(input, input_len, out_result, |bytes| {
+            clamp_result_from_lens(trusted_chars_boundary(bytes, max_chars), bytes.len())
+        })
+    }
+}
+
+/// Trusted form of [`strfence_clamp_chars_for_suffix`]: when the input holds more than
+/// `max_chars` scalar values, the prefix of at most `max_chars.saturating_sub(suffix_chars)`
+/// of them; otherwise everything. Counts lead bytes without validating the buffer and runs in
+/// O(max_chars).
+///
+/// `input` must be valid UTF-8 for a meaningful result. Never returns
+/// [`StrfenceStatus::InvalidUtf8`]; on malformed input `retained_len` is an unspecified offset
+/// within `[0, input_len]`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_clamp_chars_for_suffix_trusted(
+    input: *const u8,
+    input_len: usize,
+    max_chars: usize,
+    suffix_chars: usize,
+    out_result: *mut StrfenceClampResult,
+) -> StrfenceStatus {
+    unsafe {
+        run_trusted_query(input, input_len, out_result, |bytes| {
+            clamp_result_from_lens(
+                trusted_chars_boundary_for_suffix(bytes, max_chars, suffix_chars),
+                bytes.len(),
+            )
         })
     }
 }
@@ -3268,6 +3529,32 @@ pub unsafe extern "C" fn strfence_cstr_clamp_until_nul(
     unsafe {
         run_clamp_op(input, input_len, out_result, out_error, |b| {
             clamp_utf8_until_nul(b, max_bytes)
+        })
+    }
+}
+
+/// Trusted form of [`strfence_cstr_clamp_until_nul`]: the first `\0` within the first
+/// `max_bytes` bytes, otherwise the scalar boundary at or before that cap, without validating
+/// the buffer. Runs in O(min(max_bytes, input_len)).
+///
+/// `input` must be valid UTF-8 for a meaningful result. Never returns
+/// [`StrfenceStatus::InvalidUtf8`], not even for a malformed byte past the `\0`; on malformed
+/// input `retained_len` is an unspecified offset within `[0, min(max_bytes, input_len)]`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_clamp_until_nul_trusted(
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    out_result: *mut StrfenceClampResult,
+) -> StrfenceStatus {
+    unsafe {
+        run_trusted_query(input, input_len, out_result, |bytes| {
+            clamp_result_from_lens(trusted_nul_boundary(bytes, max_bytes), bytes.len())
         })
     }
 }
