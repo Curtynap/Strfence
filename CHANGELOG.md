@@ -298,7 +298,7 @@
 - Add a shared cross-language test-vector corpus: `tests/support/corpus.rs`
   derives every expected output from the public core API (hex-encoded,
   NUL-bearing and invalid inputs, per-step stream and writer scripts, the
-  283 vectors of `tests/support/strfence-vectors.tsv`, whose leading `#`
+  288 vectors of `tests/support/strfence-vectors.tsv`, whose leading `#`
   block is the schema) and `tests/vectors.rs` fails when the checked-in
   golden file goes stale (`golden_matches_core`, `render_is_deterministic`,
   `parse_round_trips_render`; regenerate only with

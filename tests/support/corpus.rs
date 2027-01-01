@@ -1856,20 +1856,26 @@ fn cstr_cases() -> Vec<Case> {
     cases
 }
 
-/// Display hygiene scans and the per-scalar predicates.
+/// Display hygiene scans and the per-scalar predicates. Every scan sees a hit
+/// and a clean input, and each clean `contains_*` input carries a control of a
+/// neighbouring class so that only the scanned class decides.
 fn hygiene_cases() -> Vec<Case> {
     let bidi = b"bad \xe2\x80\xae";
     let separator = b"ok\xe2\x80\xa8";
+    let crlf = b"line 1\r\nline 2\n";
     vec![
         call("first_bidi_control", b"clean diagnostic\n", none()),
         call("first_bidi_control", bidi, none()),
         call("contains_bidi_control", bidi, none()),
+        call("contains_bidi_control", separator, none()),
         call(
             "first_unsafe_display_control",
             b"line 1\n\tline 2\r\n",
             none(),
         ),
         call("first_unsafe_display_control", b"red \x1b[31m", none()),
+        call("contains_unsafe_display_control", b"red \x1b[31m", none()),
+        call("contains_unsafe_display_control", separator, none()),
         call(
             "first_line_separator_control",
             b"line 1\nline 2\r\n",
@@ -1877,9 +1883,11 @@ fn hygiene_cases() -> Vec<Case> {
         ),
         call("first_line_separator_control", separator, none()),
         call("contains_line_separator_control", separator, none()),
-        call("first_bare_cr", b"line 1\r\nline 2\n", none()),
+        call("contains_line_separator_control", bidi, none()),
+        call("first_bare_cr", crlf, none()),
         call("first_bare_cr", b"ok\rFAKE", none()),
         call("contains_bare_cr", b"ok\rFAKE", none()),
+        call("contains_bare_cr", crlf, none()),
         call("is_bidi_control", b"\xe2\x80\xae", none()),
         call("is_bidi_control", b"\xd8\x9c", none()),
         call("is_bidi_control", b"\xe2\x80\xa8", none()),

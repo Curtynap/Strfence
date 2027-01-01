@@ -223,7 +223,7 @@ INTO_CALLS = {
     "write_nul_sanitized": lambda dst, d, r: strfence.cstr.write_nul_sanitized(dst, d, boolean_param(r, "nul_terminate")),
 }
 
-# Hygiene scans: op -> (callable, carries a char).
+# Hygiene scans: op -> (callable, a first_* hit carries a char).
 HYGIENE_CALLS = {
     "first_bidi_control": (strfence.hygiene.first_bidi_control, True),
     "contains_bidi_control": (strfence.hygiene.contains_bidi_control, False),
@@ -415,16 +415,19 @@ class TestSharedVectors(unittest.TestCase):
     def run_hygiene_scan(self, record):
         call, carries_char = HYGIENE_CALLS[record["op"]]
         hit = self.expect(record, lambda: call(self.data_for(record)))
-        if hit is None and record["status"] == "OK":
-            observed = {"found": False}
-        elif record["status"] == "OK":
-            if carries_char:
-                offset, scalar = hit
-                observed = {"found": True, "offset": offset, "char": scalar.encode("utf-8")}
-            else:
-                observed = {"found": True, "offset": hit}
-        else:
+        if record["status"] != "OK":
             return
+        if record["op"].startswith("contains_"):
+            # A contains_* scan answers with a bool: False is a clean scan, not a missing offset.
+            self.assertIsInstance(hit, bool, self.identity(record))
+            observed = {"found": hit}
+        elif hit is None:
+            observed = {"found": False}
+        elif carries_char:
+            offset, scalar = hit
+            observed = {"found": True, "offset": offset, "char": scalar.encode("utf-8")}
+        else:
+            observed = {"found": True, "offset": hit}
         self.check_fields(record, observed)
 
     def run_predicate(self, record):
