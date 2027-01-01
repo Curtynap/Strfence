@@ -2142,6 +2142,7 @@ fn in_place_encoded_writers_match_core_semantics() {
             was_truncated: true,
             nul_terminated: true,
             had_nul: true,
+            suffix_applied: false,
         }
     );
     assert_eq!(&cdst, b"a\xEF\xBF\xBDb\0");
@@ -2246,4 +2247,648 @@ fn in_place_encoded_writers_match_core_semantics() {
     );
     assert!(size_of::<StrfenceBoundedWriter>() <= 96);
     assert!(align_of::<StrfenceCStrWriter>() <= 8);
+}
+
+#[test]
+fn cstr_until_nul_plan_and_suffix_write_match_core() {
+    let mut err = StrfenceUtf8Error::default();
+    let mut plan = StrfenceUntilNulPlan::default();
+
+    // The plan reports why the prefix ended: a `\0` stop and a byte-cap stop with the
+    // same text differ only in `stopped_at_nul`.
+    fn until_nul_plan(
+        input: &[u8],
+        max_bytes: usize,
+        plan: *mut StrfenceUntilNulPlan,
+        err: &mut StrfenceUtf8Error,
+    ) -> StrfenceStatus {
+        unsafe {
+            strfence_cstr_clamp_until_nul_plan(input.as_ptr(), input.len(), max_bytes, plan, err)
+        }
+    }
+    assert_eq!(
+        until_nul_plan(b"ab\0c", 10, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        plan,
+        StrfenceUntilNulPlan {
+            retained_len: 2,
+            original_len: 4,
+            dropped_bytes: 2,
+            was_truncated: true,
+            stopped_at_nul: true,
+        }
+    );
+    assert_eq!(
+        until_nul_plan(b"abcdef", 2, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        plan,
+        StrfenceUntilNulPlan {
+            retained_len: 2,
+            original_len: 6,
+            dropped_bytes: 4,
+            was_truncated: true,
+            stopped_at_nul: false,
+        }
+    );
+    // A `\0` exactly at the cap counts as a NUL stop.
+    assert_eq!(
+        until_nul_plan(b"ab\0c", 2, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!((plan.retained_len, plan.stopped_at_nul), (2, true));
+    assert_eq!(
+        until_nul_plan(b"abc", 10, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        plan,
+        StrfenceUntilNulPlan {
+            retained_len: 3,
+            original_len: 3,
+            dropped_bytes: 0,
+            was_truncated: false,
+            stopped_at_nul: false,
+        }
+    );
+    // The Validation contract still holds: a malformed byte past the `\0` is rejected
+    // with the exact `from_utf8` error, and the pointer contracts are kept.
+    let bad = b"ok\0bad\xff";
+    assert_eq!(
+        until_nul_plan(bad, 2, &mut plan, &mut err),
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!(
+        (err.valid_up_to, err.error_len, err.is_incomplete),
+        (6, 1, false)
+    );
+    assert_eq!(
+        until_nul_plan(bad, 2, ptr::null_mut(), &mut err),
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        until_nul_plan(b"", 2, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_clamp_until_nul_plan(ptr::null(), 0, 2, &mut plan, &mut err) },
+        StrfenceStatus::NullPointer
+    );
+
+    // The suffix plan reserves room only after a capacity stop.
+    fn until_nul_for_suffix(
+        input: &[u8],
+        max_bytes: usize,
+        suffix_bytes: usize,
+        plan: &mut StrfenceUntilNulPlan,
+        err: &mut StrfenceUtf8Error,
+    ) -> StrfenceStatus {
+        unsafe {
+            strfence_cstr_clamp_until_nul_for_suffix(
+                input.as_ptr(),
+                input.len(),
+                max_bytes,
+                suffix_bytes,
+                plan,
+                err,
+            )
+        }
+    }
+    assert_eq!(
+        until_nul_for_suffix(b"abcdefghij", 8, 3, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        plan,
+        StrfenceUntilNulPlan {
+            retained_len: 5,
+            original_len: 10,
+            dropped_bytes: 5,
+            was_truncated: true,
+            stopped_at_nul: false,
+        }
+    );
+    assert_eq!(
+        until_nul_for_suffix(b"abcdef\0gh", 8, 3, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        plan,
+        StrfenceUntilNulPlan {
+            retained_len: 6,
+            original_len: 9,
+            dropped_bytes: 3,
+            was_truncated: true,
+            stopped_at_nul: true,
+        }
+    );
+    assert_eq!(
+        until_nul_for_suffix(b"ab\0c", 2, 3, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!((plan.retained_len, plan.stopped_at_nul), (2, true));
+    assert_eq!(
+        until_nul_for_suffix(b"abcdef", 8, 3, &mut plan, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!((plan.retained_len, plan.was_truncated), (6, false));
+    assert_eq!(
+        until_nul_for_suffix(bad, 2, 1, &mut plan, &mut err),
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!((err.valid_up_to, err.error_len), (6, 1));
+
+    // The suffix write: the payload cap `dst_len - 1` stops the prefix, the suffix fills
+    // the reserved room, and the counts separate input from marker.
+    let mut res = StrfenceCStrWriteResult::default();
+    fn write_for_suffix(
+        dst: &mut [u8],
+        input: &[u8],
+        suffix: &[u8],
+        res: &mut StrfenceCStrWriteResult,
+        err: &mut StrfenceUtf8Error,
+    ) -> StrfenceStatus {
+        unsafe {
+            strfence_cstr_write_prefix_for_suffix(
+                dst.as_mut_ptr(),
+                dst.len(),
+                input.as_ptr(),
+                input.len(),
+                suffix.as_ptr(),
+                suffix.len(),
+                res,
+                err,
+            )
+        }
+    }
+    let result = |written_bytes,
+                  retained_prefix_bytes,
+                  original_len,
+                  nul_terminated,
+                  truncated_at_nul,
+                  suffix_applied| {
+        StrfenceCStrWriteResult {
+            written_bytes,
+            original_len,
+            dropped_bytes: original_len - retained_prefix_bytes,
+            nul_terminated,
+            truncated_at_nul,
+            was_truncated: retained_prefix_bytes < original_len,
+            retained_prefix_bytes,
+            suffix_applied,
+        }
+    };
+
+    // A 5-byte suffix cannot fit the 4-byte payload cap: only the NUL is written.
+    let mut dst = [0xAA_u8; 5];
+    assert_eq!(
+        write_for_suffix(&mut dst, b"abcdef", b".....", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(dst, [0, 0xAA, 0xAA, 0xAA, 0xAA]);
+    assert_eq!(res, result(0, 0, 6, true, false, false));
+    // A 4-byte suffix fills the cap: "....\0".
+    assert_eq!(
+        write_for_suffix(&mut dst, b"abcdef", b"....", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(dst, *b"....\0");
+    assert_eq!(res, result(4, 0, 6, true, false, true));
+    // "a🦀b" into dst_len 5: the 4-byte scalar is never split, so "a...\0".
+    assert_eq!(
+        write_for_suffix(&mut dst, "a🦀b".as_bytes(), b"...", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(dst, *b"a...\0");
+    assert_eq!(res, result(4, 1, 6, true, false, true));
+    // "abcdef\0gh" into dst_len 5: the cap stops the prefix before the `\0` is reached.
+    assert_eq!(
+        write_for_suffix(&mut dst, b"abcdef\0gh", b"...", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(dst, *b"a...\0");
+    assert_eq!(res, result(4, 1, 9, true, false, true));
+    // "ab\0cd" into dst_len 8: an interior `\0` stopped the prefix, so no suffix.
+    let mut dst8 = [0xAA_u8; 8];
+    assert_eq!(
+        write_for_suffix(&mut dst8, b"ab\0cd", b"...", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(&dst8[..3], b"ab\0");
+    assert_eq!(res, result(2, 2, 5, true, true, false));
+    // "café" into dst_len 6: unchanged, no suffix.
+    assert_eq!(
+        write_for_suffix(&mut dst8, "café".as_bytes(), b"...", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(&dst8[..6], b"caf\xC3\xA9\0");
+    assert_eq!(res, result(5, 5, 5, true, false, false));
+    // dst_len 1 writes only the NUL; dst_len 0 writes nothing.
+    let mut one = [0xAA_u8; 1];
+    assert_eq!(
+        write_for_suffix(&mut one, b"abcdef", b"...", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(one, [0]);
+    assert_eq!(res, result(0, 0, 6, true, false, false));
+    assert_eq!(
+        write_for_suffix(&mut [], b"abcdef", b"...", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(res, result(0, 0, 6, false, false, false));
+
+    // An empty suffix equals `strfence_cstr_write_prefix` byte for byte.
+    let mut a = [0xEE_u8; 5];
+    let mut b = [0xEE_u8; 5];
+    let mut plain = StrfenceCStrWriteResult::default();
+    assert_eq!(
+        write_for_suffix(&mut a, b"caf\xC3\xA9", b"", &mut res, &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_write_prefix(
+                b.as_mut_ptr(),
+                5,
+                b"caf\xC3\xA9".as_ptr(),
+                5,
+                &mut plain,
+                &mut err,
+            )
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(res, plain);
+    assert_eq!((res.retained_prefix_bytes, res.written_bytes), (3, 3));
+    assert_eq!(a, b);
+
+    // Contracts: the suffix is validated like the input, may not carry `\0`, may not
+    // overlap `dst`, and must be non-null even when empty.
+    let mut fresh = [b'x'; 8];
+    assert_eq!(
+        write_for_suffix(&mut fresh, b"abc", b"\xff", &mut res, &mut err),
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!((err.valid_up_to, err.error_len), (0, 1));
+    assert_eq!(
+        write_for_suffix(&mut fresh, b"abc", b".\0.", &mut res, &mut err),
+        StrfenceStatus::InvalidArgument
+    );
+    assert_eq!(
+        write_for_suffix(&mut fresh, b"abc\xff", b"...", &mut res, &mut err),
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!((err.valid_up_to, err.error_len), (3, 1));
+    assert_eq!(
+        unsafe {
+            strfence_cstr_write_prefix_for_suffix(
+                fresh.as_mut_ptr(),
+                8,
+                b"abc".as_ptr(),
+                3,
+                fresh.as_ptr(),
+                2,
+                &mut res,
+                &mut err,
+            )
+        },
+        StrfenceStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_write_prefix_for_suffix(
+                fresh.as_mut_ptr(),
+                8,
+                b"abc".as_ptr(),
+                3,
+                ptr::null(),
+                0,
+                &mut res,
+                &mut err,
+            )
+        },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_write_prefix_for_suffix(
+                fresh.as_mut_ptr(),
+                8,
+                b"abc".as_ptr(),
+                3,
+                b"...".as_ptr(),
+                3,
+                ptr::null_mut(),
+                &mut err,
+            )
+        },
+        StrfenceStatus::NullPointer
+    );
+}
+
+#[test]
+fn in_place_cstr_writer_with_suffix_appends_only_after_capacity_truncation() {
+    let mut err = StrfenceUtf8Error::default();
+    let mut n = 0_usize;
+    let mut b = false;
+    let mut store = aligned_in_place_storage::<12>();
+    let cptr = store.as_mut_ptr().cast::<StrfenceCStrWriter>();
+    let mut cdst = [0xAA_u8; 8];
+    let mut cr = StrfenceBoundedCStrResult::default();
+
+    fn init_with_suffix(
+        cptr: *mut StrfenceCStrWriter,
+        dst: &mut [u8],
+        nul_sanitized: bool,
+        suffix: &[u8],
+        err: &mut StrfenceUtf8Error,
+    ) -> StrfenceStatus {
+        unsafe {
+            strfence_cstr_writer_init_with_suffix(
+                cptr,
+                dst.as_mut_ptr(),
+                dst.len(),
+                nul_sanitized,
+                suffix.as_ptr(),
+                suffix.len(),
+                err,
+            )
+        }
+    }
+    fn write(
+        cptr: *mut StrfenceCStrWriter,
+        part: &[u8],
+        err: &mut StrfenceUtf8Error,
+    ) -> StrfenceStatus {
+        unsafe { strfence_cstr_writer_write(cptr, part.as_ptr(), part.len(), err) }
+    }
+    fn finish(cptr: *mut StrfenceCStrWriter, cr: &mut StrfenceBoundedCStrResult) -> StrfenceStatus {
+        unsafe { strfence_cstr_writer_finish(cptr, cr) }
+    }
+
+    // "ab\0cd" with "...": the interior `\0` stopped the prefix, so no suffix is appended.
+    assert_eq!(
+        init_with_suffix(cptr, &mut cdst, false, b"...", &mut err),
+        StrfenceStatus::Ok
+    );
+    // The suffix is not reserved up front: the payload capacity is still `dst_len - 1`.
+    assert_eq!(
+        unsafe { strfence_cstr_writer_payload_capacity(cptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 7);
+    assert_eq!(write(cptr, b"ab\0cd", &mut err), StrfenceStatus::Ok);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_had_nul(cptr, &mut b) },
+        StrfenceStatus::Ok
+    );
+    assert!(b);
+    assert_eq!(finish(cptr, &mut cr), StrfenceStatus::Ok);
+    assert_eq!(
+        cr,
+        StrfenceBoundedCStrResult {
+            written_bytes: 2,
+            retained_raw_bytes: 2,
+            original_len: 5,
+            dropped_bytes: 3,
+            was_truncated: true,
+            nul_terminated: true,
+            had_nul: true,
+            suffix_applied: false,
+        }
+    );
+    assert_eq!(&cdst[..3], b"ab\0");
+
+    // "abcdef\0gh" into dst_len 5: the payload cap truncates before the `\0` is reached.
+    let mut cdst5 = [0xAA_u8; 5];
+    assert_eq!(
+        init_with_suffix(cptr, &mut cdst5, false, b"...", &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(write(cptr, b"abcdef\0gh", &mut err), StrfenceStatus::Ok);
+    // Before finish the payload holds the retained prefix alone.
+    assert_eq!(
+        unsafe { strfence_cstr_writer_written_bytes(cptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 1);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_retained_raw_bytes(cptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 1);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_original_len(cptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 9);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_was_truncated(cptr, &mut b) },
+        StrfenceStatus::Ok
+    );
+    assert!(b);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_had_nul(cptr, &mut b) },
+        StrfenceStatus::Ok
+    );
+    assert!(!b);
+    assert_eq!(finish(cptr, &mut cr), StrfenceStatus::Ok);
+    assert_eq!(
+        cr,
+        StrfenceBoundedCStrResult {
+            written_bytes: 4,
+            retained_raw_bytes: 1,
+            original_len: 9,
+            dropped_bytes: 8,
+            was_truncated: true,
+            nul_terminated: true,
+            had_nul: false,
+            suffix_applied: true,
+        }
+    );
+    assert_eq!(cdst5, *b"a...\0");
+
+    // Fragmented writes reserve room only once output overflows.
+    assert_eq!(
+        init_with_suffix(cptr, &mut cdst, false, b"...", &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(write(cptr, b"abcde", &mut err), StrfenceStatus::Ok);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_written_bytes(cptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 5);
+    assert_eq!(write(cptr, b"fg", &mut err), StrfenceStatus::Ok);
+    assert_eq!(write(cptr, b"h", &mut err), StrfenceStatus::Ok);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_written_bytes(cptr, &mut n) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(n, 4);
+    assert_eq!(finish(cptr, &mut cr), StrfenceStatus::Ok);
+    assert_eq!(
+        cr,
+        StrfenceBoundedCStrResult {
+            written_bytes: 7,
+            retained_raw_bytes: 4,
+            original_len: 8,
+            dropped_bytes: 4,
+            was_truncated: true,
+            nul_terminated: true,
+            had_nul: false,
+            suffix_applied: true,
+        }
+    );
+    assert_eq!(&cdst, b"abcd...\0");
+
+    // A suffix longer than the payload capacity leaves an empty prefix and is omitted.
+    assert_eq!(
+        init_with_suffix(cptr, &mut cdst5, false, b".....", &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(write(cptr, b"abcdef", &mut err), StrfenceStatus::Ok);
+    assert_eq!(finish(cptr, &mut cr), StrfenceStatus::Ok);
+    assert_eq!(
+        (
+            cr.written_bytes,
+            cr.retained_raw_bytes,
+            cr.suffix_applied,
+            cr.nul_terminated
+        ),
+        (0, 0, false, true)
+    );
+    // Bytes past the `\0` are unspecified once the reservation has backed the prefix off.
+    assert_eq!(cdst5[0], 0);
+
+    // Everything fits: no suffix, nothing dropped.
+    assert_eq!(
+        init_with_suffix(cptr, &mut cdst, false, b"...", &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(write(cptr, b"caf\xC3\xA9", &mut err), StrfenceStatus::Ok);
+    assert_eq!(finish(cptr, &mut cr), StrfenceStatus::Ok);
+    assert_eq!(
+        (
+            cr.written_bytes,
+            cr.retained_raw_bytes,
+            cr.dropped_bytes,
+            cr.suffix_applied
+        ),
+        (5, 5, 0, false)
+    );
+    assert_eq!(&cdst[..6], b"caf\xC3\xA9\0");
+
+    // The sanitized policy never splits a U+FFFD when backing off for the suffix:
+    // "a\0\0b" into dst_len 8 keeps 'a' + U+FFFD (4 of the 4 reserved bytes) before "...".
+    assert_eq!(
+        init_with_suffix(cptr, &mut cdst, true, b"...", &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(write(cptr, b"a\0\0b", &mut err), StrfenceStatus::Ok);
+    assert_eq!(finish(cptr, &mut cr), StrfenceStatus::Ok);
+    assert_eq!(
+        cr,
+        StrfenceBoundedCStrResult {
+            written_bytes: 7,
+            retained_raw_bytes: 2,
+            original_len: 4,
+            dropped_bytes: 2,
+            was_truncated: true,
+            nul_terminated: true,
+            had_nul: true,
+            suffix_applied: true,
+        }
+    );
+    assert_eq!(&cdst, b"a\xEF\xBF\xBD...\0");
+
+    // An empty suffix behaves exactly like `strfence_cstr_writer_init`.
+    assert_eq!(
+        init_with_suffix(cptr, &mut cdst, false, b"", &mut err),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(write(cptr, b"ab\0cd", &mut err), StrfenceStatus::Ok);
+    assert_eq!(finish(cptr, &mut cr), StrfenceStatus::Ok);
+    assert_eq!(
+        (cr.written_bytes, cr.had_nul, cr.suffix_applied),
+        (2, true, false)
+    );
+    assert_eq!(&cdst[..3], b"ab\0");
+
+    // Contracts: strict UTF-8, no `\0`, no overlap with `dst`, non-null even when empty.
+    let mut fresh = [b'x'; 8];
+    assert_eq!(
+        init_with_suffix(cptr, &mut fresh, false, b"\xff", &mut err),
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!((err.valid_up_to, err.error_len), (0, 1));
+    assert_eq!(
+        init_with_suffix(cptr, &mut fresh, false, b".\0", &mut err),
+        StrfenceStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_writer_init_with_suffix(
+                cptr,
+                fresh.as_mut_ptr(),
+                8,
+                false,
+                fresh.as_ptr(),
+                2,
+                &mut err,
+            )
+        },
+        StrfenceStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_writer_init_with_suffix(
+                ptr::null_mut(),
+                fresh.as_mut_ptr(),
+                8,
+                false,
+                b"".as_ptr(),
+                0,
+                &mut err,
+            )
+        },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_writer_init_with_suffix(
+                cptr,
+                ptr::null_mut(),
+                8,
+                false,
+                b"".as_ptr(),
+                0,
+                &mut err,
+            )
+        },
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        unsafe {
+            strfence_cstr_writer_init_with_suffix(
+                cptr,
+                fresh.as_mut_ptr(),
+                8,
+                false,
+                ptr::null(),
+                0,
+                &mut err,
+            )
+        },
+        StrfenceStatus::NullPointer
+    );
+    // The suffix-carrying handle still fits the documented in-place storage.
+    assert_eq!(
+        strfence_cstr_writer_sizeof(),
+        size_of::<StrfenceCStrWriter>()
+    );
+    assert!(size_of::<StrfenceCStrWriter>() <= 96);
 }

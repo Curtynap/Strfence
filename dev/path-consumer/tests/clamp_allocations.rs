@@ -294,6 +294,119 @@ fn specialized_no_std_apis_make_no_allocation_request() {
 }
 
 #[test]
+fn cstr_until_nul_planners_and_suffix_writes_make_no_allocation_request() {
+    let text = "error: café \"quote\" \x1b[31m \0 日本語 🦀 \u{202e}tail";
+    let bytes = text.as_bytes();
+    let mut c_buf = [0_u8; 32];
+
+    // The NUL-fenced planners (plain and suffix-reserving) and the suffix write.
+    let (c_plan, allocated) =
+        observe(|| strfence::cstr::clamp_utf8_until_nul_plan(black_box(bytes), black_box(64)));
+    assert!(!allocated);
+    let c_plan = c_plan.unwrap();
+    assert_eq!(
+        c_plan.text(),
+        strfence::cstr::clamp_str_until_nul(text, 64).text()
+    );
+    assert_eq!(
+        c_plan.stopped_at_nul(),
+        bytes.get(c_plan.text().len()) == Some(&0)
+    );
+    assert_eq!(c_plan.original_len(), bytes.len());
+
+    let (c_suffix_plan, allocated) = observe(|| {
+        strfence::cstr::clamp_utf8_until_nul_for_suffix(
+            black_box(bytes),
+            black_box(64),
+            black_box(3),
+        )
+    });
+    assert!(!allocated);
+    let c_suffix_plan = c_suffix_plan.unwrap();
+    assert_eq!(
+        c_suffix_plan,
+        strfence::cstr::clamp_str_until_nul_for_suffix(text, 64, 3)
+    );
+    if c_suffix_plan.was_truncated() && !c_suffix_plan.stopped_at_nul() {
+        assert!(c_suffix_plan.text().len() + 3 <= 64);
+    }
+
+    let (c_suffix_w, allocated) = observe(|| {
+        strfence::cstr::write_cstr_prefix_for_suffix(black_box(&mut c_buf), black_box(text), "...")
+    });
+    assert!(!allocated);
+    assert!(c_suffix_w.nul_terminated());
+    assert!(c_suffix_w.written_bytes() < c_buf.len());
+    if c_suffix_w.suffix_applied() {
+        assert_eq!(
+            c_suffix_w.written_bytes(),
+            c_suffix_w.retained_prefix_bytes() + 3
+        );
+    }
+}
+
+#[test]
+fn cstr_suffix_writers_make_no_allocation_request() {
+    use core::fmt::Write as _;
+
+    const ONE_MIB: usize = 1024 * 1024;
+    let mib_text = "a".repeat(ONE_MIB);
+
+    // 4c. BoundedCStrWriter::until_nul_with_suffix (multi-call, reservation, 1 MiB feed)
+    // Payload cap 23, "..." reserves 3 once the 1 MiB feed overflows: 20 payload bytes
+    // ("café tail" + 10 filler) + "...".
+    let expected_suf = format!("café tail{}...", "a".repeat(10));
+    let mut suf_buf = [0xAA_u8; 24];
+    let ((suf_written, suf_retained, suf_orig), allocated) = observe(|| {
+        let mut w = strfence::stream_encode::BoundedCStrWriter::until_nul_with_suffix(
+            black_box(&mut suf_buf),
+            "...",
+        );
+        write!(w, "café tail").unwrap();
+        w.write_str("").unwrap();
+        w.write_str(black_box(mib_text.as_str())).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), expected_suf);
+        assert_eq!(res.bytes_with_nul(), b"caf\xC3\xA9 tailaaaaaaaaaa...\0");
+        assert!(res.nul_terminated());
+        assert!(res.was_truncated());
+        assert!(res.suffix_applied());
+        assert!(!res.had_nul());
+        (
+            res.written_bytes(),
+            res.retained_raw_bytes(),
+            res.original_len(),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(suf_written, 23);
+    assert_eq!(suf_retained, 20);
+    assert_eq!(suf_orig, "café tail".len() + ONE_MIB);
+
+    // 4d. BoundedCStrWriter::nul_sanitized_with_suffix (U+FFFD never split by the
+    // reservation): 4 raw bytes become 8 payload bytes, then 12 filler bytes fill the
+    // 20 reserved payload bytes before "...".
+    let expected_san_suf = format!("a\u{FFFD}\u{FFFD}b{}...", "a".repeat(12));
+    let mut san_suf_buf = [0xAA_u8; 24];
+    let ((san_suf_written, san_suf_retained), allocated) = observe(|| {
+        let mut w = strfence::stream_encode::BoundedCStrWriter::nul_sanitized_with_suffix(
+            black_box(&mut san_suf_buf),
+            "...",
+        );
+        write!(w, "a\0\0b").unwrap();
+        w.write_str(black_box(mib_text.as_str())).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), expected_san_suf);
+        assert!(res.suffix_applied());
+        assert!(res.had_nul());
+        (res.written_bytes(), res.retained_raw_bytes())
+    });
+    assert!(!allocated);
+    assert_eq!(san_suf_written, 23);
+    assert_eq!(san_suf_retained, 16);
+}
+
+#[test]
 fn char_suffix_and_line_spoofing_hygiene_apis_make_no_allocation_request() {
     let text = "error: café \"quote\" \x1b[31m \0 日本語 🦀 \u{202e}tail";
 

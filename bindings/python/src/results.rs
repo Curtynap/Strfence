@@ -698,25 +698,36 @@ impl UrlWriteResult {
     }
 }
 
-/// Result of writing a NUL-terminated UTF-8 prefix into a caller buffer.
+/// Result of writing a NUL-terminated UTF-8 prefix, with an optional truncation suffix,
+/// into a caller buffer.
 #[pyclass(frozen, module = "strfence._strfence")]
 pub struct CStrWriteResult {
     pub(crate) written_bytes: usize,
+    pub(crate) retained_prefix_bytes: usize,
     pub(crate) original_len: usize,
     pub(crate) nul_terminated: bool,
     pub(crate) truncated_at_nul: bool,
+    pub(crate) suffix_applied: bool,
 }
 
 #[pymethods]
 impl CStrWriteResult {
+    /// Payload bytes written, including an applied truncation suffix but excluding the `\0`.
     #[getter]
     const fn written_bytes(&self) -> usize {
         self.written_bytes
     }
 
+    /// Input bytes retained in the payload, excluding an applied truncation suffix.
+    #[getter]
+    const fn retained_prefix_bytes(&self) -> usize {
+        self.retained_prefix_bytes
+    }
+
+    /// Alias of `.retained_prefix_bytes` (excludes an applied truncation suffix).
     #[getter]
     const fn end(&self) -> usize {
-        self.written_bytes
+        self.retained_prefix_bytes
     }
 
     #[getter]
@@ -736,30 +747,41 @@ impl CStrWriteResult {
 
     #[getter]
     const fn was_truncated(&self) -> bool {
-        self.written_bytes < self.original_len
+        self.retained_prefix_bytes < self.original_len
     }
 
     #[getter]
     const fn dropped_bytes(&self) -> usize {
-        self.original_len - self.written_bytes
+        self.original_len - self.retained_prefix_bytes
     }
 
-    /// Returns a zero-copy `memoryview` of the written payload bytes `dst[:self.written_bytes]`.
+    /// Whether a truncation suffix was appended after the retained prefix (never after a
+    /// prefix that an interior `\0` stopped).
+    #[getter]
+    const fn suffix_applied(&self) -> bool {
+        self.suffix_applied
+    }
+
+    /// Returns a zero-copy `memoryview` of the written payload bytes `dst[:self.written_bytes]`
+    /// (including an applied truncation suffix).
     fn slice<'py>(&self, py: Python<'py>, dst: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         slice_buffer(py, dst, self.written_bytes)
     }
 
     fn __eq__(&self, other: &Self) -> bool {
         self.written_bytes == other.written_bytes
+            && self.retained_prefix_bytes == other.retained_prefix_bytes
             && self.original_len == other.original_len
             && self.nul_terminated == other.nul_terminated
             && self.truncated_at_nul == other.truncated_at_nul
+            && self.suffix_applied == other.suffix_applied
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "CStrWriteResult(written_bytes={}, nul_terminated={}, truncated_at_nul={}, original_len={}, was_truncated={})",
+            "CStrWriteResult(written_bytes={}, retained_prefix_bytes={}, nul_terminated={}, truncated_at_nul={}, original_len={}, was_truncated={}, suffix_applied={})",
             self.written_bytes,
+            self.retained_prefix_bytes,
             if self.nul_terminated { "True" } else { "False" },
             if self.truncated_at_nul {
                 "True"
@@ -767,11 +789,88 @@ impl CStrWriteResult {
                 "False"
             },
             self.original_len,
-            if self.written_bytes < self.original_len {
+            if self.retained_prefix_bytes < self.original_len {
                 "True"
             } else {
                 "False"
-            }
+            },
+            if self.suffix_applied { "True" } else { "False" }
+        )
+    }
+}
+
+/// Plan describing the longest NUL-free UTF-8 prefix of the input within a byte budget and
+/// why it ended: an interior `\0` (`.stopped_at_nul` is `True`) or the byte cap.
+#[pyclass(frozen, module = "strfence._strfence")]
+pub struct UntilNulPlan {
+    pub(crate) retained: RetainedText,
+    pub(crate) end: usize,
+    pub(crate) original_len: usize,
+    pub(crate) stopped_at_nul: bool,
+}
+
+#[pymethods]
+impl UntilNulPlan {
+    /// Retained NUL-free UTF-8 prefix as a Python `str`.
+    #[getter]
+    fn text(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.retained.to_py_str(py)
+    }
+
+    /// Retained UTF-8 byte boundary offset.
+    #[getter]
+    const fn end(&self) -> usize {
+        self.end
+    }
+
+    /// Original input length in UTF-8 bytes.
+    #[getter]
+    const fn original_len(&self) -> usize {
+        self.original_len
+    }
+
+    /// Whether an interior `\0` stopped the prefix (the byte at `.end` is NUL, including one
+    /// exactly at the byte cap). `False` when the byte cap or the end of the input ended it.
+    #[getter]
+    const fn stopped_at_nul(&self) -> bool {
+        self.stopped_at_nul
+    }
+
+    /// Whether the `\0` or the byte cap omitted any input bytes.
+    #[getter]
+    const fn was_truncated(&self) -> bool {
+        self.end < self.original_len
+    }
+
+    /// Number of original input bytes omitted from the retained prefix.
+    #[getter]
+    const fn dropped_bytes(&self) -> usize {
+        self.original_len - self.end
+    }
+
+    /// Returns a zero-copy `memoryview` slice `buf[:self.end]` for a 1D byte buffer.
+    fn slice<'py>(&self, py: Python<'py>, buf: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        slice_buffer(py, buf, self.end)
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
+        Ok(self.end == other.end
+            && self.original_len == other.original_len
+            && self.stopped_at_nul == other.stopped_at_nul
+            && self.retained.as_str(py)? == other.retained.as_str(py)?)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "UntilNulPlan(end={}, original_len={}, was_truncated={}, stopped_at_nul={})",
+            self.end,
+            self.original_len,
+            if self.end < self.original_len {
+                "True"
+            } else {
+                "False"
+            },
+            if self.stopped_at_nul { "True" } else { "False" }
         )
     }
 }
@@ -1169,6 +1268,7 @@ pub struct BoundedCStrResult {
     pub(crate) was_truncated: bool,
     pub(crate) nul_terminated: bool,
     pub(crate) had_nul: bool,
+    pub(crate) suffix_applied: bool,
 }
 
 impl BoundedCStrResult {
@@ -1182,6 +1282,7 @@ impl BoundedCStrResult {
         was_truncated: bool,
         nul_terminated: bool,
         had_nul: bool,
+        suffix_applied: bool,
     ) -> Self {
         let written_bytes = bytes.as_bytes().len();
         let bytes = bytes.unbind();
@@ -1200,19 +1301,21 @@ impl BoundedCStrResult {
             was_truncated,
             nul_terminated,
             had_nul,
+            suffix_applied,
         }
     }
 }
 
 #[pymethods]
 impl BoundedCStrResult {
-    /// Valid NUL-free UTF-8 payload excluding the trailing `\0` terminator.
+    /// Valid NUL-free UTF-8 payload excluding the trailing `\0` terminator and including an
+    /// appended truncation suffix.
     #[getter]
     fn text(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
         self.retained.to_py_str(py)
     }
 
-    /// UTF-8 payload bytes without the trailing `\0`.
+    /// UTF-8 payload bytes without the trailing `\0` (including an appended suffix).
     #[getter]
     fn bytes(&self, py: Python<'_>) -> Py<PyBytes> {
         self.bytes.clone_ref(py)
@@ -1224,17 +1327,19 @@ impl BoundedCStrResult {
         self.bytes_with_nul.clone_ref(py)
     }
 
-    /// Payload byte count excluding the trailing `\0`.
+    /// Payload byte count excluding the trailing `\0`, including an appended suffix.
     #[getter]
     const fn written_bytes(&self) -> usize {
         self.written_bytes
     }
 
+    /// Raw input bytes represented by the payload before any appended suffix.
     #[getter]
     const fn retained_raw_bytes(&self) -> usize {
         self.retained_raw_bytes
     }
 
+    /// Alias of `.retained_raw_bytes` (excludes an appended suffix).
     #[getter]
     const fn end(&self) -> usize {
         self.retained_raw_bytes
@@ -1250,6 +1355,7 @@ impl BoundedCStrResult {
         self.was_truncated
     }
 
+    /// Raw input bytes omitted from the payload; an appended suffix is not counted.
     #[getter]
     const fn dropped_bytes(&self) -> usize {
         self.original_len.saturating_sub(self.retained_raw_bytes)
@@ -1268,23 +1374,33 @@ impl BoundedCStrResult {
         self.had_nul
     }
 
+    /// Whether a non-empty truncation suffix was appended to `.text` before the `\0`, which
+    /// happens only when the payload capacity (never an interior `\0` stop) truncated the
+    /// input and the suffix fits the payload capacity.
+    #[getter]
+    const fn suffix_applied(&self) -> bool {
+        self.suffix_applied
+    }
+
     fn __eq__(&self, other: &Self) -> bool {
         self.retained_raw_bytes == other.retained_raw_bytes
             && self.original_len == other.original_len
             && self.was_truncated == other.was_truncated
             && self.nul_terminated == other.nul_terminated
             && self.had_nul == other.had_nul
+            && self.suffix_applied == other.suffix_applied
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "BoundedCStrResult(written_bytes={}, retained_raw_bytes={}, original_len={}, was_truncated={}, nul_terminated={}, had_nul={})",
+            "BoundedCStrResult(written_bytes={}, retained_raw_bytes={}, original_len={}, was_truncated={}, nul_terminated={}, had_nul={}, suffix_applied={})",
             self.written_bytes,
             self.retained_raw_bytes,
             self.original_len,
             if self.was_truncated { "True" } else { "False" },
             if self.nul_terminated { "True" } else { "False" },
-            if self.had_nul { "True" } else { "False" }
+            if self.had_nul { "True" } else { "False" },
+            if self.suffix_applied { "True" } else { "False" }
         )
     }
 }
@@ -1355,6 +1471,7 @@ pub fn register_results(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CsvWriteResult>()?;
     m.add_class::<UrlWriteResult>()?;
     m.add_class::<CStrWriteResult>()?;
+    m.add_class::<UntilNulPlan>()?;
     m.add_class::<NulSanitizedClampResult>()?;
     m.add_class::<NulSanitizedWriteResult>()?;
     m.add_class::<EncodedWriteResult>()?;

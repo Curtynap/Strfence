@@ -15,9 +15,10 @@ use core::str::Utf8Error;
 use std::collections::VecDeque;
 
 use strfence::cstr::{
-    CStrWriteResult, NulSanitizedPlan, NulSanitizedWriteResult, clamp_utf8_nul_sanitized,
-    clamp_utf8_nul_sanitized_for_suffix, clamp_utf8_until_nul, write_cstr_prefix,
-    write_nul_sanitized,
+    CStrWriteResult, NulSanitizedPlan, NulSanitizedWriteResult, UntilNulPlan,
+    clamp_utf8_nul_sanitized, clamp_utf8_nul_sanitized_for_suffix, clamp_utf8_until_nul,
+    clamp_utf8_until_nul_for_suffix, clamp_utf8_until_nul_plan, write_cstr_prefix,
+    write_cstr_prefix_for_suffix, write_nul_sanitized,
 };
 use strfence::csv::{
     CsvClampResult, CsvWriteResult, clamp_utf8_csv_field, clamp_utf8_csv_field_for_suffix,
@@ -311,7 +312,8 @@ pub struct StrfenceXmlWriteResult {
     pub was_truncated: bool,
 }
 
-/// Result of writing a NUL-terminated prefix via [`strfence_cstr_write_prefix`].
+/// Result of writing a NUL-terminated prefix via [`strfence_cstr_write_prefix`] or
+/// [`strfence_cstr_write_prefix_for_suffix`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StrfenceCStrWriteResult {
@@ -321,6 +323,10 @@ pub struct StrfenceCStrWriteResult {
     pub nul_terminated: bool,
     pub truncated_at_nul: bool,
     pub was_truncated: bool,
+    /// Input bytes retained before any truncation suffix (`written_bytes` minus the suffix).
+    pub retained_prefix_bytes: usize,
+    /// Whether a truncation suffix was appended (never after a `\0` stop).
+    pub suffix_applied: bool,
 }
 
 /// Plan for a `\0`-to-U+FFFD sanitized prefix within a byte budget.
@@ -333,6 +339,17 @@ pub struct StrfenceNulSanitizedPlan {
     pub dropped_bytes: usize,
     pub had_nul: bool,
     pub was_truncated: bool,
+}
+
+/// Plan for the longest NUL-free prefix within a byte budget and the reason it ended.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrfenceUntilNulPlan {
+    pub retained_len: usize,
+    pub original_len: usize,
+    pub dropped_bytes: usize,
+    pub was_truncated: bool,
+    pub stopped_at_nul: bool,
 }
 
 /// Result of writing `\0`-to-U+FFFD sanitized text into a caller buffer.
@@ -789,6 +806,33 @@ where
     F: FnOnce(&mut [u8], &'a str) -> R,
     M: FnOnce(R) -> C,
 {
+    unsafe {
+        run_write_into_suffixed(
+            bufs,
+            None,
+            out_result,
+            out_error,
+            |dst, text, _suffix| op(dst, text),
+            map_res,
+        )
+    }
+}
+
+/// `run_write_into` for the entry points that also take a `(suffix, suffix_len)` truncation
+/// marker: the suffix is validated like the input (see [`validate_cstr_suffix`]), checked
+/// against `dst` for overlap before either slice is formed, and handed to `op` as `Some`.
+unsafe fn run_write_into_suffixed<'a, R, C, F, M>(
+    bufs: RawWriteBuffers,
+    suffix: Option<(*const u8, usize)>,
+    out_result: *mut C,
+    out_error: *mut StrfenceUtf8Error,
+    op: F,
+    map_res: M,
+) -> StrfenceStatus
+where
+    F: FnOnce(&mut [u8], &'a str, Option<&'a str>) -> R,
+    M: FnOnce(R) -> C,
+{
     ffi_guard(|| {
         if let Err(s) = unsafe { clear_optional(out_error) } {
             return s;
@@ -814,6 +858,19 @@ where
             Ok(t) => t,
             Err(err) => return unsafe { record_utf8_error(out_error, err) },
         };
+        let suffix = match suffix {
+            Some((ptr, len)) => {
+                let text = match unsafe { validate_cstr_suffix::<'a>(ptr, len, out_error) } {
+                    Ok(t) => t,
+                    Err(s) => return s,
+                };
+                if let Err(s) = check_disjoint(bufs.dst, bufs.dst_len, ptr, len) {
+                    return s;
+                }
+                Some(text)
+            }
+            None => None,
+        };
         let mut empty = [0_u8; 0];
         let dst_slice = if bufs.dst_len == 0 {
             &mut empty[..]
@@ -823,12 +880,34 @@ where
                 Err(s) => return s,
             }
         };
-        let res = op(dst_slice, text);
+        let res = op(dst_slice, text, suffix);
         match unsafe { write_out(out_result, map_res(res)) } {
             Ok(()) => StrfenceStatus::Ok,
             Err(s) => s,
         }
     })
+}
+
+/// Validates a `(suffix, suffix_len)` truncation marker for a NUL-terminated writer: strict
+/// UTF-8 (recording the exact error like the input) and free of `\0`, which a C string
+/// cannot carry ([`StrfenceStatus::InvalidArgument`]).
+///
+/// # Safety
+///
+/// `suffix` must be non-null and readable for `suffix_len` bytes; `out_error` follows the
+/// `raw_slice` and `record_utf8_error` contracts (may be null).
+unsafe fn validate_cstr_suffix<'a>(
+    suffix: *const u8,
+    suffix_len: usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> Result<&'a str, StrfenceStatus> {
+    let bytes = unsafe { raw_slice::<'a>(suffix, suffix_len)? };
+    let text =
+        core::str::from_utf8(bytes).map_err(|err| unsafe { record_utf8_error(out_error, err) })?;
+    if text.as_bytes().contains(&0) {
+        return Err(StrfenceStatus::InvalidArgument);
+    }
+    Ok(text)
 }
 
 fn alloc_boxed_slice(len: usize) -> Option<*mut [u8]> {
@@ -1339,6 +1418,8 @@ pub struct StrfenceBoundedCStrResult {
     pub was_truncated: bool,
     pub nul_terminated: bool,
     pub had_nul: bool,
+    /// Whether a truncation suffix was appended before the `\0`.
+    pub suffix_applied: bool,
 }
 
 /// In-place bounded JSON-escaping writer (`core::fmt::Write`) over a caller buffer.
@@ -1356,9 +1437,10 @@ pub struct StrfenceXmlWriter {
     inner: BoundedXmlWriter<'static>,
 }
 
-/// In-place bounded NUL-terminated C-FFI writer over a caller buffer.
+/// In-place bounded NUL-terminated C-FFI writer over a caller buffer, with an optional
+/// truncation suffix borrowed until `finish`.
 pub struct StrfenceCStrWriter {
-    inner: BoundedCStrWriter<'static>,
+    inner: BoundedCStrWriter<'static, 'static>,
 }
 
 /// In-place bounded UTF-8 writer with an optional truncation suffix over a caller buffer.
@@ -3486,6 +3568,18 @@ fn map_cstr_write(res: CStrWriteResult) -> StrfenceCStrWriteResult {
         nul_terminated: res.nul_terminated(),
         truncated_at_nul: res.truncated_at_nul(),
         was_truncated: res.was_truncated(),
+        retained_prefix_bytes: res.retained_prefix_bytes(),
+        suffix_applied: res.suffix_applied(),
+    }
+}
+
+fn map_until_nul_plan(res: UntilNulPlan<'_>) -> StrfenceUntilNulPlan {
+    StrfenceUntilNulPlan {
+        retained_len: res.text().len(),
+        original_len: res.original_len(),
+        dropped_bytes: res.dropped_bytes(),
+        was_truncated: res.was_truncated(),
+        stopped_at_nul: res.stopped_at_nul(),
     }
 }
 
@@ -3530,6 +3624,61 @@ pub unsafe extern "C" fn strfence_cstr_clamp_until_nul(
         run_clamp_op(input, input_len, out_result, out_error, |b| {
             clamp_utf8_until_nul(b, max_bytes)
         })
+    }
+}
+
+/// Validates `input` and plans the longest NUL-free UTF-8 prefix within `max_bytes`,
+/// reporting whether an interior `\0` (`stopped_at_nul`) or the byte cap ended it.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_clamp_until_nul_plan(
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    out_result: *mut StrfenceUntilNulPlan,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_utf8_result(
+            input,
+            input_len,
+            out_result,
+            out_error,
+            |b| clamp_utf8_until_nul_plan(b, max_bytes),
+            map_until_nul_plan,
+        )
+    }
+}
+
+/// Validates `input` and plans a NUL-free UTF-8 prefix within `max_bytes`, reserving
+/// `suffix_bytes` only when the byte cap (not an interior `\0`) truncated the prefix.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_clamp_until_nul_for_suffix(
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    suffix_bytes: usize,
+    out_result: *mut StrfenceUntilNulPlan,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_utf8_result(
+            input,
+            input_len,
+            out_result,
+            out_error,
+            |b| clamp_utf8_until_nul_for_suffix(b, max_bytes, suffix_bytes),
+            map_until_nul_plan,
+        )
     }
 }
 
@@ -3585,6 +3734,43 @@ pub unsafe extern "C" fn strfence_cstr_write_prefix(
             out_result,
             out_error,
             write_cstr_prefix,
+            map_cstr_write,
+        )
+    }
+}
+
+/// Validates `input` and `suffix`, then writes a NUL-free, scalar-clamped prefix of `input`,
+/// `suffix` when the payload cap truncated it, and a trailing `\0` into `dst`.
+///
+/// # Safety
+///
+/// `dst` must be non-null and writable for `dst_len` bytes; `input` must be non-null and
+/// readable for `input_len` bytes and disjoint from `dst`; `suffix` must be non-null and
+/// readable for `suffix_len` bytes and disjoint from `dst`; `out_result` must be non-null and
+/// aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_write_prefix_for_suffix(
+    dst: *mut u8,
+    dst_len: usize,
+    input: *const u8,
+    input_len: usize,
+    suffix: *const u8,
+    suffix_len: usize,
+    out_result: *mut StrfenceCStrWriteResult,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_write_into_suffixed(
+            RawWriteBuffers {
+                dst,
+                dst_len,
+                input,
+                input_len,
+            },
+            Some((suffix, suffix_len)),
+            out_result,
+            out_error,
+            |dst, text, suffix| write_cstr_prefix_for_suffix(dst, text, suffix.unwrap_or("")),
             map_cstr_write,
         )
     }
@@ -3987,6 +4173,56 @@ pub unsafe extern "C" fn strfence_cstr_writer_init(
     })
 }
 
+/// Initializes an in-place NUL-terminated C-FFI writer like `strfence_cstr_writer_init`, with
+/// an optional truncation `suffix` appended before the `\0` once payload capacity truncates
+/// the formatted input. The suffix is validated as strict UTF-8 without `\0` and must stay
+/// alive and unmodified until `strfence_cstr_writer_finish`. Performs no heap allocation.
+///
+/// # Safety
+///
+/// `writer` must be non-null, aligned, and writable for the full handle size; `dst` must be
+/// non-null and uniquely writable for `dst_len` bytes, outliving the writer; `suffix` must be
+/// non-null, readable for `suffix_len` bytes, disjoint from `dst`, and outlive the writer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_cstr_writer_init_with_suffix(
+    writer: *mut StrfenceCStrWriter,
+    dst: *mut u8,
+    dst_len: usize,
+    nul_sanitized: bool,
+    suffix: *const u8,
+    suffix_len: usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = unsafe { clear_optional(out_error) } {
+            return s;
+        }
+        if let Err(s) = check_writer_buffer(writer, dst, dst_len) {
+            return s;
+        }
+        let suffix_str = match unsafe { validate_cstr_suffix(suffix, suffix_len, out_error) } {
+            Ok(t) => t,
+            Err(s) => return s,
+        };
+        if let Err(s) = check_disjoint(dst, dst_len, suffix, suffix_len) {
+            return s;
+        }
+        let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
+        // SAFETY: `dst` is unique for `dst_len` bytes and outlives the handle.
+        let buf: &'static mut [u8] = unsafe { &mut *raw };
+        // SAFETY: `suffix_str` is valid UTF-8 and the caller keeps it alive until finish.
+        let suffix_static: &'static str = unsafe { &*(suffix_str as *const str) };
+        let inner = if nul_sanitized {
+            BoundedCStrWriter::nul_sanitized_with_suffix(buf, suffix_static)
+        } else {
+            BoundedCStrWriter::until_nul_with_suffix(buf, suffix_static)
+        };
+        // SAFETY: `writer` checked above; the `'static` borrows move into the handle.
+        unsafe { writer.write(StrfenceCStrWriter { inner }) };
+        StrfenceStatus::Ok
+    })
+}
+
 /// Returns the total byte capacity of `writer`, including the reserved trailing `\0`.
 ///
 /// # Safety
@@ -4112,7 +4348,9 @@ pub unsafe extern "C" fn strfence_cstr_writer_was_truncated(
     })
 }
 
-/// Returns the payload capacity (`dst_len - 1`) of `writer`.
+/// Returns the payload capacity (`dst_len - 1`) of `writer`. A truncation suffix configured
+/// through `strfence_cstr_writer_init_with_suffix` is carved out of this capacity only once
+/// output overflows, so it is not subtracted here.
 ///
 /// # Safety
 ///
@@ -4186,7 +4424,9 @@ pub unsafe extern "C" fn strfence_cstr_writer_write(
     }
 }
 
-/// Finalizes `writer`, writing the trailing `\0` when `dst_len > 0`, and reports the summary.
+/// Finalizes `writer`, appending the truncation suffix when payload capacity truncated the
+/// formatted input, writing the trailing `\0` when `dst_len > 0`, and reporting the summary
+/// (`written_bytes` includes an applied suffix; the raw counts do not).
 ///
 /// # Safety
 ///
@@ -4214,6 +4454,7 @@ pub unsafe extern "C" fn strfence_cstr_writer_finish(
             was_truncated: res.was_truncated(),
             nul_terminated: res.nul_terminated(),
             had_nul: res.had_nul(),
+            suffix_applied: res.suffix_applied(),
         };
         match unsafe { write_out(out_result, mapped) } {
             Ok(()) => StrfenceStatus::Ok,

@@ -184,6 +184,8 @@ class TestValidationErrorsAndBuffers(unittest.TestCase):
             lambda s: strfence.url.clamp_url(s, 4),
             lambda s: strfence.xml.clamp_xml(s, 4),
             lambda s: strfence.cstr.clamp_until_nul(s, 4),
+            lambda s: strfence.cstr.clamp_until_nul_plan(s, 4),
+            lambda s: strfence.cstr.clamp_until_nul_for_suffix(s, 4, 1),
             lambda s: strfence.cstr.clamp_nul_sanitized(s, 4),
             lambda s: strfence.cstr.clamp_nul_sanitized_for_suffix(s, 4, 1),
             lambda s: strfence.hygiene.contains_bidi_control(s),
@@ -636,11 +638,154 @@ class TestWireBudgetsAndWriters(unittest.TestCase):
             for fn in (
                 lambda b: strfence.cstr.clamp_nul_sanitized(b, 2),
                 lambda b: strfence.cstr.clamp_nul_sanitized_for_suffix(b, 2, 1),
+                lambda b: strfence.cstr.clamp_until_nul_plan(b, 2),
+                lambda b: strfence.cstr.clamp_until_nul_for_suffix(b, 2, 1),
             ):
                 with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
                     fn(bad)
                 self.assertEqual(ctx.exception.valid_up_to, exp_up_to)
                 self.assertEqual(ctx.exception.error_len, exp_len)
+
+    def test_cstr_until_nul_plan_reports_the_stop_reason(self):
+        # Parity with src/cstr.rs `UntilNulPlan`: the same text can end at a `\0` or at the cap.
+        plan = strfence.cstr.clamp_until_nul_plan("ab\x00c", 10)
+        self.assertIsInstance(plan, strfence.UntilNulPlan)
+        self.assertEqual(plan.text, "ab")
+        self.assertEqual((plan.end, plan.original_len, plan.dropped_bytes), (2, 4, 2))
+        self.assertTrue(plan.was_truncated)
+        self.assertTrue(plan.stopped_at_nul)
+        capped = strfence.cstr.clamp_until_nul_plan("abcdef", 2)
+        self.assertEqual(capped.text, "ab")
+        self.assertFalse(capped.stopped_at_nul)
+        self.assertNotEqual(plan, capped)
+        # A `\0` exactly at the cap counts as a NUL stop; the end of the input does not.
+        self.assertTrue(strfence.cstr.clamp_until_nul_plan("ab\x00c", 2).stopped_at_nul)
+        self.assertFalse(strfence.cstr.clamp_until_nul_plan("abc", 2).stopped_at_nul)
+        whole = strfence.cstr.clamp_until_nul_plan("abc", 10)
+        self.assertEqual((whole.text, whole.was_truncated, whole.stopped_at_nul), ("abc", False, False))
+        self.assertNotIn("ab", repr(plan))
+
+        # The `str` and byte paths agree for every input kind.
+        sample = "a\x00é\x00🦀"
+        for cap in range(len(sample.encode("utf-8")) + 3):
+            str_plan = strfence.cstr.clamp_until_nul_plan(sample, cap)
+            self.assertEqual(
+                str_plan,
+                strfence.cstr.clamp_until_nul_plan(bytearray(sample.encode("utf-8")), cap),
+            )
+            self.assertEqual(str_plan, strfence.cstr.clamp_until_nul_plan(sample.encode("utf-8"), cap))
+            self.assertEqual(str_plan.text, strfence.cstr.clamp_until_nul(sample, cap).text)
+            self.assertEqual(
+                str_plan.stopped_at_nul,
+                sample.encode("utf-8")[str_plan.end : str_plan.end + 1] == b"\x00",
+            )
+            self.assertEqual(str_plan.was_truncated, str_plan.end < str_plan.original_len)
+            self.assertEqual(str_plan.dropped_bytes, str_plan.original_len - str_plan.end)
+        big = b"x" * 5000 + b"\x00tail"
+        big_plan = strfence.cstr.clamp_until_nul_plan(big, 5003)
+        self.assertEqual((big_plan.end, big_plan.stopped_at_nul), (5000, True))
+        self.assertEqual(bytes(big_plan.slice(big)), b"x" * 5000)
+
+        # Suffix reservation follows a capacity stop only, in `str` and bytes alike.
+        cap_stop = strfence.cstr.clamp_until_nul_for_suffix("abcdefghij", 8, 3)
+        self.assertEqual((cap_stop.text, cap_stop.end), ("abcde", 5))
+        self.assertTrue(cap_stop.was_truncated)
+        self.assertFalse(cap_stop.stopped_at_nul)
+        self.assertEqual(cap_stop.end + 3, 8)
+        self.assertEqual(cap_stop, strfence.cstr.clamp_until_nul_for_suffix(b"abcdefghij", 8, 3))
+        nul_stop = strfence.cstr.clamp_until_nul_for_suffix("abcdef\x00gh", 8, 3)
+        self.assertEqual((nul_stop.text, nul_stop.stopped_at_nul), ("abcdef", True))
+        self.assertEqual(nul_stop, strfence.cstr.clamp_until_nul_plan("abcdef\x00gh", 8))
+        self.assertEqual(strfence.cstr.clamp_until_nul_for_suffix("ab\x00c", 2, 3).text, "ab")
+        self.assertEqual(
+            strfence.cstr.clamp_until_nul_for_suffix("abcdef", 8, 3),
+            strfence.cstr.clamp_until_nul_plan("abcdef", 8),
+        )
+        self.assertEqual(strfence.cstr.clamp_until_nul_for_suffix("abcdef", 8, 0), strfence.cstr.clamp_until_nul_plan("abcdef", 8))
+        for suffix_bytes in (0, 1, 2, 3, 4, 10, 2**64 - 1):
+            for cap in range(12):
+                for payload in (sample, sample.encode("utf-8")):
+                    plan = strfence.cstr.clamp_until_nul_for_suffix(payload, cap, suffix_bytes)
+                    plain = strfence.cstr.clamp_until_nul_plan(payload, cap)
+                    self.assertEqual(plan.stopped_at_nul, plain.stopped_at_nul)
+                    self.assertLessEqual(plan.end, plain.end)
+                    if plain.stopped_at_nul or not plain.was_truncated or suffix_bytes == 0:
+                        self.assertEqual(plan, plain)
+                    elif suffix_bytes <= cap:
+                        self.assertEqual(plan.end + suffix_bytes <= cap, True)
+                    else:
+                        self.assertEqual(plan.text, "")
+        # Strict full-slice UTF-8 errors, even past the cap.
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            strfence.cstr.clamp_until_nul_plan(b"ok\xff", 1)
+        self.assertEqual((ctx.exception.valid_up_to, ctx.exception.error_len), (2, 1))
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            strfence.cstr.clamp_until_nul_for_suffix(b"ok\xff", 1, 3)
+        self.assertEqual((ctx.exception.valid_up_to, ctx.exception.error_len), (2, 1))
+
+    def test_cstr_write_cstr_prefix_for_suffix(self):
+        dst = bytearray(5)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(dst, "abcdef", "...")
+        self.assertEqual(
+            (w.written_bytes, w.retained_prefix_bytes, w.end, w.original_len, w.dropped_bytes),
+            (4, 1, 1, 6, 5),
+        )
+        self.assertTrue(w.was_truncated)
+        self.assertTrue(w.suffix_applied)
+        self.assertFalse(w.truncated_at_nul)
+        self.assertTrue(w.nul_terminated)
+        self.assertEqual(bytes(w.slice(dst)), b"a...")
+        self.assertEqual(bytes(dst), b"a...\x00")
+
+        # The payload cap is `len(dst) - 1`; a 4-byte scalar is never split.
+        dst = bytearray(b"\xaa" * 5)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(dst, "a\U0001f980b", "...")
+        self.assertEqual((bytes(dst), w.written_bytes, w.retained_prefix_bytes), (b"a...\x00", 4, 1))
+        # A 5-byte suffix cannot fit the 4-byte cap: only the NUL is written.
+        dst = bytearray(b"\xaa" * 5)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(dst, "abcdef", ".....")
+        self.assertEqual((bytes(dst), w.written_bytes, w.suffix_applied, w.nul_terminated), (b"\x00" + b"\xaa" * 4, 0, False, True))
+        # A 4-byte suffix fills the cap: "...." + NUL with an empty prefix.
+        dst = bytearray(b"\xaa" * 5)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(dst, "abcdef", "....")
+        self.assertEqual((bytes(dst), w.written_bytes, w.retained_prefix_bytes, w.suffix_applied), (b"....\x00", 4, 0, True))
+        self.assertEqual(w.dropped_bytes, 6)
+        # dst_len 1 -> only the NUL; dst_len 0 -> nothing written.
+        one = bytearray(b"\x55")
+        w = strfence.cstr.write_cstr_prefix_for_suffix(one, "abcdef", "...")
+        self.assertEqual((bytes(one), w.written_bytes, w.nul_terminated, w.suffix_applied), (b"\x00", 0, True, False))
+        empty = bytearray(0)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(empty, "abcdef", "...")
+        self.assertEqual((w.written_bytes, w.nul_terminated, w.suffix_applied, w.was_truncated), (0, False, False, True))
+        # An interior `\0` stop keeps the complete NUL-fenced string and never gains a suffix.
+        dst = bytearray(8)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(dst, "ab\x00cd", "...")
+        self.assertEqual((bytes(dst[:3]), w.written_bytes, w.truncated_at_nul, w.suffix_applied), (b"ab\x00", 2, True, False))
+        self.assertEqual((w.end, w.dropped_bytes), (2, 3))
+        # "abcdef\x00gh" into 5 bytes: the cap stops the prefix before the `\0` is reached.
+        dst = bytearray(b"\xaa" * 5)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(dst, "abcdef\x00gh", "...")
+        self.assertEqual((bytes(dst), w.retained_prefix_bytes, w.dropped_bytes, w.suffix_applied), (b"a...\x00", 1, 8, True))
+        # Fits exactly: unchanged, no suffix.
+        dst = bytearray(6)
+        w = strfence.cstr.write_cstr_prefix_for_suffix(dst, "caf\xe9", "...")
+        self.assertEqual((bytes(dst[:6]), w.suffix_applied, w.was_truncated), (b"caf\xc3\xa9\x00", False, False))
+        # An empty suffix equals `write_cstr_prefix`; byte input behaves like `str`.
+        a, b = bytearray(b"\xee" * 5), bytearray(b"\xee" * 5)
+        plain = strfence.cstr.write_cstr_prefix(a, "caf\xe9")
+        w = strfence.cstr.write_cstr_prefix_for_suffix(b, b"caf\xc3\xa9", "")
+        self.assertEqual((w, bytes(b)), (plain, bytes(a)))
+        w = strfence.cstr.write_cstr_prefix_for_suffix(b, b"caf\xc3\xa9")
+        self.assertEqual((w, bytes(b)), (plain, bytes(a)))
+        self.assertEqual(w.end, 3)
+        # Equality covers the suffix flag and the retained count.
+        self.assertNotEqual(plain, strfence.cstr.write_cstr_prefix_for_suffix(bytearray(5), b"caf\xc3\xa9", "..."))
+        # A suffix containing NUL is refused before anything is written.
+        dst = bytearray(b"\xaa" * 8)
+        with self.assertRaises(ValueError):
+            strfence.cstr.write_cstr_prefix_for_suffix(dst, "abc", ".\x00.")
+        self.assertEqual(bytes(dst), b"\xaa" * 8)
+        self.assertNotIn("abcdef", repr(w))
 
     def test_writer_overlapping_and_readonly_buffers(self):
         # Overlapping src and dst in the same bytearray
@@ -732,6 +877,9 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             strfence.url.write_url_into(dst, CANARY),
             strfence.xml.write_xml_into(dst, CANARY),
             strfence.cstr.write_cstr_prefix(dst, CANARY),
+            strfence.cstr.clamp_until_nul_plan(f"{CANARY}\x00x", 12),
+            strfence.cstr.clamp_until_nul_for_suffix(f"{CANARY}abcdefgh", 12, 3),
+            strfence.cstr.write_cstr_prefix_for_suffix(bytearray(8), CANARY, "..."),
             strfence.cstr.clamp_nul_sanitized(f"{CANARY}\x00x", 12),
             strfence.cstr.clamp_nul_sanitized_for_suffix(f"{CANARY}\x00x", 12, 3),
             strfence.cstr.write_nul_sanitized(dst, CANARY),
@@ -754,7 +902,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
         url_writer.write(CANARY)
         xml_writer = strfence.xml.XmlWriter(16)
         xml_writer.write(CANARY)
-        cstr_writer = strfence.cstr.CStrWriter(16)
+        cstr_writer = strfence.cstr.CStrWriter(16, suffix=f"{CANARY}_suffix")
         cstr_writer.write(CANARY)
         bounded = strfence.writer.BoundedWriter(16, suffix="...")
         bounded.write(CANARY)
@@ -902,6 +1050,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "CsvWriteResult",
             "UrlWriteResult",
             "CStrWriteResult",
+            "UntilNulPlan",
             "NulSanitizedClampResult",
             "NulSanitizedWriteResult",
             "EncodedWriteResult",
@@ -1212,6 +1361,100 @@ class TestIncrementalWriters(unittest.TestCase):
         self.assertEqual(res.bytes_with_nul, b"")
         self.assertFalse(res.nul_terminated)
         self.assertTrue(res.was_truncated)
+
+    def test_cstr_writer_with_suffix(self):
+        # The suffix is appended only after the payload capacity truncated the output.
+        w = strfence.cstr.CStrWriter(5, suffix="...")
+        self.assertEqual(w.suffix, "...")
+        self.assertEqual(w.payload_capacity, 4)
+        w.write("abcdef\x00gh")
+        # Before finish the payload holds the retained prefix alone.
+        self.assertEqual(w.written_bytes, 1)
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"a...\x00")
+        self.assertEqual(res.text, "a...")
+        self.assertEqual((res.written_bytes, res.retained_raw_bytes, res.end), (4, 1, 1))
+        self.assertEqual((res.original_len, res.dropped_bytes), (9, 8))
+        self.assertTrue(res.suffix_applied)
+        self.assertTrue(res.was_truncated)
+        self.assertFalse(res.had_nul)
+        self.assertTrue(res.nul_terminated)
+
+        # An interior `\0` stop keeps the whole NUL-fenced prefix and never gains a suffix.
+        w = strfence.cstr.CStrWriter(8, suffix="...")
+        w.write("ab\x00cd")
+        self.assertTrue(w.had_nul)
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"ab\x00")
+        self.assertTrue(res.had_nul)
+        self.assertFalse(res.suffix_applied)
+
+        # Room is reserved only once output overflows, never from the first write.
+        w = strfence.cstr.CStrWriter(8, suffix="...")
+        w.write("abcde")
+        self.assertEqual(w.written_bytes, 5)
+        self.assertFalse(w.was_truncated)
+        w.write("fg")
+        self.assertEqual(w.written_bytes, 7)
+        w.write("h")
+        self.assertTrue(w.was_truncated)
+        self.assertEqual(w.written_bytes, 4)
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"abcd...\x00")
+        self.assertEqual((res.retained_raw_bytes, res.original_len, res.dropped_bytes), (4, 8, 4))
+
+        # Everything fits: unchanged output, no suffix.
+        w = strfence.cstr.CStrWriter(6, suffix="...")
+        w.write("caf\xe9")
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"caf\xc3\xa9\x00")
+        self.assertFalse(res.suffix_applied)
+        self.assertFalse(res.was_truncated)
+
+        # A suffix longer than the payload capacity leaves an empty prefix and is omitted.
+        w = strfence.cstr.CStrWriter(5, suffix=".....")
+        w.write("abcdef")
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"\x00")
+        self.assertEqual((res.retained_raw_bytes, res.dropped_bytes), (0, 6))
+        self.assertFalse(res.suffix_applied)
+        self.assertTrue(res.nul_terminated)
+
+        # The sanitized policy never splits a U+FFFD when backing off for the suffix.
+        w = strfence.cstr.CStrWriter(8, nul_sanitized=True, suffix="...")
+        self.assertTrue(w.nul_sanitized)
+        w.write("a\x00\x00b")
+        res = w.finish()
+        self.assertEqual(res.bytes_with_nul, b"a\xef\xbf\xbd...\x00")
+        self.assertEqual((res.retained_raw_bytes, res.original_len), (2, 4))
+        self.assertTrue(res.suffix_applied)
+        self.assertTrue(res.had_nul)
+
+        # An empty suffix behaves exactly like the plain constructor.
+        plain = strfence.cstr.CStrWriter(8).finish()
+        res = strfence.cstr.CStrWriter(8, suffix="").finish()
+        self.assertEqual(res, plain)
+        self.assertFalse(res.suffix_applied)
+        self.assertEqual(res.bytes_with_nul, b"\x00")
+
+        # Equality and repr: the suffix flag takes part in `__eq__`, the suffix text never
+        # reaches `__repr__`.
+        suffixed = strfence.cstr.CStrWriter(5, suffix="...")
+        suffixed.write("abcdef")
+        a = suffixed.finish()  # b"a...\x00": raw 1, suffix applied
+        plain = strfence.cstr.CStrWriter(5)
+        plain.write("abcdef")
+        b = plain.finish()  # b"abcd\x00": raw 4, no suffix
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, a)
+        self.assertIn("suffix_applied=True", repr(a))
+        self.assertIn("suffix_applied=False", repr(b))
+        writer = strfence.cstr.CStrWriter(8, suffix="SECRET_SUFFIX")
+        self.assertNotIn("SECRET_SUFFIX", repr(writer))
+
+        # A suffix containing NUL is refused.
+        with self.assertRaises(ValueError):
+            strfence.cstr.CStrWriter(8, suffix=".\x00.")
 
 
 class TestIoAdapters(unittest.TestCase):

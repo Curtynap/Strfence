@@ -8,7 +8,7 @@
 use core::fmt::Write;
 use core::ptr::NonNull;
 
-use pyo3::exceptions::PyOverflowError;
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 
@@ -308,10 +308,12 @@ impl BoundedWriter {
     }
 }
 
-/// Incremental NUL-terminated C-FFI bounded writer.
+/// Incremental NUL-terminated C-FFI bounded writer with an optional truncation suffix.
 #[pyclass(module = "strfence._strfence")]
 pub struct CStrWriter {
-    state: WriterState<BoundedCStrWriter<'static>>,
+    // Declared first so the core writer (borrowing `suffix`) drops before `suffix` is freed.
+    state: WriterState<BoundedCStrWriter<'static, 'static>>,
+    suffix: Box<str>,
     nul_sanitized: bool,
 }
 
@@ -325,19 +327,30 @@ unsafe impl Sync for CStrWriter {}
 impl CStrWriter {
     /// Creates a C-FFI writer reserving one trailing `\0` byte whenever `capacity > 0`.
     /// `nul_sanitized=False` stops before the first interior `\0`; `True` replaces each
-    /// interior `\0` with U+FFFD.
+    /// interior `\0` with U+FFFD. `suffix` is appended before the `\0` only when the payload
+    /// capacity (`capacity - 1`), never an interior `\0` stop, truncates the output and the
+    /// suffix fits it; its room is reserved only once output overflows. `suffix` must not
+    /// contain `\0`.
     #[new]
-    #[pyo3(signature = (capacity, nul_sanitized = false))]
-    fn new(capacity: usize, nul_sanitized: bool) -> PyResult<Self> {
+    #[pyo3(signature = (capacity, nul_sanitized = false, suffix = ""))]
+    fn new(capacity: usize, nul_sanitized: bool, suffix: &str) -> PyResult<Self> {
+        if suffix.as_bytes().contains(&0) {
+            return Err(PyValueError::new_err("suffix must not contain NUL"));
+        }
+        let suffix: Box<str> = Box::from(suffix);
         let state = WriterState::new(capacity, "C string writer", |buf| {
+            // SAFETY: `suffix` lives in `self.suffix` and is dropped after `state`, so the
+            // borrowed `&'static str` never outlives its allocation.
+            let suffix_ref: &'static str = unsafe { &*(&*suffix as *const str) };
             if nul_sanitized {
-                BoundedCStrWriter::nul_sanitized(buf)
+                BoundedCStrWriter::nul_sanitized_with_suffix(buf, suffix_ref)
             } else {
-                BoundedCStrWriter::until_nul(buf)
+                BoundedCStrWriter::until_nul_with_suffix(buf, suffix_ref)
             }
         })?;
         Ok(Self {
             state,
+            suffix,
             nul_sanitized,
         })
     }
@@ -347,12 +360,20 @@ impl CStrWriter {
         self.state.peek().map_or(0, BoundedCStrWriter::capacity)
     }
 
-    /// Maximum payload bytes before the trailing `\0` (`capacity - 1`).
+    /// Maximum payload bytes before the trailing `\0` (`capacity - 1`). A non-empty `suffix`
+    /// is carved out of this capacity only once output overflows.
     #[getter]
     fn payload_capacity(&self) -> usize {
         self.state
             .peek()
             .map_or(0, BoundedCStrWriter::payload_capacity)
+    }
+
+    /// The configured truncation suffix (appended only when the payload capacity truncates
+    /// the output).
+    #[getter]
+    fn suffix(&self, py: Python<'_>) -> Py<PyString> {
+        PyString::new(py, &self.suffix).unbind()
     }
 
     #[getter]
@@ -392,12 +413,16 @@ impl CStrWriter {
         self.nul_sanitized
     }
 
+    /// Appends `data`, stopping before an interior `\0` (or replacing it with U+FFFD) and
+    /// truncating on a Unicode scalar boundary once the payload overflows, reserving room for
+    /// `suffix` only from that point on.
     fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         let writer = self.state.writer()?;
         write_input(py, writer, data)
     }
 
-    /// Writes the trailing `\0` (when `capacity > 0`) and closes the writer.
+    /// Writes the truncation suffix when applicable, then the trailing `\0` (when
+    /// `capacity > 0`), and closes the writer.
     fn finish(&mut self, py: Python<'_>) -> PyResult<BoundedCStrResult> {
         let writer = self.state.take()?;
         let res = writer.finish();
@@ -412,6 +437,7 @@ impl CStrWriter {
             res.was_truncated(),
             res.nul_terminated(),
             res.had_nul(),
+            res.suffix_applied(),
         ))
     }
 

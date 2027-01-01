@@ -123,7 +123,19 @@ whole-input validation.
   truncation (`clamp_str_until_nul`, `clamp_utf8_until_nul`,
   `write_cstr_prefix`) and `\0`-to-U+FFFD sanitization within a strict byte cap
   (`clamp_str_nul_sanitized`, `clamp_utf8_nul_sanitized`, `write_nul_sanitized`,
-  `write_nul_sanitized_fmt`).
+  `write_nul_sanitized_fmt`). The NUL-fenced planners
+  `clamp_str_until_nul_plan` and `clamp_utf8_until_nul_plan` return an
+  `UntilNulPlan` that also says why the prefix ended: `stopped_at_nul()` is
+  exactly the `write_cstr_prefix` rule `input.as_bytes().get(text().len()) ==
+  Some(&0)`, so a `\0` sitting exactly at the cap counts as a NUL stop. The
+  `*_for_suffix` planners, `write_cstr_prefix_for_suffix`, and
+  `BoundedCStrWriter::*_with_suffix` reserve `suffix_bytes` of the budget only
+  when the byte cap truncated the prefix; a prefix an interior `\0` stopped is
+  the complete C string and is never shortened for a marker. `written_bytes()`
+  counts an applied suffix while `retained_prefix_bytes()` and
+  `dropped_bytes()` describe the input alone, and a suffix longer than the
+  payload cap leaves an empty prefix and is omitted, exactly as
+  `BoundedWriter::finish` does.
 - For UTF-16 code-unit budgets (LSP, JavaScript, JVM, Win32, SQL),
   `strfence::utf16` provides zero-allocation measurement (`utf16_len`, using a
   64-byte chunked ASCII fast path and branchless lead-byte counting),
@@ -152,7 +164,14 @@ whole-input validation.
   empty writes at exact capacity as no-ops, track saturating `original_len()`,
   guarantee trailing `\0` termination on non-empty C-FFI buffers, match
   single-shot `json`/`url`/`xml`/`cstr` writers byte-for-byte, and emit
-  metadata-only `Debug`.
+  metadata-only `Debug`. `BoundedCStrWriter<'buf, 'suf>` also has
+  `until_nul_with_suffix` and `nul_sanitized_with_suffix` constructors: the
+  suffix is reserved only once payload capacity overflows, by restoring a mark
+  of the last scalar (or U+FFFD) boundary within
+  `payload_capacity() - suffix.len()`, and `finish()` writes it before the `\0`
+  only for a capacity truncation (`BoundedCStrResult::suffix_applied()`); the
+  result's `written_bytes()` includes the suffix while `retained_raw_bytes()`
+  and `dropped_bytes()` do not, matching `write_cstr_prefix_for_suffix`.
 
 ## Live streams
 
@@ -245,7 +264,16 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   already guarantee UTF-8, never return `STRFENCE_STATUS_INVALID_UTF8`, and
   stay in bounds on arbitrary bytes because they never build a `&str`. The
   encoded, preview, `utf16`, `chunk`, and `nul_sanitized` entry points have
-  no such form. `dev/install_c_bindings.py` installs the
+  no such form. The NUL-fenced family also exposes the stop reason and a
+  truncation marker: `StrfenceUntilNulPlan` through
+  `strfence_cstr_clamp_until_nul_plan` and
+  `strfence_cstr_clamp_until_nul_for_suffix` (`stopped_at_nul` keeps the
+  `write_cstr_prefix` rule, and the suffix is reserved only after a byte-cap
+  stop), `strfence_cstr_write_prefix_for_suffix`, and
+  `strfence_cstr_writer_init_with_suffix`; the suffix must be strict UTF-8,
+  NUL-free, and disjoint from `dst`, and `written_bytes` includes an applied
+  suffix while `retained_prefix_bytes`/`retained_raw_bytes` and `dropped_bytes`
+  exclude it. `dev/install_c_bindings.py` installs the
   header and static library with pkg-config (`strfence.pc`) and CMake
   (`strfenceConfig.cmake`, imported target `strfence::strfence`) metadata,
   and `--verify` builds and runs the C smoke test through both as a consumer.
@@ -274,7 +302,12 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   submodules expose incremental writers (`JsonWriter`, `UrlWriter`,
   `XmlWriter`, `CStrWriter`, `BoundedWriter`) whose `finish()` returns the
   encoded bytes plus `EncodedWriteResult`/`BoundedWriteResult`/
-  `BoundedCStrResult` byte accounting; and `strfence.io` adapts any
+  `BoundedCStrResult` byte accounting; and `strfence.cstr` mirrors the NUL-fenced
+  planners (`clamp_until_nul_plan`, `clamp_until_nul_for_suffix` returning
+  `UntilNulPlan` with `stopped_at_nul`), `write_cstr_prefix_for_suffix`, and
+  `CStrWriter(capacity, nul_sanitized=False, suffix="")`, where `end`,
+  `dropped_bytes`, and `was_truncated` exclude an applied suffix while
+  `written_bytes`, `text`, and `slice()` include it. `strfence.io` adapts any
   `read(n)`/`write(b)` object (`clamp_reader`, `read_utf8_stream`, and the
   file-like `ChunkWriter`) with bounded reads and an `InputLimitExceededError`
   guard. `read_utf8_stream` is the only lossy path and only by opt-in: its

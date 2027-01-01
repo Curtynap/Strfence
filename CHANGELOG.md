@@ -2,7 +2,78 @@
 
 ## Unreleased
 
+### Core (`src/cstr.rs` and `src/stream_encode.rs`)
+
+- **NUL-fenced planners with a stop reason:** `cstr::clamp_str_until_nul_plan`
+  and `cstr::clamp_utf8_until_nul_plan` return an `UntilNulPlan` whose
+  `stopped_at_nul()` is exactly the rule `write_cstr_prefix` applies to
+  `truncated_at_nul()` (`input.as_bytes().get(text().len()) == Some(&0)`, so a
+  `\0` sitting exactly at the byte cap counts as a NUL stop). The existing
+  `clamp_str_until_nul` and `clamp_utf8_until_nul` keep their `ClampResult`
+  signatures as thin projections of the plan, with unchanged `Utf8Error` parity.
+  `UntilNulPlan` carries the `ClampResult` trait set (`AsRef<str>`,
+  `AsRef<[u8]>`, `Display`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`) and a
+  metadata-only `Debug`.
+- **Suffix reservation for the NUL-fenced family:** `cstr::clamp_str_until_nul_for_suffix`
+  and `cstr::clamp_utf8_until_nul_for_suffix` reserve `suffix_bytes` only when
+  the byte cap truncated the prefix; a prefix that an interior `\0` stopped is
+  the complete NUL-fenced string and is returned unchanged (so
+  `clamp_str_until_nul_for_suffix("abcdef\0gh", 8, 3)` keeps `"abcdef"` where a
+  `was_truncated` trigger would cut it to `"abcde"`). Whenever the byte cap
+  truncated the result and `suffix_bytes <= max_bytes`,
+  `text().len() + suffix_bytes <= max_bytes`.
+  `cstr::write_cstr_prefix_for_suffix(dst, input, suffix)` writes prefix,
+  `suffix`, and `\0` in one call with the same capacity-only rule; the suffix is
+  applied only when it is non-empty and `suffix.len() <= dst.len() - 1`, and a
+  longer suffix leaves an empty prefix and is omitted, exactly as
+  `writer::BoundedWriter::finish` does. `CStrWriteResult` gains
+  `retained_prefix_bytes()` and `suffix_applied()`; `written_bytes()` includes
+  an applied suffix while `dropped_bytes()` and `was_truncated()` describe the
+  input alone (unchanged values without a suffix), and
+  `write_cstr_prefix_for_suffix(dst, input, "")` equals `write_cstr_prefix`.
+- **`stream_encode::BoundedCStrWriter<'buf, 'suf>` with a truncation suffix:**
+  `until_nul_with_suffix(buf, suffix)` and `nul_sanitized_with_suffix(buf,
+  suffix)` append `suffix` before the `\0` when payload capacity (never an
+  interior `\0` stop) truncated the formatted input and the suffix fits the
+  payload capacity. The suffix is not reserved up front: once output overflows,
+  the payload backs off to a mark of the last scalar (or U+FFFD) boundary
+  within `payload_capacity() - suffix.len()`, so a replacement is never split,
+  and `BoundedCStrResult::suffix_applied()` reports the outcome while
+  `written_bytes()` includes the suffix and `retained_raw_bytes()` /
+  `dropped_bytes()` do not. The plain constructors are the empty-suffix case and
+  stay byte-identical. `BoundedCStrResult::nul_terminated()` is now derived from
+  `bytes_with_nul()` (same value).
+
 ### Language bindings (`bindings/c/` and `bindings/python/`)
+
+- **`bindings/c/` NUL-fenced stop reason and truncation marker:** Adds
+  `StrfenceUntilNulPlan` (`retained_len`, `original_len`, `dropped_bytes`,
+  `was_truncated`, `stopped_at_nul`) filled by the new
+  `strfence_cstr_clamp_until_nul_plan` and
+  `strfence_cstr_clamp_until_nul_for_suffix`, `strfence_cstr_write_prefix_for_suffix`,
+  and `strfence_cstr_writer_init_with_suffix` (a new symbol beside
+  `strfence_cstr_writer_init` that borrows the suffix until `finish`, like
+  `strfence_bounded_writer_init`). `StrfenceCStrWriteResult` appends
+  `retained_prefix_bytes` and `suffix_applied`, and
+  `StrfenceBoundedCStrResult` appends `suffix_applied`; `written_bytes` includes
+  an applied suffix while the retained and dropped counts exclude it. The suffix
+  is validated like the input (strict UTF-8), must be NUL-free and disjoint from
+  `dst` (`STRFENCE_STATUS_INVALID_ARGUMENT`), and must be non-null even when
+  empty. `StrfenceClampResult` is unchanged.
+- **`bindings/python/` NUL-fenced stop reason and truncation marker:** Adds the
+  top-level `UntilNulPlan` result (`text`, `end`, `original_len`,
+  `was_truncated`, `dropped_bytes`, `stopped_at_nul`, `slice`),
+  `cstr.clamp_until_nul_plan(data, max_bytes)`,
+  `cstr.clamp_until_nul_for_suffix(data, max_bytes, suffix_bytes)`,
+  `cstr.write_cstr_prefix_for_suffix(dst, data, suffix="")`, and
+  `cstr.CStrWriter(capacity, nul_sanitized=False, suffix="")`. `CStrWriteResult`
+  gains `retained_prefix_bytes` and `suffix_applied`, with `end` now an alias of
+  `retained_prefix_bytes` (so `end`, `dropped_bytes`, and `was_truncated` exclude
+  an applied suffix exactly like the Rust accessors while `written_bytes` and
+  `slice(dst)` include it; no value changes without a suffix), and
+  `BoundedCStrResult` gains `suffix_applied`. A suffix containing NUL raises
+  `ValueError`. The `.pyi` stub covers every new name and the stub-parity test
+  checks `UntilNulPlan`.
 
 - **`bindings/c/` whole-buffer validation contract and `*_trusted` variants:**
   The header's General contracts now state that every `(input, input_len)`

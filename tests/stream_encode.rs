@@ -3,7 +3,7 @@ use core::fmt::{self, Write as _};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use strfence::cstr::{write_cstr_prefix, write_nul_sanitized};
+use strfence::cstr::{write_cstr_prefix, write_cstr_prefix_for_suffix, write_nul_sanitized};
 use strfence::json::write_json_escaped_into;
 use strfence::stream_encode::{
     BoundedCStrResult, BoundedCStrWriter, BoundedJsonWriter, BoundedUrlWriter, BoundedXmlWriter,
@@ -26,7 +26,7 @@ const fn inspect_encoded_result_const(
 
 const fn inspect_cstr_result_const(
     r: &BoundedCStrResult<'_>,
-) -> (usize, usize, usize, usize, usize, bool, bool, bool) {
+) -> (usize, usize, usize, usize, usize, bool, bool, bool, bool) {
     (
         r.written_bytes(),
         r.bytes_with_nul().len(),
@@ -36,6 +36,7 @@ const fn inspect_cstr_result_const(
         r.was_truncated(),
         r.nul_terminated(),
         r.had_nul(),
+        r.suffix_applied(),
     )
 }
 
@@ -72,7 +73,7 @@ const fn inspect_xml_writer_const(w: &BoundedXmlWriter<'_>) -> (usize, usize, us
 }
 
 const fn inspect_cstr_writer_const(
-    w: &BoundedCStrWriter<'_>,
+    w: &BoundedCStrWriter<'_, '_>,
 ) -> (usize, usize, usize, usize, usize, bool, bool) {
     (
         w.capacity(),
@@ -468,6 +469,314 @@ fn cstr_nul_sanitized_writer_matches_write_nul_sanitized_across_all_splits_and_c
             }
         }
     }
+}
+
+#[test]
+fn cstr_suffix_writer_matches_write_cstr_prefix_for_suffix_across_all_splits_and_caps() {
+    let samples = [
+        "",
+        "\0",
+        "\0\0",
+        "a",
+        "abc",
+        "a\0b",
+        "abcd\0ef",
+        "abcde\0f",
+        "café\0tail",
+        "caf\0é",
+        "a🦀\0z",
+        "🦀\0\0x",
+        "aé€🦀",
+        "abcdefghij",
+        "a🦀b",
+        "caf\u{e9}",
+        "abcdef\0gh",
+    ];
+
+    for sample in samples {
+        let bounds = char_boundaries(sample);
+        for suffix in ["", ".", "..", "...", "....", ".....", "\u{2026}"] {
+            for cap in 0..=32 {
+                let mut oracle_buf = vec![0xCC_u8; cap];
+                let oracle = write_cstr_prefix_for_suffix(&mut oracle_buf, sample, suffix);
+
+                let check_chunks = |chunks: &[&str]| {
+                    let mut buf = vec![0xAA_u8; cap];
+                    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, suffix);
+                    assert_eq!(w.capacity(), cap);
+                    assert_eq!(w.payload_capacity(), cap.saturating_sub(1));
+                    for &chunk in chunks {
+                        w.write_str(chunk).unwrap();
+                    }
+                    // Before `finish` the payload holds the retained prefix alone.
+                    assert_eq!(w.written_bytes(), oracle.retained_prefix_bytes());
+                    assert_eq!(w.retained_raw_bytes(), oracle.retained_prefix_bytes());
+                    assert_eq!(w.original_len(), oracle.original_len());
+                    assert_eq!(w.was_truncated(), oracle.was_truncated());
+                    assert_eq!(w.had_nul(), oracle.truncated_at_nul());
+
+                    let res = w.finish();
+                    assert_eq!(
+                        res.text().as_bytes(),
+                        &oracle_buf[..oracle.written_bytes()],
+                        "until_nul_with_suffix mismatch sample={sample:?} cap={cap} suffix={suffix:?} chunks={chunks:?}"
+                    );
+                    assert_eq!(res.written_bytes(), oracle.written_bytes());
+                    assert_eq!(res.retained_raw_bytes(), oracle.retained_prefix_bytes());
+                    assert_eq!(res.original_len(), oracle.original_len());
+                    assert_eq!(res.was_truncated(), oracle.was_truncated());
+                    assert_eq!(res.dropped_bytes(), oracle.dropped_bytes());
+                    assert_eq!(res.nul_terminated(), oracle.nul_terminated());
+                    assert_eq!(res.had_nul(), oracle.truncated_at_nul());
+                    assert_eq!(res.suffix_applied(), oracle.suffix_applied());
+                    if cap == 0 {
+                        assert!(!res.nul_terminated());
+                        assert_eq!(res.bytes_with_nul(), &[]);
+                    } else {
+                        assert!(res.nul_terminated());
+                        assert_eq!(res.bytes_with_nul(), &oracle_buf[..=oracle.written_bytes()]);
+                        let cstr = CStr::from_bytes_with_nul(res.bytes_with_nul())
+                            .expect("valid CStr with single trailing NUL");
+                        assert_eq!(cstr.to_str().unwrap(), res.text());
+                        // Without a suffix the overflow step writes nothing past the
+                        // retained prefix; with one, payload written before the reservation
+                        // may remain past the `\0`, as with `BoundedWriter`.
+                        if suffix.is_empty() {
+                            let after_nul = res.written_bytes() + 1;
+                            for &tail in &buf[after_nul..] {
+                                assert_eq!(tail, 0xAA);
+                            }
+                        }
+                    }
+                };
+
+                check_chunks(&[sample]);
+
+                let mut scalar_chunks = Vec::new();
+                scalar_chunks.push("");
+                for pair in bounds.windows(2) {
+                    scalar_chunks.push(&sample[pair[0]..pair[1]]);
+                    scalar_chunks.push("");
+                }
+                check_chunks(&scalar_chunks);
+
+                for &split in &bounds {
+                    check_chunks(&[&sample[..split], &sample[split..]]);
+                }
+
+                // An empty suffix behaves exactly like the plain constructor.
+                if suffix.is_empty() {
+                    let mut plain_buf = vec![0xBB_u8; cap];
+                    let mut plain = BoundedCStrWriter::until_nul(&mut plain_buf);
+                    plain.write_str(sample).unwrap();
+                    let plain_res = plain.finish();
+                    let mut buf = vec![0xBB_u8; cap];
+                    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "");
+                    w.write_str(sample).unwrap();
+                    assert_eq!(w.written_bytes(), plain_res.written_bytes());
+                    let res = w.finish();
+                    assert_eq!(res, plain_res);
+                    assert_eq!(hash_of(&res), hash_of(&plain_res));
+                    assert_eq!(buf, plain_buf);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cstr_suffix_writers_apply_the_suffix_only_for_capacity_truncation() {
+    // "ab\0cd" into dst_len 8 with "...": an interior `\0` stopped the prefix, so the
+    // complete NUL-fenced string is kept and no suffix is reserved.
+    let mut buf = [0xAA_u8; 8];
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "...");
+    w.write_str("ab\0cd").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"ab\0");
+    assert_eq!(r.text(), "ab");
+    assert!(r.had_nul() && r.was_truncated() && r.nul_terminated());
+    assert!(!r.suffix_applied());
+    assert_eq!(
+        (
+            r.written_bytes(),
+            r.retained_raw_bytes(),
+            r.original_len(),
+            r.dropped_bytes()
+        ),
+        (2, 2, 5, 3)
+    );
+
+    // "abcdef\0gh" into dst_len 5 with "...": the payload cap stopped the prefix before
+    // the `\0` was reached, so the suffix is applied.
+    let mut buf = [0xAA_u8; 5];
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "...");
+    w.write_str("abcdef\0gh").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"a...\0");
+    assert_eq!(r.text(), "a...");
+    assert!(r.suffix_applied() && r.was_truncated() && r.nul_terminated());
+    assert!(!r.had_nul());
+    assert_eq!(
+        (
+            r.written_bytes(),
+            r.retained_raw_bytes(),
+            r.original_len(),
+            r.dropped_bytes()
+        ),
+        (4, 1, 9, 8)
+    );
+
+    // "a🦀b" into dst_len 5 with "...": the 4-byte scalar cannot fit and is never split.
+    let mut buf = [0xAA_u8; 5];
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "...");
+    w.write_str("a🦀b").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"a...\0");
+    assert!(r.suffix_applied());
+    assert_eq!(
+        (r.retained_raw_bytes(), r.original_len(), r.dropped_bytes()),
+        (1, 6, 5)
+    );
+
+    // "café" into dst_len 6: everything fits, so the output is unchanged with no suffix.
+    let mut buf = [0xAA_u8; 6];
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "...");
+    w.write_str("café").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"caf\xC3\xA9\0");
+    assert!(!r.suffix_applied() && !r.was_truncated());
+    assert_eq!(r.dropped_bytes(), 0);
+
+    // The 5-byte suffix cannot fit the 4-byte payload capacity: empty prefix, no suffix.
+    // Bytes past the `\0` are unspecified once the reservation has backed the prefix off.
+    let mut buf = [0xAA_u8; 5];
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, ".....");
+    w.write_str("abcdef").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"\0");
+    assert_eq!(r.text(), "");
+    assert!(!r.suffix_applied() && r.was_truncated() && r.nul_terminated());
+    assert_eq!(
+        (r.written_bytes(), r.retained_raw_bytes(), r.dropped_bytes()),
+        (0, 0, 6)
+    );
+    assert_eq!(buf[0], 0);
+    // A 4-byte suffix fills the 4-byte payload capacity: empty prefix, suffix applied.
+    let mut buf = [0xAA_u8; 5];
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "....");
+    w.write_str("abcdef").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"....\0");
+    assert!(r.suffix_applied());
+    assert_eq!(
+        (r.written_bytes(), r.retained_raw_bytes(), r.dropped_bytes()),
+        (4, 0, 6)
+    );
+
+    // Capacity 1 writes only the NUL; capacity 0 writes nothing at all.
+    let mut one = [0xAA_u8; 1];
+    let r = BoundedCStrWriter::until_nul_with_suffix(&mut one, "...").finish();
+    assert!(r.nul_terminated() && !r.suffix_applied() && !r.was_truncated());
+    assert_eq!(one, [0]);
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut [], "...");
+    w.write_str("x").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"");
+    assert!(!r.nul_terminated() && !r.suffix_applied() && r.was_truncated());
+
+    // The suffix is reserved only once output overflows: text that fit before the
+    // overflow is backed off to the reserved boundary, not dropped from the start.
+    let mut buf = [0xAA_u8; 8];
+    let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "...");
+    w.write_str("abcde").unwrap();
+    assert_eq!(w.written_bytes(), 5);
+    assert!(!w.was_truncated());
+    w.write_str("fg").unwrap();
+    assert_eq!(w.written_bytes(), 7);
+    assert!(!w.was_truncated());
+    w.write_str("h").unwrap();
+    assert!(w.was_truncated());
+    assert_eq!((w.written_bytes(), w.retained_raw_bytes()), (4, 4));
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"abcd...\0");
+    // `written_bytes` includes the suffix; the raw counts describe the "abcd" prefix.
+    assert_eq!(
+        (r.written_bytes(), r.retained_raw_bytes(), r.original_len()),
+        (7, 4, 8)
+    );
+    assert_eq!(r.dropped_bytes(), 4);
+}
+
+#[test]
+fn cstr_nul_sanitized_with_suffix_keeps_replacements_atomic() {
+    // nul_sanitized_with_suffix never splits a U+FFFD when backing off: the second
+    // replacement (3 bytes) does not fit the reserved boundary, so the prefix keeps
+    // only 'a' + U+FFFD (4 of the 4 reserved bytes) before "...".
+    let mut buf = [0xAA_u8; 8];
+    let mut w = BoundedCStrWriter::nul_sanitized_with_suffix(&mut buf, "...");
+    w.write_str("a\0\0b").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"a\xEF\xBF\xBD...\0");
+    assert_eq!(r.text(), "a\u{FFFD}...");
+    assert!(r.suffix_applied() && r.had_nul() && r.was_truncated() && r.nul_terminated());
+    assert_eq!(
+        (
+            r.written_bytes(),
+            r.retained_raw_bytes(),
+            r.original_len(),
+            r.dropped_bytes()
+        ),
+        (7, 2, 4, 2)
+    );
+
+    // Without overflow the sanitized suffix writer changes nothing.
+    let mut buf = [0xAA_u8; 6];
+    let mut w = BoundedCStrWriter::nul_sanitized_with_suffix(&mut buf, "...");
+    w.write_str("a\0").unwrap();
+    let r = w.finish();
+    assert_eq!(r.bytes_with_nul(), b"a\xEF\xBF\xBD\0");
+    assert!(r.had_nul() && !r.suffix_applied() && !r.was_truncated());
+    assert_eq!(r.dropped_bytes(), 0);
+}
+
+#[test]
+fn cstr_suffix_writers_match_the_plain_constructors_without_a_suffix() {
+    // Empty-suffix constructors are byte-identical to the plain ones for both policies.
+    let mut plain_buf = [0xBB_u8; 6];
+    let mut plain = BoundedCStrWriter::nul_sanitized(&mut plain_buf);
+    plain.write_str("a\0b").unwrap();
+    let plain = plain.finish();
+    let mut buf = [0xBB_u8; 6];
+    let mut suffixed_writer = BoundedCStrWriter::nul_sanitized_with_suffix(&mut buf, "");
+    suffixed_writer.write_str("a\0b").unwrap();
+    let suffixed = suffixed_writer.finish();
+    assert_eq!(suffixed, plain);
+    assert_eq!(hash_of(&suffixed), hash_of(&plain));
+    assert_eq!(suffixed.bytes_with_nul(), b"a\xEF\xBF\xBDb\0");
+    assert!(!suffixed.suffix_applied());
+    assert_eq!(buf, plain_buf);
+
+    // `suffix_applied` is a const accessor and takes part in equality; fragmenting the
+    // input does not change the result.
+    let mut b1 = [0_u8; 6];
+    let mut w1 = BoundedCStrWriter::until_nul_with_suffix(&mut b1, "..");
+    w1.write_str("abcdef").unwrap();
+    let r1 = w1.finish();
+    let mut b2 = [0_u8; 6];
+    let mut w2 = BoundedCStrWriter::until_nul_with_suffix(&mut b2, "..");
+    w2.write_str("ab").unwrap();
+    w2.write_str("cdef").unwrap();
+    let r2 = w2.finish();
+    assert_eq!(r1, r1.clone());
+    assert_eq!(r1, r2);
+    assert_eq!(hash_of(&r1), hash_of(&r2));
+    assert_eq!(
+        inspect_cstr_result_const(&r1),
+        (5, 6, 3, 6, 3, true, true, false, true)
+    );
+    assert_eq!(format!("{r1}"), "abc..");
+    assert_eq!(<BoundedCStrResult<'_> as AsRef<str>>::as_ref(&r1), "abc..");
+    assert_eq!(b1, b2);
 }
 
 #[test]
@@ -1117,7 +1426,7 @@ fn trait_impls_const_accessors_and_equality_semantics() {
     assert_eq!(format!("{cr1}"), "a\u{FFFD}b");
     assert_eq!(
         inspect_cstr_result_const(&cr1),
-        (5, 6, 3, 3, 0, false, true, true)
+        (5, 6, 3, 3, 0, false, true, true, false)
     );
 
     // Empty buffer vs 1-byte buffer CStr results are not equal (nul_terminated differs).
@@ -1181,6 +1490,15 @@ fn debug_formatting_redacts_buffer_contents_on_all_writers_and_results() {
     let c2r = c2w.finish();
     let cstr2_res_dbg = format!("{c2r:?}");
 
+    // BoundedCStrWriter::until_nul_with_suffix + BoundedCStrResult (the suffix is secret too)
+    let secret_suffix = "SUFFIX_SECRET_7654321";
+    let mut c3buf = [0_u8; 64];
+    let mut c3w = BoundedCStrWriter::until_nul_with_suffix(&mut c3buf, secret_suffix);
+    c3w.write_str(payload).unwrap();
+    let cstr3_writer_after = format!("{c3w:?}");
+    let c3r = c3w.finish();
+    let cstr3_res_dbg = format!("{c3r:?}");
+
     for output in [
         &json_writer_init,
         &json_writer_after,
@@ -1199,6 +1517,8 @@ fn debug_formatting_redacts_buffer_contents_on_all_writers_and_results() {
         &cstr1_res_pretty,
         &cstr2_writer_after,
         &cstr2_res_dbg,
+        &cstr3_writer_after,
+        &cstr3_res_dbg,
     ] {
         assert!(!output.contains("alpha_payload"), "leaked in: {output}");
         assert!(!output.contains("alpha"), "leaked in: {output}");
@@ -1206,6 +1526,7 @@ fn debug_formatting_redacts_buffer_contents_on_all_writers_and_results() {
         assert!(!output.contains("tail_marker"), "leaked in: {output}");
         assert!(!output.contains("&amp;"), "leaked in: {output}");
         assert!(!output.contains("%22"), "leaked in: {output}");
+        assert!(!output.contains("SUFFIX_SECRET"), "leaked in: {output}");
         assert!(output.contains(".."), "missing non-exhaustive in: {output}");
     }
 
@@ -1233,4 +1554,8 @@ fn debug_formatting_redacts_buffer_contents_on_all_writers_and_results() {
     assert!(cstr2_res_dbg.contains("BoundedCStrResult"));
     assert!(cstr2_res_dbg.contains("was_truncated: false"));
     assert!(cstr2_res_dbg.contains("had_nul: true"));
+
+    assert!(cstr3_writer_after.contains("BoundedCStrWriter"));
+    assert!(cstr3_writer_after.contains("suffix_len: 21"));
+    assert!(cstr3_res_dbg.contains("suffix_applied: false"));
 }

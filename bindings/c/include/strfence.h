@@ -303,7 +303,8 @@ typedef struct StrfenceXmlWriteResult {
     bool was_truncated;
 } StrfenceXmlWriteResult;
 
-/** Result of writing a NUL-terminated UTF-8 prefix via `strfence_cstr_write_prefix`. */
+/** Result of writing a NUL-terminated UTF-8 prefix via `strfence_cstr_write_prefix` or
+ * `strfence_cstr_write_prefix_for_suffix`. */
 typedef struct StrfenceCStrWriteResult {
     size_t written_bytes;
     size_t original_len;
@@ -311,6 +312,12 @@ typedef struct StrfenceCStrWriteResult {
     bool nul_terminated;
     bool truncated_at_nul;
     bool was_truncated;
+    /** Input bytes retained in the payload before any truncation suffix (`written_bytes`
+     * minus the suffix length). */
+    size_t retained_prefix_bytes;
+    /** True when a truncation suffix was appended after the retained prefix; it is never
+     * appended after a prefix that an interior `\0` stopped (`truncated_at_nul`). */
+    bool suffix_applied;
 } StrfenceCStrWriteResult;
 
 /** Plan describing a `\0`-to-U+FFFD sanitized prefix within a byte budget. */
@@ -322,6 +329,23 @@ typedef struct StrfenceNulSanitizedPlan {
     bool had_nul;
     bool was_truncated;
 } StrfenceNulSanitizedPlan;
+
+/** Plan describing the longest NUL-free UTF-8 prefix within a byte budget and why it ended,
+ * from `strfence_cstr_clamp_until_nul_plan` and `strfence_cstr_clamp_until_nul_for_suffix`. */
+typedef struct StrfenceUntilNulPlan {
+    /** Length of the retained NUL-free prefix (`input[0..retained_len]`). */
+    size_t retained_len;
+    /** Length of the whole `input` in bytes. */
+    size_t original_len;
+    /** `original_len - retained_len`. */
+    size_t dropped_bytes;
+    /** True when `retained_len < original_len`, whichever of a `\0` or the byte cap ended the prefix. */
+    bool was_truncated;
+    /** True when an interior `\0` ended the prefix: `input[retained_len]` is `\0`, including a
+     * `\0` sitting exactly at `max_bytes`. False when the byte cap or the end of the input
+     * ended it. Append a truncation marker only when `was_truncated && !stopped_at_nul`. */
+    bool stopped_at_nul;
+} StrfenceUntilNulPlan;
 
 /** Result of writing `\0`-to-U+FFFD sanitized text into a caller buffer. */
 typedef struct StrfenceNulSanitizedWriteResult {
@@ -369,6 +393,11 @@ typedef struct StrfenceBoundedCStrResult {
     bool was_truncated;
     bool nul_terminated;
     bool had_nul;
+    /** True when a truncation suffix was appended before the `\0`: payload capacity (never an
+     * interior `\0`) truncated the formatted input and the suffix fits the payload capacity.
+     * `written_bytes` includes the suffix; `retained_raw_bytes`, `dropped_bytes`, and
+     * `was_truncated` describe the formatted input alone. */
+    bool suffix_applied;
 } StrfenceBoundedCStrResult;
 
 /** In-place bounded RFC 8259 JSON-escaping writer (caller storage, caller buffer). */
@@ -1148,6 +1177,37 @@ StrfenceStatus strfence_cstr_clamp_until_nul(
 );
 
 /**
+ * Like `strfence_cstr_clamp_until_nul`, but reports why the prefix ended through
+ * `out_result->stopped_at_nul`: true when `input[retained_len]` is a `\0` (including one
+ * exactly at `max_bytes`), false when the byte cap or the end of the input ended it. The
+ * same whole-buffer Validation contract applies.
+ */
+StrfenceStatus strfence_cstr_clamp_until_nul_plan(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceUntilNulPlan *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Like `strfence_cstr_clamp_until_nul_plan`, but reserves `suffix_bytes` of the budget only
+ * when the byte cap truncated the prefix: `retained_len + suffix_bytes <= max_bytes` then
+ * (when `suffix_bytes <= max_bytes`). A prefix that an interior `\0` stopped
+ * (`stopped_at_nul`) is the complete NUL-fenced string and is returned unchanged, so append
+ * a marker only when `was_truncated && !stopped_at_nul`. The same whole-buffer Validation
+ * contract applies.
+ */
+StrfenceStatus strfence_cstr_clamp_until_nul_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    size_t suffix_bytes,
+    StrfenceUntilNulPlan *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
  * Trusted form of `strfence_cstr_clamp_until_nul`: the first `\0` within the first
  * `max_bytes` bytes, otherwise `min(max_bytes, input_len)` floored to a scalar
  * boundary, without validating. `input` MUST be valid UTF-8 for a meaningful
@@ -1173,6 +1233,29 @@ StrfenceStatus strfence_cstr_write_prefix(
     size_t dst_len,
     const uint8_t *input,
     size_t input_len,
+    StrfenceCStrWriteResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Like `strfence_cstr_write_prefix`, but appends `suffix` (strict UTF-8, validated like
+ * `input`) before the `\0` when the payload cap `dst_len - 1`, never an interior `\0`,
+ * truncated the prefix, and only when `suffix_len > 0 && suffix_len <= dst_len - 1`. A
+ * longer suffix leaves an empty prefix and is omitted; a `\0` stop keeps the whole
+ * NUL-fenced prefix with no suffix. `suffix` is copied verbatim, must not overlap `dst`
+ * (STRFENCE_STATUS_INVALID_ARGUMENT), and must not contain a `\0` byte
+ * (STRFENCE_STATUS_INVALID_ARGUMENT), since a C string cannot carry one. `written_bytes`
+ * includes the suffix while `retained_prefix_bytes`, `dropped_bytes`, and `was_truncated`
+ * describe the input alone. Pass any valid non-null pointer with `suffix_len == 0` for no
+ * suffix (identical to `strfence_cstr_write_prefix`).
+ */
+StrfenceStatus strfence_cstr_write_prefix_for_suffix(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    const uint8_t *suffix,
+    size_t suffix_len,
     StrfenceCStrWriteResult *out_result,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
@@ -1293,7 +1376,31 @@ StrfenceStatus strfence_cstr_writer_init(
     size_t dst_len,
     bool nul_sanitized
 );
+/**
+ * Like `strfence_cstr_writer_init`, but appends the optional truncation `suffix` before the
+ * `\0` that `strfence_cstr_writer_finish` writes, when payload capacity (`dst_len - 1`),
+ * never an interior `\0` in the `nul_sanitized = false` policy, truncated the formatted
+ * input and `suffix_len <= dst_len - 1`. The suffix is not reserved up front: once output
+ * overflows, the retained prefix backs off to make room for it (a longer suffix leaves an
+ * empty prefix and is omitted). Pass a valid non-null pointer such as `(const uint8_t *)""`
+ * with `suffix_len == 0` for no suffix. `suffix` must be strict UTF-8
+ * (STRFENCE_STATUS_INVALID_UTF8 otherwise), must not contain a `\0` byte
+ * (STRFENCE_STATUS_INVALID_ARGUMENT, since a C string cannot carry one), must not overlap
+ * `dst` (STRFENCE_STATUS_INVALID_ARGUMENT), and must outlive the writer until
+ * `strfence_cstr_writer_finish`.
+ */
+StrfenceStatus strfence_cstr_writer_init_with_suffix(
+    StrfenceCStrWriter *writer,
+    uint8_t *dst,
+    size_t dst_len,
+    bool nul_sanitized,
+    const uint8_t *suffix,
+    size_t suffix_len,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
 StrfenceStatus strfence_cstr_writer_capacity(const StrfenceCStrWriter *writer, size_t *out);
+/** Returns the payload capacity (`dst_len - 1`) of `writer`; a suffix passed to
+ * `strfence_cstr_writer_init_with_suffix` is carved out of it only once output overflows. */
 StrfenceStatus strfence_cstr_writer_payload_capacity(const StrfenceCStrWriter *writer, size_t *out);
 StrfenceStatus strfence_cstr_writer_written_bytes(const StrfenceCStrWriter *writer, size_t *out);
 StrfenceStatus strfence_cstr_writer_retained_raw_bytes(const StrfenceCStrWriter *writer, size_t *out);
@@ -1306,7 +1413,9 @@ StrfenceStatus strfence_cstr_writer_write(
     size_t input_len,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
 );
-/** Writes the trailing `\0` when `dst_len > 0`; `written_bytes` excludes it. */
+/** Writes the truncation suffix when payload capacity truncated the input, then the trailing
+ * `\0` when `dst_len > 0`; `written_bytes` excludes the `\0` and includes an applied suffix,
+ * which `retained_raw_bytes` and `dropped_bytes` do not. */
 StrfenceStatus strfence_cstr_writer_finish(StrfenceCStrWriter *writer, StrfenceBoundedCStrResult *out_result);
 
 size_t strfence_bounded_writer_sizeof(void);

@@ -77,8 +77,10 @@ demand much more:
   `preview::clamp_str_lines_for_suffix`, `preview::clamp_str_words_for_suffix`,
   `utf16::clamp_str_utf16_for_suffix`, `json::clamp_str_json_escaped_for_suffix`,
   `csv::clamp_str_csv_field_for_suffix`, `url::clamp_str_percent_encoded_for_suffix`,
-  `xml::clamp_str_xml_escaped_for_suffix`) reserve marker room only when
-  truncation actually occurs.
+  `xml::clamp_str_xml_escaped_for_suffix`, `cstr::clamp_str_until_nul_for_suffix`,
+  `cstr::clamp_str_nul_sanitized_for_suffix`) reserve marker room only when
+  truncation actually occurs (and, for `cstr`, only when the byte cap rather than
+  an interior `\0` ended the prefix).
 - **Zero-allocation bounded and streaming encoded `core::fmt::Write`:**
   `writer::BoundedWriter` formats raw UTF-8 via `write!` / `writeln!` /
   `format_args!` directly into a caller-owned `&mut [u8]` on Unicode scalar
@@ -86,8 +88,9 @@ demand much more:
   `stream_encode` formats directly into `&mut [u8]` **already encoded** for
   JSON (`BoundedJsonWriter`), URL percent-encoding (`BoundedUrlWriter`),
   XML/HTML (`BoundedXmlWriter`), or NUL-terminated C-FFI (`BoundedCStrWriter`
-  with `until_nul` and `nul_sanitized` policies) without ever splitting a
-  Unicode scalar, escape sequence, entity, or trailing `\0`.
+  with `until_nul` and `nul_sanitized` policies, or `until_nul_with_suffix` and
+  `nul_sanitized_with_suffix` to append `"..."` before the `\0`) without ever
+  splitting a Unicode scalar, escape sequence, entity, or trailing `\0`.
 - **Display hygiene and metadata-only `Debug`:** `hygiene` inspects untrusted
   text for Trojan Source bidirectional controls (`CVE-2021-42574`), terminal
   escapes, `U+2028`/`U+2029` separators, and bare-`\r` overwrite spoofing.
@@ -121,12 +124,12 @@ sequence, or a letter with combining marks can span chunks.
 | Line- & word-boundary previews (LF/CRLF, Unicode ws) | `preview::clamp_str_lines`, `preview::clamp_str_max_lines`, `preview::clamp_str_words` |
 | UTF-16 code-unit limits (LSP, JS, JVM, Win32, SQL) | `utf16::utf16_len`, `utf16::clamp_str_utf16`, `utf16::clamp_utf8_utf16_for_suffix` |
 | Bounded `core::fmt::Write` into a stack buffer | `writer::BoundedWriter::new`, `writer::BoundedWriter::with_suffix` |
-| Streaming encoded `core::fmt::Write` (JSON/URL/XML/C-FFI) | `stream_encode::BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter` |
+| Streaming encoded `core::fmt::Write` (JSON/URL/XML/C-FFI) | `stream_encode::BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter` (`until_nul_with_suffix` / `nul_sanitized_with_suffix` for a `"..."` marker) |
 | RFC 8259 JSON-escaped byte cap | `json::clamp_str_json_escaped`, `json::write_json_escaped_into` |
 | RFC 4180 CSV field byte cap & quoting | `csv::clamp_str_csv_field`, `csv::write_csv_field_into` |
 | RFC 3986 percent-encoded byte cap | `url::clamp_str_percent_encoded`, `url::write_percent_encoded_into` |
 | XML/HTML-escaped byte cap | `xml::clamp_str_xml_escaped`, `xml::write_xml_escaped_into` |
-| C-FFI fixed buffer (`\0`-fenced or `\0` -> `U+FFFD`) | `cstr::write_cstr_prefix`, `cstr::write_nul_sanitized` |
+| C-FFI fixed buffer (`\0`-fenced or `\0` -> `U+FFFD`) | `cstr::write_cstr_prefix`, `cstr::write_cstr_prefix_for_suffix`, `cstr::clamp_str_until_nul_plan` (reports `stopped_at_nul`), `cstr::write_nul_sanitized` |
 | Detect bidi, ANSI escape, or bare-`\r` spoofing | `hygiene::contains_bidi_control`, `hygiene::contains_unsafe_display_control`, `hygiene::contains_bare_cr` |
 | `std::io::Write` / `Read` adapters (`features = ["std"]`) | `stream::ChunkWriter`, `stream::clamp_reader`, `stream::read_utf8_stream` |
 
@@ -191,6 +194,17 @@ assert_eq!(xml_cut.escaped_len(), 1);
 let mut cbuf = [0_u8; 5];
 let written = cstr::write_cstr_prefix(&mut cbuf, "café");
 assert_eq!(&cbuf[..=written.written_bytes()], b"caf\0");
+
+// The same buffer with a "..." marker: the payload cap backs off to "c" so the
+// marker fits, and the counts separate input ("c") from marker.
+let mut cbuf = [0_u8; 5];
+let written = cstr::write_cstr_prefix_for_suffix(&mut cbuf, "café", "...");
+assert_eq!(&cbuf[..=written.written_bytes()], b"c...\0");
+assert_eq!(written.retained_prefix_bytes(), 1);
+assert!(written.suffix_applied());
+// A prefix that an interior '\0' stopped is the whole C string and never gains one.
+let plan = cstr::clamp_str_until_nul_plan("ab\0c", 16);
+assert!(plan.stopped_at_nul());
 
 // Core operations preserve control bytes verbatim; opt into hygiene before display.
 assert!(hygiene::contains_bidi_control("ok\u{202e}spoof"));

@@ -108,7 +108,7 @@ strfence_json_writer_finish(json, &json_result);
 | `StrfenceStreamClamper` | `STRFENCE_STREAM_CLAMPER_STORAGE` | `strfence_stream_clamper_init(storage, prefix_buf, len)` (borrows the buffer) or `strfence_stream_clamper_init_alloc(storage, max_bytes)` | `strfence_stream_clamper_deinit` |
 | `StrfenceStreamChunker` | `STRFENCE_STREAM_CHUNKER_STORAGE` | `strfence_stream_chunker_init(storage, chunk_buf, len, out_error)` or `strfence_stream_chunker_init_alloc(storage, max_bytes, out_status, out_error)` | `strfence_stream_chunker_deinit` |
 | `StrfenceJsonWriter`, `StrfenceUrlWriter`, `StrfenceXmlWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_<kind>_writer_init(writer, dst, dst_len)` | none needed |
-| `StrfenceCStrWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_cstr_writer_init(writer, dst, dst_len, nul_sanitized)` | none needed |
+| `StrfenceCStrWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_cstr_writer_init(writer, dst, dst_len, nul_sanitized)` or `strfence_cstr_writer_init_with_suffix(writer, dst, dst_len, nul_sanitized, suffix, suffix_len, out_error)` (borrows the suffix until `finish`) | none needed |
 | `StrfenceBoundedWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_bounded_writer_init(writer, dst, dst_len, suffix, suffix_len, out_error)` | none needed |
 
 The `STRFENCE_*_SIZE` / `STRFENCE_*_ALIGN` constants are lower bounds that
@@ -159,6 +159,21 @@ was initialized — never pass such handles to `*_free`.
 - **Unwind & privacy safety:** All FFI entrypoints catch unexpected Rust panics
   at the `extern "C"` boundary (`STRFENCE_STATUS_INTERNAL_ERROR`) and never
   include input payload bytes in diagnostics or status strings.
+- **NUL-fenced buffers with a truncation marker:** `strfence_cstr_clamp_until_nul_plan`
+  and `strfence_cstr_clamp_until_nul_for_suffix` fill a `StrfenceUntilNulPlan`
+  whose `stopped_at_nul` says whether an interior `\0` (including one exactly at
+  `max_bytes`) or the byte cap ended the prefix, so a caller can tell "the string
+  was NUL-terminated" from "it was cut". `strfence_cstr_write_prefix_for_suffix`
+  and `strfence_cstr_writer_init_with_suffix` append `suffix` before the `\0`
+  only when the payload cap (`dst_len - 1`), never a `\0` stop, truncated the
+  input and `suffix_len <= dst_len - 1`; a longer suffix leaves an empty prefix
+  and is omitted, and the suffix room is reserved only once output overflows.
+  `suffix` must be strict UTF-8 (`STRFENCE_STATUS_INVALID_UTF8`), NUL-free and
+  disjoint from `dst` (`STRFENCE_STATUS_INVALID_ARGUMENT`). In the results,
+  `written_bytes` includes an applied suffix while `retained_prefix_bytes`
+  (`StrfenceCStrWriteResult`), `retained_raw_bytes` (`StrfenceBoundedCStrResult`),
+  `dropped_bytes`, and `was_truncated` describe the input alone, matching the
+  Rust accessors.
 - **Status and version diagnostics:** `strfence_status_name` takes a plain
   `uint32_t` and returns `"UNKNOWN"` for codes outside `StrfenceStatus`
   instead of undefined behaviour, and `STRFENCE_VERSION_MAJOR`/`_MINOR`/`_PATCH`

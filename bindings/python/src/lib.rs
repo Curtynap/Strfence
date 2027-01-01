@@ -21,7 +21,7 @@ use input::{run_clamp, run_inspect, run_write_into};
 use results::{
     CStrWriteResult, ClampResult, CsvClampResult, CsvWriteResult, EscapedClampResult,
     EscapedWriteResult, NulSanitizedClampResult, NulSanitizedWriteResult, RetainedText,
-    UrlClampResult, UrlWriteResult, Utf16ClampResult,
+    UntilNulPlan, UrlClampResult, UrlWriteResult, Utf16ClampResult,
 };
 use stream::{BytesChunkIterator, ChunkCore, ChunkIterator, ChunkOutput};
 use strfence::hygiene::{BIDI_CONTROLS, LINE_SEPARATOR_CONTROLS};
@@ -108,6 +108,20 @@ fn build_nul_sanitized_clamp_result(
         sanitized_len,
         had_nul,
         original_len,
+    }
+}
+
+fn build_until_nul_plan(
+    retained: RetainedText,
+    end: usize,
+    original_len: usize,
+    stopped_at_nul: bool,
+) -> UntilNulPlan {
+    UntilNulPlan {
+        retained,
+        end,
+        original_len,
+        stopped_at_nul,
     }
 }
 
@@ -820,6 +834,58 @@ mod cstr {
         )
     }
 
+    /// Plans the longest NUL-free UTF-8 prefix within `max_bytes` and reports whether an
+    /// interior `\\0` (`stopped_at_nul`) or the byte cap ended it.
+    #[pyfunction]
+    fn clamp_until_nul_plan(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<UntilNulPlan> {
+        run_clamp(
+            py,
+            data,
+            |s, _is_ascii| {
+                let res = strfence::cstr::clamp_str_until_nul_plan(s, max_bytes);
+                (res.text().len(), res.original_len(), res.stopped_at_nul())
+            },
+            |bytes| {
+                let res = strfence::cstr::clamp_utf8_until_nul_plan(bytes, max_bytes)?;
+                Ok((res.text().len(), res.original_len(), res.stopped_at_nul()))
+            },
+            build_until_nul_plan,
+        )
+    }
+
+    /// Plans a NUL-free UTF-8 prefix within `max_bytes`, reserving `suffix_bytes` only when
+    /// the byte cap (not an interior `\\0`) truncated the prefix.
+    #[pyfunction]
+    fn clamp_until_nul_for_suffix(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+        suffix_bytes: usize,
+    ) -> PyResult<UntilNulPlan> {
+        run_clamp(
+            py,
+            data,
+            |s, _is_ascii| {
+                let res =
+                    strfence::cstr::clamp_str_until_nul_for_suffix(s, max_bytes, suffix_bytes);
+                (res.text().len(), res.original_len(), res.stopped_at_nul())
+            },
+            |bytes| {
+                let res = strfence::cstr::clamp_utf8_until_nul_for_suffix(
+                    bytes,
+                    max_bytes,
+                    suffix_bytes,
+                )?;
+                Ok((res.text().len(), res.original_len(), res.stopped_at_nul()))
+            },
+            build_until_nul_plan,
+        )
+    }
+
     #[pyfunction]
     fn clamp_nul_sanitized(
         py: Python<'_>,
@@ -894,9 +960,38 @@ mod cstr {
             let res = strfence::cstr::write_cstr_prefix(dst_mut, s);
             CStrWriteResult {
                 written_bytes: res.written_bytes(),
+                retained_prefix_bytes: res.retained_prefix_bytes(),
                 original_len: orig_len,
                 nul_terminated: res.nul_terminated(),
                 truncated_at_nul: res.truncated_at_nul(),
+                suffix_applied: res.suffix_applied(),
+            }
+        })
+    }
+
+    /// Writes a NUL-free, scalar-clamped prefix of `data`, then `suffix` when the payload cap
+    /// (`len(dst) - 1`, never an interior `\\0`) truncated it, then a trailing `\\0`, into
+    /// `dst`. `suffix` must not contain `\\0`.
+    #[pyfunction]
+    #[pyo3(signature = (dst, data, suffix = ""))]
+    fn write_cstr_prefix_for_suffix(
+        py: Python<'_>,
+        dst: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
+        suffix: &str,
+    ) -> PyResult<CStrWriteResult> {
+        if suffix.as_bytes().contains(&0) {
+            return Err(PyValueError::new_err("suffix must not contain NUL"));
+        }
+        run_write_into(py, dst, data, |dst_mut, s, orig_len| {
+            let res = strfence::cstr::write_cstr_prefix_for_suffix(dst_mut, s, suffix);
+            CStrWriteResult {
+                written_bytes: res.written_bytes(),
+                retained_prefix_bytes: res.retained_prefix_bytes(),
+                original_len: orig_len,
+                nul_terminated: res.nul_terminated(),
+                truncated_at_nul: res.truncated_at_nul(),
+                suffix_applied: res.suffix_applied(),
             }
         })
     }
@@ -1223,6 +1318,14 @@ assert m.xml.clamp_xml('a&b', 5).text == 'a'
 assert m.cstr.clamp_until_nul('a\\x00b', 5).text == 'a'
 assert m.cstr.clamp_nul_sanitized('a\\x00b', 4).sanitized_len == 4
 assert m.cstr.clamp_nul_sanitized_for_suffix('a\\x00bc', 5, 1).end == 2
+plan = m.cstr.clamp_until_nul_plan('ab\\x00c', 10)
+assert plan.text == 'ab' and plan.stopped_at_nul and plan.was_truncated
+assert m.cstr.clamp_until_nul_plan('abcdef', 2).stopped_at_nul is False
+assert m.cstr.clamp_until_nul_plan('ab\\x00c', 2).stopped_at_nul is True
+assert m.cstr.clamp_until_nul_for_suffix('abcdefghij', 8, 3).text == 'abcde'
+assert m.cstr.clamp_until_nul_for_suffix('abcdef\\x00gh', 8, 3).text == 'abcdef'
+w = m.cstr.write_cstr_prefix_for_suffix(bytearray(5), 'abcdef', '...')
+assert (w.written_bytes, w.retained_prefix_bytes, w.end, w.dropped_bytes, w.suffix_applied) == (4, 1, 1, 5, True)
 assert m.hygiene.contains_bidi_control('x\\u202ey') is True
 
 sc = m.StreamChunker(4)
@@ -1332,6 +1435,20 @@ cw = m.cstr.CStrWriter(8)
 cw.write('ab\\x00cd')
 r = cw.finish()
 assert r.bytes_with_nul == b'ab\\x00' and r.had_nul
+assert r.suffix_applied is False
+
+cw = m.cstr.CStrWriter(5, suffix='...')
+assert cw.suffix == '...' and cw.payload_capacity == 4
+cw.write('abcdef\\x00gh')
+assert cw.written_bytes == 1
+r = cw.finish()
+assert r.bytes_with_nul == b'a...\\x00' and r.suffix_applied and r.retained_raw_bytes == 1
+assert r.end == 1 and r.dropped_bytes == 8 and not r.had_nul
+
+cw = m.cstr.CStrWriter(6, nul_sanitized=True, suffix='...')
+cw.write('a\\x00')
+r = cw.finish()
+assert r.bytes_with_nul == b'a\\xef\\xbf\\xbd\\x00' and not r.suffix_applied
 
 # io adapters.
 sink = io.BytesIO()

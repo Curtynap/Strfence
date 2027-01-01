@@ -20,9 +20,11 @@ use std::fmt::{self, Write as _};
 use std::str::Utf8Error;
 
 use strfence::cstr::{
-    clamp_str_nul_sanitized, clamp_str_nul_sanitized_for_suffix, clamp_str_until_nul,
-    clamp_utf8_nul_sanitized, clamp_utf8_nul_sanitized_for_suffix, clamp_utf8_until_nul,
-    write_cstr_prefix, write_nul_sanitized, write_nul_sanitized_fmt,
+    NulSanitizedWriteResult, UntilNulPlan, clamp_str_nul_sanitized,
+    clamp_str_nul_sanitized_for_suffix, clamp_str_until_nul, clamp_str_until_nul_for_suffix,
+    clamp_str_until_nul_plan, clamp_utf8_nul_sanitized, clamp_utf8_nul_sanitized_for_suffix,
+    clamp_utf8_until_nul, clamp_utf8_until_nul_for_suffix, clamp_utf8_until_nul_plan,
+    write_cstr_prefix, write_cstr_prefix_for_suffix, write_nul_sanitized, write_nul_sanitized_fmt,
 };
 use strfence::csv::{
     clamp_str_csv_field, clamp_str_csv_field_for_suffix, clamp_utf8_csv_field,
@@ -1045,65 +1047,251 @@ fn xml_clamping_and_writer_invariants() {
     }
 }
 
+/// Checks the unreserved [`UntilNulPlan`] of `sample` at `cap` against the
+/// `ClampResult` projections, the raw-byte planner, and the `write_cstr_prefix`
+/// stop-reason rule.
+fn verify_cstr_until_nul_plan<'a>(
+    sample: &'a str,
+    cap: usize,
+    prev_nul_len: &mut usize,
+) -> UntilNulPlan<'a> {
+    let plan = clamp_str_until_nul_plan(sample, cap);
+    let bplan = clamp_utf8_until_nul_plan(sample.as_bytes(), cap).expect("valid UTF-8");
+    let res = clamp_str_until_nul(sample, cap);
+    let bres = clamp_utf8_until_nul(sample.as_bytes(), cap).expect("valid UTF-8");
+    assert_eq!(plan, bplan);
+    assert_eq!(res, bres);
+    assert_eq!(res.text(), plan.text());
+    assert_eq!(res.original_len(), plan.original_len());
+    assert_eq!(res.was_truncated(), plan.was_truncated());
+    assert_eq!(res.dropped_bytes(), plan.dropped_bytes());
+    assert_borrowed_prefix(sample, res.text(), "clamp_str_until_nul");
+    assert!(res.text().len() <= cap);
+    assert!(!res.text().as_bytes().contains(&0));
+    assert!(res.text().len() >= *prev_nul_len);
+    *prev_nul_len = res.text().len();
+    assert_eq!(res.original_len(), sample.len());
+    assert_eq!(res.was_truncated(), res.text().len() < sample.len());
+    assert_eq!(res.dropped_bytes(), sample.len() - res.text().len());
+
+    // The stop reason is the `write_cstr_prefix` rule: the byte at the cut is `\0`.
+    assert_eq!(
+        plan.stopped_at_nul(),
+        sample.as_bytes().get(plan.text().len()) == Some(&0),
+        "stopped_at_nul must mirror input[text.len()] == 0 at cap={cap}"
+    );
+    assert_eq!(
+        plan.was_truncated(),
+        plan.text().len() < plan.original_len()
+    );
+    assert_eq!(plan.dropped_bytes(), sample.len() - plan.text().len());
+
+    if plan.was_truncated() && !plan.stopped_at_nul() {
+        let next_ch = sample[plan.text().len()..].chars().next().unwrap();
+        assert!(
+            plan.text().len() + next_ch.len_utf8() > cap,
+            "clamp_str_until_nul not tight when not stopped by NUL"
+        );
+    } else if !plan.was_truncated() {
+        assert_eq!(plan.text(), sample);
+    }
+    plan
+}
+
+/// Checks the suffix-reserving planners of `sample` at `cap` against the unreserved
+/// `plan`: room is carved out only after a capacity stop, never after a NUL stop.
+fn verify_cstr_until_nul_suffix_plans(
+    sample: &str,
+    cap: usize,
+    plan: &UntilNulPlan<'_>,
+    suffixes: &[usize],
+) {
+    for &suffix in suffixes {
+        let str_plan = clamp_str_until_nul_for_suffix(sample, cap, suffix);
+        let utf8_plan =
+            clamp_utf8_until_nul_for_suffix(sample.as_bytes(), cap, suffix).expect("valid UTF-8");
+        assert_eq!(str_plan, utf8_plan);
+        assert_borrowed_prefix(sample, str_plan.text(), "clamp_str_until_nul_for_suffix");
+        assert_eq!(str_plan.original_len(), sample.len());
+        assert_eq!(
+            str_plan.was_truncated(),
+            str_plan.text().len() < sample.len()
+        );
+        assert_eq!(
+            str_plan.dropped_bytes(),
+            sample.len() - str_plan.text().len()
+        );
+        assert!(
+            str_plan.text().len() <= plan.text().len(),
+            "reserving a suffix never lengthens the prefix"
+        );
+        // Reserving a suffix never changes the stop reason.
+        assert_eq!(str_plan.stopped_at_nul(), plan.stopped_at_nul());
+        if suffix == 0 || !plan.was_truncated() || plan.stopped_at_nul() {
+            // An untruncated or NUL-stopped prefix is the complete NUL-fenced string.
+            assert_eq!(
+                str_plan, *plan,
+                "suffix reservation must not touch a NUL-stopped prefix at cap={cap} suffix={suffix}"
+            );
+        } else {
+            // Capacity truncation: room for the suffix is carved out of the cap.
+            assert!(str_plan.was_truncated() && !str_plan.stopped_at_nul());
+            assert_eq!(
+                str_plan.text(),
+                clamp_str_until_nul_plan(sample, cap.saturating_sub(suffix)).text()
+            );
+            if suffix <= cap {
+                assert!(
+                    str_plan.text().len() + suffix <= cap,
+                    "suffix not reserved at cap={cap} suffix={suffix}"
+                );
+            } else {
+                assert_eq!(str_plan.text(), "");
+            }
+        }
+    }
+}
+
+/// Checks `write_cstr_prefix` against its plan and `write_cstr_prefix_for_suffix`
+/// against the suffix-reserving plan for a few marker strings.
+fn verify_cstr_until_nul_writes(sample: &str, cap: usize) {
+    let mut dst = vec![0xEE_u8; cap];
+    let w = write_cstr_prefix(&mut dst, sample);
+    if cap == 0 {
+        assert_eq!(w.written_bytes(), 0);
+        assert_eq!(w.retained_prefix_bytes(), 0);
+        assert!(!w.nul_terminated());
+        assert!(!w.truncated_at_nul());
+        assert!(!w.suffix_applied());
+        assert_eq!(w.original_len(), sample.len());
+    } else {
+        let expected = clamp_str_until_nul(sample, cap - 1);
+        let expected_plan = clamp_str_until_nul_plan(sample, cap - 1);
+        assert!(w.nul_terminated());
+        assert_eq!(w.written_bytes(), expected.text().len());
+        assert_eq!(dst[w.written_bytes()], 0);
+        assert_eq!(
+            std::str::from_utf8(&dst[..w.written_bytes()]).expect("valid UTF-8"),
+            expected.text()
+        );
+        assert!(!dst[..w.written_bytes()].contains(&0));
+        assert_eq!(
+            w.truncated_at_nul(),
+            sample.as_bytes().get(w.written_bytes()) == Some(&0)
+        );
+        assert_eq!(w.truncated_at_nul(), expected_plan.stopped_at_nul());
+        assert!(!w.suffix_applied());
+        assert_eq!(w.retained_prefix_bytes(), w.written_bytes());
+        assert_eq!(w.was_truncated(), expected.was_truncated());
+        assert_eq!(w.dropped_bytes(), expected.dropped_bytes());
+        assert!(dst[w.written_bytes() + 1..].iter().all(|&b| b == 0xEE));
+    }
+
+    // The suffix writer reserves room only for a capacity truncation and is
+    // byte-identical to the plain writer without a suffix.
+    let mut plain_dst = vec![0xEE_u8; cap];
+    let plain_write = write_cstr_prefix(&mut plain_dst, sample);
+    for suffix in ["", "...", ".....", "\u{2026}"] {
+        let mut dst = vec![0xEE_u8; cap];
+        let w = write_cstr_prefix_for_suffix(&mut dst, sample, suffix);
+        if suffix.is_empty() {
+            assert_eq!(w, plain_write);
+        }
+        if cap == 0 {
+            continue;
+        }
+        let payload_cap = cap - 1;
+        let plan = clamp_str_until_nul_for_suffix(sample, payload_cap, suffix.len());
+        let expect_suffix = plan.was_truncated()
+            && !plan.stopped_at_nul()
+            && !suffix.is_empty()
+            && suffix.len() <= payload_cap;
+        assert!(w.nul_terminated());
+        assert_eq!(w.original_len(), sample.len());
+        assert_eq!(w.suffix_applied(), expect_suffix);
+        assert_eq!(w.retained_prefix_bytes(), plan.text().len());
+        assert_eq!(
+            w.written_bytes(),
+            plan.text().len() + if expect_suffix { suffix.len() } else { 0 }
+        );
+        assert!(w.written_bytes() < cap);
+        assert_eq!(dst[w.written_bytes()], 0);
+        assert_eq!(
+            std::str::from_utf8(&dst[..w.written_bytes()]).expect("valid UTF-8"),
+            format!("{}{}", plan.text(), if expect_suffix { suffix } else { "" })
+        );
+        assert!(!dst[..w.retained_prefix_bytes()].contains(&0));
+        assert_eq!(w.truncated_at_nul(), plan.stopped_at_nul());
+        assert_eq!(w.was_truncated(), plan.was_truncated());
+        assert_eq!(w.dropped_bytes(), plan.dropped_bytes());
+        assert!(dst[w.written_bytes() + 1..].iter().all(|&b| b == 0xEE));
+        if suffix.is_empty() {
+            assert_eq!(dst, plain_dst);
+        }
+    }
+}
+
 #[test]
 fn cstr_until_nul_invariants() {
     let corpus = build_valid_corpus(0x57AF_000B, 180, 40);
     let mut rng = SplitMix64::new(0x57AF_000C);
+    let suffixes = [0_usize, 1, 2, 3, 4, 10, usize::MAX];
+
+    // The stop reason separates a NUL stop from a byte-cap stop with the same text.
+    let stopped: UntilNulPlan<'_> = clamp_str_until_nul_plan("ab\0c", 10);
+    assert_eq!(stopped.text(), "ab");
+    assert!(stopped.stopped_at_nul());
+    assert!(stopped.was_truncated());
+    assert_eq!(stopped.dropped_bytes(), 2);
+    let capped = clamp_str_until_nul_plan("abcdef", 2);
+    assert_eq!(capped.text(), "ab");
+    assert!(!capped.stopped_at_nul());
+    assert!(capped.was_truncated());
+    // A `\0` exactly at the cap counts as a NUL stop; the end of the input does not.
+    assert!(clamp_str_until_nul_plan("ab\0c", 2).stopped_at_nul());
+    assert!(!clamp_str_until_nul_plan("abc", 2).stopped_at_nul());
+    assert!(!clamp_str_until_nul_plan("abc", 10).stopped_at_nul());
+    assert!(!clamp_str_until_nul_plan("abc", 10).was_truncated());
+    assert_eq!(
+        clamp_utf8_until_nul_plan(b"ab\0c", 2).unwrap(),
+        clamp_str_until_nul_plan("ab\0c", 2)
+    );
+    let as_str: &str = stopped.as_ref();
+    let as_bytes: &[u8] = stopped.as_ref();
+    assert_eq!(as_str, "ab");
+    assert_eq!(as_bytes, b"ab");
+    assert_eq!(format!("{stopped}"), "ab");
+    assert_eq!(stopped, stopped.clone());
+    assert_ne!(stopped, capped);
+
+    // Suffix reservation follows a capacity stop only.
+    let nul_stop = clamp_str_until_nul_for_suffix("abcdef\0gh", 8, 3);
+    assert_eq!(nul_stop.text(), "abcdef");
+    assert!(nul_stop.stopped_at_nul());
+    assert_eq!(nul_stop, clamp_str_until_nul_plan("abcdef\0gh", 8));
+    assert_eq!(clamp_str_until_nul_for_suffix("ab\0c", 2, 3).text(), "ab");
+    assert_eq!(
+        clamp_str_until_nul_for_suffix("abcdef", 20, 3),
+        clamp_str_until_nul_plan("abcdef", 20)
+    );
+    let cap_stop = clamp_str_until_nul_for_suffix("abcdefghij", 8, 3);
+    assert_eq!(cap_stop.text(), "abcde");
+    assert!(cap_stop.was_truncated());
+    assert!(!cap_stop.stopped_at_nul());
+    assert_eq!(cap_stop.dropped_bytes(), 5);
+    assert_eq!(
+        clamp_utf8_until_nul_for_suffix(b"abcdefghij", 8, 3).unwrap(),
+        cap_stop
+    );
 
     for sample in &corpus {
         let nul_caps = build_caps(sample.len(), &mut rng);
         let mut prev_nul_len = 0_usize;
         for &cap in &nul_caps {
-            let res = clamp_str_until_nul(sample, cap);
-            let bres = clamp_utf8_until_nul(sample.as_bytes(), cap).expect("valid UTF-8");
-            assert_eq!(res, bres);
-            assert_borrowed_prefix(sample, res.text(), "clamp_str_until_nul");
-            assert!(res.text().len() <= cap);
-            assert!(!res.text().as_bytes().contains(&0));
-            assert!(res.text().len() >= prev_nul_len);
-            prev_nul_len = res.text().len();
-            assert_eq!(res.original_len(), sample.len());
-            assert_eq!(res.was_truncated(), res.text().len() < sample.len());
-            assert_eq!(res.dropped_bytes(), sample.len() - res.text().len());
-
-            if res.was_truncated() {
-                let next_ch = sample[res.text().len()..].chars().next().unwrap();
-                if next_ch != '\0' {
-                    assert!(
-                        res.text().len() + next_ch.len_utf8() > cap,
-                        "clamp_str_until_nul not tight when not stopped by NUL"
-                    );
-                }
-            } else {
-                assert_eq!(res.text(), sample);
-            }
-
+            let plan = verify_cstr_until_nul_plan(sample, cap, &mut prev_nul_len);
+            verify_cstr_until_nul_suffix_plans(sample, cap, &plan, &suffixes);
             if cap <= 2048 {
-                let mut dst = vec![0xEE_u8; cap];
-                let w = write_cstr_prefix(&mut dst, sample);
-                if cap == 0 {
-                    assert_eq!(w.written_bytes(), 0);
-                    assert!(!w.nul_terminated());
-                    assert!(!w.truncated_at_nul());
-                    assert_eq!(w.original_len(), sample.len());
-                } else {
-                    let expected = clamp_str_until_nul(sample, cap - 1);
-                    assert!(w.nul_terminated());
-                    assert_eq!(w.written_bytes(), expected.text().len());
-                    assert_eq!(dst[w.written_bytes()], 0);
-                    assert_eq!(
-                        std::str::from_utf8(&dst[..w.written_bytes()]).expect("valid UTF-8"),
-                        expected.text()
-                    );
-                    assert!(!dst[..w.written_bytes()].contains(&0));
-                    assert_eq!(
-                        w.truncated_at_nul(),
-                        sample.as_bytes().get(w.written_bytes()) == Some(&0)
-                    );
-                    assert_eq!(w.was_truncated(), expected.was_truncated());
-                    assert_eq!(w.dropped_bytes(), expected.dropped_bytes());
-                    assert!(dst[w.written_bytes() + 1..].iter().all(|&b| b == 0xEE));
-                }
+                verify_cstr_until_nul_writes(sample, cap);
             }
         }
     }
@@ -1666,6 +1854,8 @@ fn verify_stream_encode_cstr_writers(sample: &str, cap: usize, fragmentations: &
     let ref_san = write_nul_sanitized(&mut ref_san_buf, sample, true);
     let ref_san_bytes = &ref_san_buf[..ref_san.written_bytes()];
 
+    let ref_san_text = std::str::from_utf8(ref_san_bytes).expect("valid UTF-8");
+
     for frags in fragmentations {
         let mut buf = vec![0xAA_u8; cap];
         let mut w = BoundedCStrWriter::until_nul(&mut buf);
@@ -1711,8 +1901,95 @@ fn verify_stream_encode_cstr_writers(sample: &str, cap: usize, fragmentations: &
         assert_eq!(r.was_truncated(), ref_san.was_truncated());
         assert_eq!(r.nul_terminated(), ref_san.nul_terminated());
         assert_eq!(r.had_nul(), ref_san.had_nul());
+        assert!(!r.suffix_applied());
         if cap > 0 {
             assert_eq!(r.bytes_with_nul(), &ref_san_buf[..=ref_san.written_bytes()]);
+        } else {
+            assert_eq!(r.bytes_with_nul(), &[]);
+        }
+
+        verify_stream_encode_cstr_suffix_writers(sample, cap, frags, &ref_san, ref_san_text);
+    }
+}
+
+/// Suffix-reserving C-FFI writers match the single-shot suffix write (`until_nul`)
+/// and the unsuffixed sanitized output backed off to the reserved boundary
+/// (`nul_sanitized`) across one fragmentation.
+fn verify_stream_encode_cstr_suffix_writers(
+    sample: &str,
+    cap: usize,
+    frags: &[&str],
+    ref_san: &NulSanitizedWriteResult,
+    ref_san_text: &str,
+) {
+    // Suffix-reserving writers match the single-shot suffix write (until_nul) and
+    // the unsuffixed output backed off to the reserved boundary (nul_sanitized).
+    let payload_cap = cap.saturating_sub(1);
+    for suffix in ["", "...", ".....", "\u{2026}"] {
+        let mut ref_suf_buf = vec![0xCC_u8; cap];
+        let ref_suf = write_cstr_prefix_for_suffix(&mut ref_suf_buf, sample, suffix);
+        let mut buf = vec![0xAA_u8; cap];
+        let mut w = BoundedCStrWriter::until_nul_with_suffix(&mut buf, suffix);
+        for &frag in frags {
+            w.write_str(frag).unwrap();
+        }
+        let r = w.finish();
+        assert_eq!(
+            r.text().as_bytes(),
+            &ref_suf_buf[..ref_suf.written_bytes()],
+            "until_nul_with_suffix mismatch sample={sample:?} cap={cap} suffix={suffix:?} chunks={frags:?}"
+        );
+        assert_eq!(r.written_bytes(), ref_suf.written_bytes());
+        assert_eq!(r.retained_raw_bytes(), ref_suf.retained_prefix_bytes());
+        assert_eq!(r.original_len(), ref_suf.original_len());
+        assert_eq!(r.dropped_bytes(), ref_suf.dropped_bytes());
+        assert_eq!(r.was_truncated(), ref_suf.was_truncated());
+        assert_eq!(r.nul_terminated(), ref_suf.nul_terminated());
+        assert_eq!(r.had_nul(), ref_suf.truncated_at_nul());
+        assert_eq!(r.suffix_applied(), ref_suf.suffix_applied());
+        if cap > 0 {
+            assert_eq!(r.bytes_with_nul(), &ref_suf_buf[..=ref_suf.written_bytes()]);
+        } else {
+            assert_eq!(r.bytes_with_nul(), &[]);
+        }
+
+        let expect_suffix =
+            ref_san.was_truncated() && !suffix.is_empty() && suffix.len() <= payload_cap;
+        let retained = if ref_san.was_truncated() {
+            &ref_san_text
+                [..floor_char_boundary(ref_san_text, payload_cap.saturating_sub(suffix.len()))]
+        } else {
+            ref_san_text
+        };
+        let expected_text = format!("{retained}{}", if expect_suffix { suffix } else { "" });
+        let expected_raw = if ref_san.was_truncated() {
+            clamp_str_nul_sanitized(sample, retained.len()).text().len()
+        } else {
+            ref_san.raw_prefix_len()
+        };
+        let mut buf = vec![0xAA_u8; cap];
+        let mut w = BoundedCStrWriter::nul_sanitized_with_suffix(&mut buf, suffix);
+        for &frag in frags {
+            w.write_str(frag).unwrap();
+        }
+        let r = w.finish();
+        assert_eq!(
+            r.text(),
+            expected_text,
+            "nul_sanitized_with_suffix mismatch sample={sample:?} cap={cap} suffix={suffix:?} chunks={frags:?}"
+        );
+        assert_eq!(r.written_bytes(), expected_text.len());
+        assert_eq!(r.retained_raw_bytes(), expected_raw);
+        assert_eq!(r.original_len(), ref_san.original_len());
+        assert_eq!(r.dropped_bytes(), ref_san.original_len() - expected_raw);
+        assert_eq!(r.was_truncated(), ref_san.was_truncated());
+        assert_eq!(r.had_nul(), ref_san.had_nul());
+        assert_eq!(r.nul_terminated(), ref_san.nul_terminated());
+        assert_eq!(r.suffix_applied(), expect_suffix);
+        if cap > 0 {
+            let mut expected_with_nul = expected_text.into_bytes();
+            expected_with_nul.push(0);
+            assert_eq!(r.bytes_with_nul(), expected_with_nul.as_slice());
         } else {
             assert_eq!(r.bytes_with_nul(), &[]);
         }
@@ -2760,6 +3037,27 @@ fn verify_debug_redaction_v004_modules(payload: &str, secret: &str) {
         &cw_san_res,
         secret,
     );
+
+    // A secret used as the truncation suffix never reaches Debug output either.
+    let mut enc_buf = [0_u8; 64];
+    let mut cw_suf = BoundedCStrWriter::until_nul_with_suffix(&mut enc_buf, secret);
+    cw_suf
+        .write_str("plain overflow payload 0123456789 abcdefghijklmnopqrstuvwxyz")
+        .unwrap();
+    cw_suf.write_str("0123456789").unwrap();
+    assert_debug_redacts_secret(
+        "stream_encode::BoundedCStrWriter(until_nul_with_suffix)",
+        &cw_suf,
+        secret,
+    );
+    let cw_suf_res = cw_suf.finish();
+    assert_debug_redacts_secret(
+        "stream_encode::BoundedCStrResult(until_nul_with_suffix)",
+        &cw_suf_res,
+        secret,
+    );
+    assert!(cw_suf_res.was_truncated());
+    assert!(cw_suf_res.suffix_applied());
 }
 
 #[test]
@@ -2837,14 +3135,20 @@ fn all_public_debug_types_redact_secret_payloads() {
     let xml_w = write_xml_escaped_into(&mut xml_buf, &payload);
     assert_debug_redacts_secret("xml::XmlWriteResult", &xml_w, SECRET);
 
-    // cstr::NulSanitizedPlan, NulSanitizedWriteResult & CStrWriteResult
+    // cstr::NulSanitizedPlan, NulSanitizedWriteResult, CStrWriteResult & UntilNulPlan
     let cstr_plan = clamp_str_nul_sanitized(&payload, 128);
     assert_debug_redacts_secret("cstr::NulSanitizedPlan", &cstr_plan, SECRET);
+    let until_plan = clamp_str_until_nul_plan(&payload, 128);
+    assert_debug_redacts_secret("cstr::UntilNulPlan", &until_plan, SECRET);
+    let until_suffix_plan = clamp_str_until_nul_for_suffix(&payload, 8, 3);
+    assert_debug_redacts_secret("cstr::UntilNulPlan(suffix)", &until_suffix_plan, SECRET);
     let mut cstr_buf = [0_u8; 64];
     let cstr_san_w = write_nul_sanitized(&mut cstr_buf, &payload, true);
     assert_debug_redacts_secret("cstr::NulSanitizedWriteResult", &cstr_san_w, SECRET);
     let cstr_prefix_w = write_cstr_prefix(&mut cstr_buf, &payload);
     assert_debug_redacts_secret("cstr::CStrWriteResult", &cstr_prefix_w, SECRET);
+    let cstr_suffix_w = write_cstr_prefix_for_suffix(&mut cstr_buf, &payload, SECRET_SUFFIX);
+    assert_debug_redacts_secret("cstr::CStrWriteResult(suffix)", &cstr_suffix_w, SECRET);
 
     // csv, preview, and stream_encode public Debug types
     verify_debug_redaction_v004_modules(&payload, SECRET);

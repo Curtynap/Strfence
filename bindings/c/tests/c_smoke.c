@@ -249,6 +249,54 @@ int main(void) {
         assert(cstr_w.nul_terminated && cstr_w.written_bytes == 3);
         assert(strcmp((const char *)out, "caf") == 0);
 
+        /* NUL-fenced plan: the stop reason separates a `\0` stop from a byte-cap stop. */
+        StrfenceUntilNulPlan nul_plan;
+        assert(strfence_cstr_clamp_until_nul_plan((const uint8_t *)"ab\0c", 4, 10, &nul_plan, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(nul_plan.retained_len == 2 && nul_plan.original_len == 4 && nul_plan.dropped_bytes == 2);
+        assert(nul_plan.was_truncated && nul_plan.stopped_at_nul);
+        assert(strfence_cstr_clamp_until_nul_plan((const uint8_t *)"abcdef", 6, 2, &nul_plan, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(nul_plan.retained_len == 2 && nul_plan.was_truncated && !nul_plan.stopped_at_nul);
+        /* A `\0` exactly at the cap counts as a NUL stop. */
+        assert(strfence_cstr_clamp_until_nul_plan((const uint8_t *)"ab\0c", 4, 2, &nul_plan, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(nul_plan.retained_len == 2 && nul_plan.stopped_at_nul);
+
+        /* Suffix reservation follows a capacity stop only. */
+        assert(strfence_cstr_clamp_until_nul_for_suffix((const uint8_t *)"abcdefghij", 10, 8, 3, &nul_plan, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(nul_plan.retained_len == 5 && nul_plan.retained_len + 3 <= 8);
+        assert(nul_plan.was_truncated && !nul_plan.stopped_at_nul);
+        assert(strfence_cstr_clamp_until_nul_for_suffix((const uint8_t *)"abcdef\0gh", 9, 8, 3, &nul_plan, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(nul_plan.retained_len == 6 && nul_plan.stopped_at_nul);
+
+        /* Suffix write: "a🦀b" into 5 bytes with "..." -> "a...\0"; the suffix counts in
+         * written_bytes but not in retained_prefix_bytes / dropped_bytes. */
+        assert(strfence_cstr_write_prefix_for_suffix(out, 5, (const uint8_t *)"a\xF0\x9F\xA6\x80" "b", 6,
+                                                     (const uint8_t *)"...", 3, &cstr_w, &err) == STRFENCE_STATUS_OK);
+        assert(memcmp(out, "a...\0", 5) == 0);
+        assert(cstr_w.written_bytes == 4 && cstr_w.retained_prefix_bytes == 1 && cstr_w.dropped_bytes == 5);
+        assert(cstr_w.nul_terminated && cstr_w.was_truncated && cstr_w.suffix_applied && !cstr_w.truncated_at_nul);
+        /* An interior `\0` that fits is a NUL stop: no suffix. */
+        assert(strfence_cstr_write_prefix_for_suffix(out, 8, (const uint8_t *)"ab\0cd", 5, (const uint8_t *)"...", 3,
+                                                     &cstr_w, &err) == STRFENCE_STATUS_OK);
+        assert(memcmp(out, "ab\0", 3) == 0 && cstr_w.written_bytes == 2);
+        assert(cstr_w.truncated_at_nul && !cstr_w.suffix_applied);
+        /* A suffix longer than the payload cap leaves an empty prefix and is omitted. */
+        assert(strfence_cstr_write_prefix_for_suffix(out, 5, (const uint8_t *)"abcdef", 6, (const uint8_t *)".....", 5,
+                                                     &cstr_w, &err) == STRFENCE_STATUS_OK);
+        assert(out[0] == 0 && cstr_w.written_bytes == 0 && !cstr_w.suffix_applied && cstr_w.nul_terminated);
+        /* An empty suffix equals strfence_cstr_write_prefix; a `\0` in the suffix is refused. */
+        assert(strfence_cstr_write_prefix_for_suffix(out, 5, (const uint8_t *)"caf\xC3\xA9", 5, (const uint8_t *)"", 0,
+                                                     &cstr_w, &err) == STRFENCE_STATUS_OK);
+        assert(cstr_w.written_bytes == 3 && !cstr_w.suffix_applied && cstr_w.retained_prefix_bytes == 3);
+        assert(strfence_cstr_write_prefix_for_suffix(out, 8, (const uint8_t *)"ab", 2, (const uint8_t *)".\0.", 3,
+                                                     &cstr_w, &err) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_cstr_write_prefix_for_suffix(out, 8, (const uint8_t *)"ab", 2, (const uint8_t *)"\xFF", 1,
+                                                     &cstr_w, &err) == STRFENCE_STATUS_INVALID_UTF8);
+
         StrfenceNulSanitizedWriteResult nul_w;
         const uint8_t nul_in[] = { 'a', 0, 'b' };
         assert(strfence_cstr_write_nul_sanitized(out, sizeof(out), nul_in, sizeof(nul_in), true, &nul_w, &err) ==
@@ -620,6 +668,58 @@ int main(void) {
         assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
         assert(cr.written_bytes == 2 && cr.original_len == 5 && cr.had_nul);
         assert(memcmp(cdst, "ab\0", 3) == 0);
+
+        /* The suffix-carrying writer appends "..." only after a capacity truncation. */
+        uint8_t sdst[8];
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), false, (const uint8_t *)"...", 3, &err) ==
+               STRFENCE_STATUS_OK);
+        /* The suffix is not reserved up front: the payload capacity is still dst_len - 1. */
+        assert(strfence_cstr_writer_payload_capacity(cw, &n) == STRFENCE_STATUS_OK && n == 7);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"ab\0cd", 5, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 2 && cr.had_nul && !cr.suffix_applied);
+        assert(memcmp(sdst, "ab\0", 3) == 0);
+
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), false, (const uint8_t *)"...", 3, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"abcde", 5, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"fg", 2, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_written_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 7);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"h", 1, &err) == STRFENCE_STATUS_OK);
+        /* Room for "..." is carved out only now: the payload backs off to "abcd". */
+        assert(strfence_cstr_writer_written_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 4);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 7 && cr.retained_raw_bytes == 4 && cr.original_len == 8 && cr.dropped_bytes == 4);
+        assert(cr.was_truncated && cr.nul_terminated && !cr.had_nul && cr.suffix_applied);
+        assert(memcmp(sdst, "abcd...\0", 8) == 0);
+
+        /* A suffix longer than the payload capacity leaves an empty prefix and is omitted. */
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, 5, false, (const uint8_t *)".....", 5, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"abcdef", 6, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(sdst[0] == 0 && cr.written_bytes == 0 && cr.retained_raw_bytes == 0 && !cr.suffix_applied && cr.nul_terminated);
+
+        /* The sanitized policy never splits a U+FFFD: "a\0\0b" into 8 -> 'a' + U+FFFD + "..." + '\0'. */
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), true, (const uint8_t *)"...", 3, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"a\0\0b", 4, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 7 && cr.retained_raw_bytes == 2 && cr.had_nul && cr.suffix_applied);
+        assert(memcmp(sdst, "a\xEF\xBF\xBD...\0", 8) == 0);
+
+        /* Suffix contracts: strict UTF-8, no `\0`, non-null even when empty. */
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), false, (const uint8_t *)"\xFF", 1, &err) ==
+               STRFENCE_STATUS_INVALID_UTF8);
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), false, (const uint8_t *)".\0", 2, &err) ==
+               STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), false, NULL, 0, &err) ==
+               STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), false, (const uint8_t *)"", 0, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"ab\0cd", 5, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 2 && cr.had_nul && !cr.suffix_applied);
 
         uint8_t bdst[7];
         STRFENCE_WRITER_STORAGE(bstore);
