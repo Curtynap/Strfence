@@ -972,8 +972,44 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
         self.assertEqual(sorted(strfence.__all__), sorted(set(strfence.__all__)))
 
         def stub_args(fn_node):
-            # Overloads share a name; the runtime signature matches every overload's parameters.
-            return [a.arg for a in fn_node.args.args]
+            # The parameter shape a stub declares: names, `/` after positional-only parameters,
+            # `*name` or a bare `*` before keyword-only parameters, and `**kwarg`. Overloads
+            # share a name; the runtime signature matches every overload's shape.
+            args = fn_node.args
+            shape = [a.arg for a in args.posonlyargs]
+            if args.posonlyargs:
+                shape.append("/")
+            shape += [a.arg for a in args.args]
+            kwonly = [a.arg for a in args.kwonlyargs]
+            if args.vararg is not None:
+                shape.append("*" + args.vararg.arg)
+            elif kwonly:
+                shape.append("*")
+            shape += kwonly
+            if args.kwarg is not None:
+                shape.append("**" + args.kwarg.arg)
+            return shape
+
+        def runtime_params(fn, drop_self=False):
+            # The same shape list, read from a runtime callable's parameter kinds. PyO3 exposes
+            # `self` positional-only, so `drop_self` removes it before the `/` is placed.
+            params = list(inspect.signature(fn).parameters.values())
+            if drop_self:
+                params = params[1:]
+            posonly = [p.name for p in params if p.kind is inspect.Parameter.POSITIONAL_ONLY]
+            shape = list(posonly)
+            if posonly:
+                shape.append("/")
+            shape += [p.name for p in params if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD]
+            kwonly = [p.name for p in params if p.kind is inspect.Parameter.KEYWORD_ONLY]
+            varpos = [p.name for p in params if p.kind is inspect.Parameter.VAR_POSITIONAL]
+            if varpos:
+                shape += ["*" + name for name in varpos]
+            elif kwonly:
+                shape.append("*")
+            shape += kwonly
+            shape += ["**" + p.name for p in params if p.kind is inspect.Parameter.VAR_KEYWORD]
+            return shape
 
         for fname in (
             "truncate",
@@ -984,8 +1020,23 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "chunk",
         ):
             stub_params = stub_args(top_defs[fname])
-            rt_args = list(inspect.signature(getattr(strfence, fname)).parameters.keys())
-            self.assertEqual(stub_params, rt_args, fname)
+            rt_params = runtime_params(getattr(strfence, fname))
+            self.assertEqual(stub_params, rt_params, fname)
+
+        # The runtime is the source of truth for those shapes: `output` is keyword-only, so
+        # passing it positionally is a `TypeError` before any byte is consumed.
+        with self.assertRaises(TypeError):
+            strfence.chunk("abc", 1, "bytes")
+        chunker = strfence.StreamChunker(4)
+        for call in (
+            lambda: chunker.push(b"", "bytes"),
+            lambda: chunker.flush("bytes"),
+            lambda: chunker.finish("bytes"),
+            lambda: chunker.recover("bytes"),
+        ):
+            with self.assertRaises(TypeError):
+                call()
+        self.assertEqual(chunker.push(b"ok") + chunker.finish(), ["ok"])
 
         for exc_name, base_cls in (
             ("StrfenceError", ValueError),
@@ -1065,8 +1116,8 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
                 if callable(runtime_val):
                     self.assertIsInstance(stub_node, ast.FunctionDef, f"{sub_name}.{name}")
                     stub_params = stub_args(stub_node)
-                    rt_args = list(inspect.signature(runtime_val).parameters.keys())
-                    self.assertEqual(stub_params, rt_args, f"{sub_name}.{name}")
+                    rt_params = runtime_params(runtime_val)
+                    self.assertEqual(stub_params, rt_params, f"{sub_name}.{name}")
                 else:
                     self.assertIsInstance(stub_node, ast.AnnAssign, f"{sub_name}.{name}")
 
@@ -1094,8 +1145,10 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "StreamChunker",
         )
         class_checks = [(name, getattr(strfence, name), top_defs[name]) for name in top_classes]
-        # The sink writer lives in `strfence.io` and is re-exported at the top level.
+        # The sink writer lives in `strfence.io` and is re-exported at the top level. Its
+        # `deliver` helper writes unchecked bytes to the sink, so it is not a Python method.
         self.assertIs(strfence.ChunkWriter, strfence.io.ChunkWriter)
+        self.assertFalse(hasattr(strfence.io.ChunkWriter, "deliver"))
         self.assertIsInstance(top_defs["ChunkWriter"], ast.AnnAssign)
         self.assertIn("ChunkWriter", {n.name for n in top_defs["io"].body if isinstance(n, ast.ClassDef)})
         class_checks.extend(nested_classes)
@@ -1110,12 +1163,43 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
                 for k in vars(rt_cls)
                 if not k.startswith("_")
                 or k
-                in ("__iter__", "__next__", "__repr__", "__eq__", "__str__", "__enter__", "__exit__")
+                in (
+                    "__iter__",
+                    "__next__",
+                    "__repr__",
+                    "__eq__",
+                    "__hash__",
+                    "__str__",
+                    "__enter__",
+                    "__exit__",
+                )
             }
             self.assertTrue(
                 stub_members.issubset(rt_members),
                 f"{qualname}: stub members {stub_members - rt_members} missing at runtime",
             )
+            # ...and the other way round, for the public members and the dunders the stub
+            # mirrors alike, so an internal helper exported as a method fails here, and so
+            # does a `__hash__` or `__eq__` dropped from the stub.
+            self.assertTrue(
+                rt_members <= stub_members,
+                f"{qualname}: runtime-only members {rt_members - stub_members} missing from the stub",
+            )
+            # Every ordinary method keeps its parameter shape. `self` is dropped on both sides
+            # because PyO3 exposes it positional-only; dunders follow PyO3's own conventions
+            # (`__eq__` is `(self, value, /)`) and properties are descriptors at runtime.
+            for n in stub_cls.body:
+                if not isinstance(n, ast.FunctionDef) or n.name.startswith("_"):
+                    continue
+                decorators = {d.id for d in n.decorator_list if isinstance(d, ast.Name)}
+                if "property" in decorators:
+                    continue
+                is_static = "staticmethod" in decorators
+                self.assertEqual(
+                    stub_args(n)[0 if is_static else 1 :],
+                    runtime_params(getattr(rt_cls, n.name), drop_self=not is_static),
+                    f"{qualname}.{n.name}",
+                )
 
 
 class TestParityAdditions(unittest.TestCase):
@@ -1246,6 +1330,138 @@ class TestParityAdditions(unittest.TestCase):
         self.assertEqual(ctx.exception.chunks, [b"abcd"])
         self.assertEqual(sc.recover(output="bytes"), b"ef")
         self.assertEqual(sc.recover(), None)
+
+
+class TestResultHashing(unittest.TestCase):
+    """Result objects are frozen, compare by value and hash consistently with `__eq__`."""
+
+    @staticmethod
+    def _examples():
+        """Returns ``(type name, factory)`` pairs: every result type, from each of its producers."""
+
+        def json_writer(text, capacity=16):
+            writer = strfence.json.JsonWriter(capacity)
+            writer.write(text)
+            return writer.finish()
+
+        def bounded_writer(text, suffix=""):
+            writer = strfence.writer.BoundedWriter(16, suffix=suffix)
+            writer.write(text)
+            return writer.finish()
+
+        def cstr_writer(text, nul_sanitized=False):
+            writer = strfence.cstr.CStrWriter(16, nul_sanitized=nul_sanitized)
+            writer.write(text)
+            return writer.finish()
+
+        def stream_clamp(data):
+            clamper = strfence.StreamClamper(8)
+            clamper.push(data)
+            return clamper.finish()
+
+        big = b"a" * 8192 + b"\xc3\xa9"  # a zero-copy `bytes` prefix above the borrow threshold
+        return (
+            ("ClampResult", lambda: strfence.truncate("café!", 4)),
+            ("ClampResult", lambda: strfence.truncate(b"caf\xc3\xa9!", 4)),
+            ("ClampResult", lambda: strfence.truncate("café!", 6)),
+            ("ClampResult", lambda: strfence.truncate(big, 8193)),
+            ("ClampResult", lambda: strfence.truncate_for_suffix("hello", 5, 3)),
+            ("ClampResult", lambda: strfence.truncate_chars("a🦀b", 2)),
+            ("ClampResult", lambda: strfence.truncate_chars_for_suffix("a🦀b", 3, 1)),
+            ("ClampResult", lambda: strfence.preview.clamp_lines("ab\ncd", 8)),
+            ("ClampResult", lambda: strfence.preview.clamp_max_lines("ab\ncd", 1, 8)),
+            ("ClampResult", lambda: strfence.preview.clamp_words("ab cd", 4)),
+            ("ClampResult", lambda: strfence.cstr.clamp_until_nul("ab\0cd", 8)),
+            ("ClampResult", lambda: stream_clamp(b"caf\xc3\xa9!")),
+            ("EscapedClampResult", lambda: strfence.json.clamp_json('a"b', 4)),
+            ("EscapedClampResult", lambda: strfence.xml.clamp_xml_for_suffix("a<b", 8, 4)),
+            ("CsvClampResult", lambda: strfence.csv.clamp_csv("a,b", 4)),
+            ("CsvClampResult", lambda: strfence.csv.clamp_csv_for_suffix("a,b", 8, 2)),
+            ("UrlClampResult", lambda: strfence.url.clamp_url("a b", 4)),
+            ("Utf16ClampResult", lambda: strfence.utf16.clamp_utf16("a🦀b", 2)),
+            ("EscapedWriteResult", lambda: strfence.json.write_json_into(bytearray(16), 'a"b')),
+            ("EscapedWriteResult", lambda: strfence.xml.write_xml_into(bytearray(16), "a<b")),
+            ("CsvWriteResult", lambda: strfence.csv.write_csv_into(bytearray(16), "a,b")),
+            ("UrlWriteResult", lambda: strfence.url.write_url_into(bytearray(16), "a b")),
+            ("CStrWriteResult", lambda: strfence.cstr.write_cstr_prefix(bytearray(16), "abc")),
+            ("CStrWriteResult", lambda: strfence.cstr.write_cstr_prefix_for_suffix(bytearray(8), "abcdef", "...")),
+            ("UntilNulPlan", lambda: strfence.cstr.clamp_until_nul_plan("ab\0cd", 8)),
+            ("UntilNulPlan", lambda: strfence.cstr.clamp_until_nul_for_suffix("abcdefgh", 8, 3)),
+            ("NulSanitizedClampResult", lambda: strfence.cstr.clamp_nul_sanitized("a\0b", 8)),
+            ("NulSanitizedWriteResult", lambda: strfence.cstr.write_nul_sanitized(bytearray(16), "a\0b")),
+            ("EncodedWriteResult", lambda: json_writer('a"b\n')),
+            ("EncodedWriteResult", lambda: json_writer('a"b\n' * 10)),
+            ("BoundedWriteResult", lambda: bounded_writer("abcdef", suffix="...")),
+            ("BoundedCStrResult", lambda: cstr_writer("a\0b", nul_sanitized=True)),
+            ("OwnedStreamClamp", lambda: strfence.io.clamp_reader(io.BytesIO(b"caf\xc3\xa9 world"), 4)),
+        )
+
+    def test_result_hash_consistent_with_eq(self):
+        seen = set()
+        for type_name, make in self._examples():
+            with self.subTest(result=type_name):
+                x, x2 = make(), make()  # two independent, equal instances
+                seen.add(type_name)
+                self.assertEqual(type(x).__name__, type_name)
+                self.assertIsNotNone(type(x).__hash__)
+                self.assertEqual(x, x2)
+                self.assertEqual(hash(x), hash(x2))
+                self.assertEqual(len({x, x2}), 1)
+                self.assertEqual({x: 1}[x2], 1)
+        # Every public class that defines `__eq__` is one of these results.
+        compared = {
+            name
+            for name in strfence.__all__
+            if isinstance(getattr(strfence, name), type) and "__eq__" in vars(getattr(strfence, name))
+        }
+        self.assertEqual(seen, compared)
+        # Different results stay distinct.
+        self.assertEqual(len({strfence.truncate("abc", 2), strfence.truncate("abc", 1)}), 2)
+
+    def test_hash_follows_text_however_it_was_retained(self):
+        # Equal text hashes equal whether it was retained from `str`, immutable `bytes`, a
+        # writable buffer, or an `array.array`.
+        same = [
+            strfence.truncate(payload, 3)
+            for payload in (
+                "abc",
+                b"abc",
+                bytearray(b"abc"),
+                memoryview(bytearray(b"abc")),
+                array.array("B", b"abc"),
+            )
+        ]
+        self.assertEqual(len(set(same)), 1)
+
+    def test_finalized_writer_results_hash_metadata_only(self):
+        # `EncodedWriteResult`, `BoundedWriteResult` and `BoundedCStrResult` compare metadata
+        # only, so results whose `.bytes` differ still compare equal and must hash equal.
+
+        def json_result(text):
+            writer = strfence.json.JsonWriter(8)
+            writer.write(text)
+            return writer.finish()
+
+        def bounded_result(text):
+            writer = strfence.writer.BoundedWriter(8)
+            writer.write(text)
+            return writer.finish()
+
+        def cstr_result(text):
+            writer = strfence.cstr.CStrWriter(8)
+            writer.write(text)
+            return writer.finish()
+
+        for left, right in (
+            (json_result('a"'), json_result("a\\")),  # same raw and written lengths
+            (bounded_result("ab"), bounded_result("cd")),
+            (cstr_result("ab"), cstr_result("cd")),
+        ):
+            with self.subTest(result=type(left).__name__):
+                self.assertEqual(left, right)
+                self.assertNotEqual(left.bytes, right.bytes)
+                self.assertEqual(hash(left), hash(right))
+                self.assertEqual(len({left, right}), 1)
 
 
 class TestIncrementalWriters(unittest.TestCase):
@@ -1877,30 +2093,57 @@ class TestBorrowedChunkerBuffers(unittest.TestCase):
 
     def test_input_aliasing_the_borrowed_scratch_is_refused_without_side_effects(self):
         # The chunker holds the first `max_bytes` bytes as live exclusive scratch, so reading the
-        # same memory back as input would alias it; every overlapping view is refused up front.
+        # same memory back as input would alias it. Every overlapping view is refused by address
+        # range, including an exact `max_bytes` window: it would take the emit path without
+        # copying, yet still alias the live scratch.
         buf = bytearray(16)
-        chunker = strfence.StreamChunker(4, buffer=buf)
-        for data in (buf, memoryview(buf), memoryview(buf)[1:3]):
-            with self.subTest(view=type(data).__name__), self.assertRaises(BufferError):
+        chunker = strfence.StreamChunker(8, buffer=buf)
+        for label, data in (
+            ("bytearray", buf),
+            ("memoryview", memoryview(buf)),
+            ("memoryview[1:3]", memoryview(buf)[1:3]),
+            ("memoryview[0:8]", memoryview(buf)[0:8]),
+        ):
+            with self.subTest(view=label), self.assertRaises(BufferError):
                 chunker.push(data)
-        # Refused before any byte is consumed: nothing is buffered or counted.
+        # Refused before any byte is consumed: nothing is buffered or counted, and the chunker
+        # still round-trips the payload to the same single chunk as an owned one.
         self.assertEqual(chunker.total_bytes, 0)
-        self.assertEqual(chunker.flush(), [])
-        self.assertEqual(chunker.push(b"ok!"), [])
-        self.assertEqual(chunker.flush(), ["ok!"])
-        # Bytes beyond the lent prefix are not scratch, so a view of them is ordinary input.
-        buf[4:6] = b"ab"
-        self.assertEqual(chunker.push(memoryview(buf)[4:6]) + chunker.finish(), ["ab"])
-        owned = strfence.StreamChunker(4)
-        self.assertEqual(owned.push(b"ab") + owned.finish(), ["ab"])
+        owned = strfence.StreamChunker(8)
+        expected = owned.push(b"caf\xc3\xa9!") + owned.finish()
+        self.assertEqual(expected, ["caf\u00e9!"])
+        self.assertEqual(chunker.push(b"caf\xc3\xa9!") + chunker.finish(), expected)
+        self.assertEqual(chunker.total_bytes, owned.total_bytes)
+
+    def test_views_outside_the_borrowed_scratch_are_ordinary_input(self):
+        # Only the first `max_bytes` bytes of a longer loan are scratch, so a disjoint suffix
+        # is ordinary input, emitted like an owned chunker's.
+        loan = bytearray(b"0123456789abcdef")
+        chunker = strfence.StreamChunker(8, buffer=loan)
+        self.assertEqual(loan, b"\x00" * 8 + b"89abcdef")
+        owned = strfence.StreamChunker(8)
+        self.assertEqual(chunker.push(memoryview(loan)[8:16]), owned.push(bytes(loan[8:16])))
+        self.assertEqual(chunker.finish(), owned.finish())
+        # An owned chunker borrows nothing, so any `bytearray` view is ordinary input.
+        other = memoryview(bytearray(b"caf\xc3\xa9!"))
+        owned = strfence.StreamChunker(8)
+        self.assertEqual(owned.push(other[0:3]) + owned.push(other[3:]) + owned.finish(), ["caf\u00e9!"])
+        other.release()
 
     def test_chunk_writer_refuses_input_aliasing_its_borrowed_scratch(self):
         sink = io.BytesIO()
-        buf = bytearray(8)
-        writer = strfence.io.ChunkWriter(sink, max_bytes=8, buffer=buf)
-        for data in (buf, memoryview(buf)):
-            with self.subTest(view=type(data).__name__), self.assertRaises(BufferError):
+        buf = bytearray(16)
+        writer = strfence.io.ChunkWriter(sink, 8, buffer=buf)
+        for label, data in (
+            ("bytearray", buf),
+            ("memoryview", memoryview(buf)),
+            ("memoryview[1:3]", memoryview(buf)[1:3]),
+            ("memoryview[0:8]", memoryview(buf)[0:8]),
+        ):
+            with self.subTest(view=label), self.assertRaises(BufferError):
                 writer.write(data)
+        # Refused before anything reaches the sink or is counted; later writes still work.
+        self.assertEqual(sink.getvalue(), b"")
         self.assertEqual(writer.total_bytes, 0)
         self.assertEqual(writer.write(b"caf\xc3\xa9!"), 6)
         writer.close()

@@ -1,6 +1,7 @@
 //! Result objects with metadata-only `__repr__` and zero-copy buffer slicing.
 
 use core::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
@@ -126,6 +127,14 @@ impl RetainedText {
     }
 }
 
+/// Hashes exactly the fields a result's `__eq__` compares, so equal results hash equal. The
+/// `isize` is what PyO3 returns from `__hash__`; it remaps a `-1` result to `-2` itself.
+fn hash_fields(fields: impl Hash) -> isize {
+    let mut hasher = DefaultHasher::new();
+    fields.hash(&mut hasher);
+    hasher.finish() as isize
+}
+
 /// Slices `buf` from `0..end` as a zero-copy `memoryview` after validating buffer invariants.
 fn slice_buffer<'py>(
     py: Python<'py>,
@@ -190,6 +199,14 @@ impl ClampResult {
         Ok(self.end == other.end
             && self.original_len == other.original_len
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.original_len,
+            self.retained.as_str(py)?,
+        )))
     }
 
     fn __repr__(&self) -> String {
@@ -263,6 +280,15 @@ impl EscapedClampResult {
             && self.escaped_len == other.escaped_len
             && self.original_len == other.original_len
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.escaped_len,
+            self.original_len,
+            self.retained.as_str(py)?,
+        )))
     }
 
     fn __repr__(&self) -> String {
@@ -339,6 +365,16 @@ impl CsvClampResult {
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
     }
 
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.encoded_len,
+            self.needs_quoting,
+            self.original_len,
+            self.retained.as_str(py)?,
+        )))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "CsvClampResult(end={}, encoded_len={}, needs_quoting={}, original_len={}, was_truncated={})",
@@ -405,6 +441,15 @@ impl UrlClampResult {
             && self.encoded_len == other.encoded_len
             && self.original_len == other.original_len
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.encoded_len,
+            self.original_len,
+            self.retained.as_str(py)?,
+        )))
     }
 
     fn __repr__(&self) -> String {
@@ -474,6 +519,15 @@ impl Utf16ClampResult {
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
     }
 
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.utf16_len,
+            self.original_len,
+            self.retained.as_str(py)?,
+        )))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Utf16ClampResult(end={}, utf16_len={}, original_len={}, was_truncated={})",
@@ -538,6 +592,10 @@ impl EscapedWriteResult {
         self.written_bytes == other.written_bytes
             && self.raw_prefix_len == other.raw_prefix_len
             && self.original_len == other.original_len
+    }
+
+    fn __hash__(&self) -> isize {
+        hash_fields((self.written_bytes, self.raw_prefix_len, self.original_len))
     }
 
     fn __repr__(&self) -> String {
@@ -617,6 +675,15 @@ impl CsvWriteResult {
             && self.quoted == other.quoted
     }
 
+    fn __hash__(&self) -> isize {
+        hash_fields((
+            self.written_bytes,
+            self.raw_prefix_len,
+            self.original_len,
+            self.quoted,
+        ))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "CsvWriteResult(written_bytes={}, raw_prefix_len={}, quoted={}, original_len={}, was_truncated={})",
@@ -681,6 +748,10 @@ impl UrlWriteResult {
         self.written_bytes == other.written_bytes
             && self.raw_prefix_len == other.raw_prefix_len
             && self.original_len == other.original_len
+    }
+
+    fn __hash__(&self) -> isize {
+        hash_fields((self.written_bytes, self.raw_prefix_len, self.original_len))
     }
 
     fn __repr__(&self) -> String {
@@ -777,6 +848,17 @@ impl CStrWriteResult {
             && self.suffix_applied == other.suffix_applied
     }
 
+    fn __hash__(&self) -> isize {
+        hash_fields((
+            self.written_bytes,
+            self.retained_prefix_bytes,
+            self.original_len,
+            self.nul_terminated,
+            self.truncated_at_nul,
+            self.suffix_applied,
+        ))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "CStrWriteResult(written_bytes={}, retained_prefix_bytes={}, nul_terminated={}, truncated_at_nul={}, original_len={}, was_truncated={}, suffix_applied={})",
@@ -858,6 +940,15 @@ impl UntilNulPlan {
             && self.original_len == other.original_len
             && self.stopped_at_nul == other.stopped_at_nul
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.original_len,
+            self.stopped_at_nul,
+            self.retained.as_str(py)?,
+        )))
     }
 
     fn __repr__(&self) -> String {
@@ -942,6 +1033,16 @@ impl NulSanitizedClampResult {
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
     }
 
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.sanitized_len,
+            self.had_nul,
+            self.original_len,
+            self.retained.as_str(py)?,
+        )))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "NulSanitizedClampResult(end={}, sanitized_len={}, had_nul={}, original_len={}, was_truncated={})",
@@ -1021,6 +1122,16 @@ impl NulSanitizedWriteResult {
             && self.original_len == other.original_len
             && self.had_nul == other.had_nul
             && self.nul_terminated == other.nul_terminated
+    }
+
+    fn __hash__(&self) -> isize {
+        hash_fields((
+            self.written_bytes,
+            self.raw_prefix_len,
+            self.original_len,
+            self.had_nul,
+            self.nul_terminated,
+        ))
     }
 
     fn __repr__(&self) -> String {
@@ -1134,6 +1245,16 @@ impl EncodedWriteResult {
             && self.was_truncated == other.was_truncated
     }
 
+    /// Never includes `.bytes`, which `__eq__` ignores: results differing only there are equal.
+    fn __hash__(&self) -> isize {
+        hash_fields((
+            self.written_bytes,
+            self.retained_raw_bytes,
+            self.original_len,
+            self.was_truncated,
+        ))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "EncodedWriteResult(written_bytes={}, retained_raw_bytes={}, original_len={}, was_truncated={})",
@@ -1242,6 +1363,16 @@ impl BoundedWriteResult {
             && self.original_len == other.original_len
             && self.was_truncated == other.was_truncated
             && self.suffix_applied == other.suffix_applied
+    }
+
+    /// Never includes `.bytes`, which `__eq__` ignores: results differing only there are equal.
+    fn __hash__(&self) -> isize {
+        hash_fields((
+            self.retained_prefix_bytes,
+            self.original_len,
+            self.was_truncated,
+            self.suffix_applied,
+        ))
     }
 
     fn __repr__(&self) -> String {
@@ -1391,6 +1522,18 @@ impl BoundedCStrResult {
             && self.suffix_applied == other.suffix_applied
     }
 
+    /// Never includes `.bytes`, which `__eq__` ignores: results differing only there are equal.
+    fn __hash__(&self) -> isize {
+        hash_fields((
+            self.retained_raw_bytes,
+            self.original_len,
+            self.was_truncated,
+            self.nul_terminated,
+            self.had_nul,
+            self.suffix_applied,
+        ))
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "BoundedCStrResult(written_bytes={}, retained_raw_bytes={}, original_len={}, was_truncated={}, nul_terminated={}, had_nul={}, suffix_applied={})",
@@ -1440,6 +1583,10 @@ impl OwnedStreamClamp {
 
     fn __eq__(&self, other: &Self) -> bool {
         self.text == other.text && self.original_len == other.original_len
+    }
+
+    fn __hash__(&self) -> isize {
+        hash_fields((&self.text, self.original_len))
     }
 
     fn __str__(&self) -> String {

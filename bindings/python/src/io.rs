@@ -20,9 +20,7 @@ use crate::error::{
     stream_utf8_error_to_py, utf8_error_to_py,
 };
 use crate::results::OwnedStreamClamp;
-use crate::stream::{
-    ChunkStorage, ChunkerOp, ChunkerState, ScratchRange, clamp_prefix_end, run_chunker,
-};
+use crate::stream::{ChunkStorage, ChunkerOp, ChunkerState, clamp_prefix_end, run_chunker};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
@@ -248,7 +246,6 @@ fn write_all_to_sink(py: Python<'_>, sink: &Bound<'_, PyAny>, mut data: &[u8]) -
 pub struct ChunkWriter {
     chunker: ManuallyDrop<StreamChunker<'static>>,
     storage: ChunkStorage,
-    scratch: ScratchRange,
     sink: Py<PyAny>,
     sink_error: Option<PyErr>,
     max_bytes: usize,
@@ -276,6 +273,23 @@ impl Drop for ChunkWriter {
     }
 }
 
+impl ChunkWriter {
+    /// Delivers queued chunks to the sink, latching the first sink exception.
+    ///
+    /// Not a Python method: the chunks are written unchecked, so only the chunker's validated
+    /// output reaches the sink through it (`write`, `flush`, `finish` and `close`).
+    fn deliver(&mut self, py: Python<'_>, chunks: Vec<Vec<u8>>) -> PyResult<()> {
+        let sink = self.sink.bind(py);
+        for chunk in &chunks {
+            if let Err(err) = write_all_to_sink(py, sink, chunk) {
+                self.sink_error = Some(err.clone_ref(py));
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn closed_error() -> PyErr {
     PyValueError::new_err("I/O operation on closed file.")
 }
@@ -286,6 +300,9 @@ impl ChunkWriter {
     ///
     /// Pass a `bytearray` as `buffer` (at least `max_bytes` bytes) to borrow caller-managed
     /// scratch space instead of allocating it; see `strfence.StreamChunker` for the contract.
+    /// Never pass that `bytearray`, or a view overlapping its first `max_bytes` bytes, back as
+    /// `write` input: it is scratch the writer overwrites while reading the input, so doing so
+    /// raises `BufferError` without consuming anything.
     #[new]
     #[pyo3(signature = (sink, max_bytes = 8192, buffer = None))]
     fn new<'py>(
@@ -304,13 +321,11 @@ impl ChunkWriter {
             return Err(err);
         }
         let (storage, scratch) = ChunkStorage::acquire(py, max_bytes, buffer, "chunk writer")?;
-        let scratch_range = (scratch.as_ptr() as usize, scratch.len());
         let chunker =
             StreamChunker::new(scratch).map_err(|err| stream_chunk_error_to_py(py, err, None))?;
         Ok(Self {
             chunker: ManuallyDrop::new(chunker),
             storage,
-            scratch: scratch_range,
             sink: sink.clone().unbind(),
             sink_error: None,
             max_bytes,
@@ -347,19 +362,9 @@ impl ChunkWriter {
         true
     }
 
-    /// Delivers queued chunks to the sink, latching the first sink exception.
-    fn deliver(&mut self, py: Python<'_>, chunks: Vec<Vec<u8>>) -> PyResult<()> {
-        let sink = self.sink.bind(py);
-        for chunk in &chunks {
-            if let Err(err) = write_all_to_sink(py, sink, chunk) {
-                self.sink_error = Some(err.clone_ref(py));
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
     /// Accepts all of `data` on success and returns its length, delivering zero or more chunks.
+    /// Raises `BufferError` without consuming anything when `data` overlaps the borrowed
+    /// `buffer`.
     fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
         if let Some(err) = &self.sink_error {
             return Err(err.clone_ref(py));
@@ -371,7 +376,7 @@ impl ChunkWriter {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
-            self.scratch,
+            self.storage.borrowed_range(self.max_bytes),
             &mut self.total_bytes,
             &mut self.state,
             Some(data),
@@ -395,7 +400,7 @@ impl ChunkWriter {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
-            self.scratch,
+            None,
             &mut self.total_bytes,
             &mut self.state,
             None,
@@ -420,7 +425,7 @@ impl ChunkWriter {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
-            self.scratch,
+            None,
             &mut self.total_bytes,
             &mut self.state,
             None,

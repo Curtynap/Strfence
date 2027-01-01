@@ -46,6 +46,24 @@
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/python/` internal sink helper unexported, stub corrected, results
+  hashable:** `strfence.io.ChunkWriter.deliver` is no longer a Python method.
+  It wrote arbitrary bytes to the sink without the UTF-8 validation `write`
+  applies, bypassing the fail-closed contract of the class; it is now a plain
+  Rust helper. The stub-parity test compares stub and runtime members in both
+  directions and the parameter shape of every function and method, so a
+  runtime-only member or a keyword-only parameter declared positional fails it.
+  The `__init__.pyi` stub accordingly marks `output` keyword-only on `chunk`
+  and every `StreamChunker` method (matching the pyo3 signatures: passing it
+  positionally raises `TypeError`), and `ReadableBuffer`, `WritableBuffer`, and
+  `TextInput` accept `array.array`, which the runtime always did. Every result
+  class that defines `__eq__` (the fifteen `*Result`/`*Plan` types and
+  `OwnedStreamClamp`) now defines `__hash__` over exactly the fields `__eq__`
+  compares, so results can be deduplicated in sets and used as dictionary keys
+  like the Rust results (`EncodedWriteResult`, `BoundedWriteResult`, and
+  `BoundedCStrResult` hash their metadata only and never `.bytes`). The
+  borrowed-scratch aliasing check now runs on the single buffer export the
+  chunker reads through instead of a second one, and an owned chunker skips it.
 - **`bindings/c/` every declaration and every struct field documented:**
   each of the 149 `strfence_*` declarations and every field of the 25 result
   and error structs in `strfence.h` now carries its own `/** */` doc comment

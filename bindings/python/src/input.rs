@@ -280,6 +280,25 @@ where
     T: Send,
     F: FnOnce(&[u8]) -> T + Send,
 {
+    with_read_bytes_disjoint(py, data, None, f)
+}
+
+/// Runs `f` over `data` like [`with_read_bytes`], but refuses any buffer whose bytes overlap
+/// the address range `exclude` (`Some((start, len))`) with `BufferError` before `f` runs: the
+/// chunkers hold their borrowed scratch as a live `&'static mut [u8]`, so reading it back as
+/// input would alias it. The test runs on the same export `f` reads through, so nothing can
+/// move the input between the check and the read.
+pub fn with_read_bytes_disjoint<T, F>(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    exclude: Option<(*const u8, usize)>,
+    f: F,
+) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce(&[u8]) -> T + Send,
+{
+    // Immutable `bytes` never share storage with a `bytearray`, so only exporters need the check.
     if let Ok(py_bytes) = data.cast::<PyBytes>() {
         let keep = py_bytes.clone().unbind();
         let view = SendBytes::from_slice(keep.as_bytes(py));
@@ -293,7 +312,17 @@ where
     }
 
     let buf = acquire_1d_u8_buffer(py, data)?;
-    let view = SendBytes::from_raw(buf.buf_ptr().cast::<u8>(), buf.len_bytes());
+    let ptr: *const u8 = buf.buf_ptr().cast::<u8>();
+    let len = buf.len_bytes();
+    if let Some((exclude_ptr, exclude_len)) = exclude {
+        if ranges_overlap(ptr, len, exclude_ptr, exclude_len) {
+            buf.release(py);
+            return Err(PyBufferError::new_err(
+                "input buffer overlaps the chunker's borrowed scratch buffer",
+            ));
+        }
+    }
+    let view = SendBytes::from_raw(ptr, len);
     let out = py.detach(move || {
         // SAFETY: `buf` pins the exporter until `buf.release(py)` below.
         let bytes = unsafe { view.as_bytes() };
@@ -301,34 +330,6 @@ where
     });
     buf.release(py);
     Ok(out)
-}
-
-/// Runs `f` over `data` like `with_read_bytes`, but refuses any buffer whose bytes overlap the
-/// address range `scratch` (`(start, len)`) without running `f`: the chunkers hold that range
-/// as a live `&'static mut [u8]`, so reading it back as input would alias their scratch.
-pub fn with_read_bytes_outside<T, F>(
-    py: Python<'_>,
-    data: &Bound<'_, PyAny>,
-    scratch: (usize, usize),
-    f: F,
-) -> PyResult<T>
-where
-    T: Send,
-    F: FnOnce(&[u8]) -> T + Send,
-{
-    // Immutable `bytes` never share storage with a `bytearray`, so only exporters need the check.
-    if data.cast::<PyBytes>().is_err() {
-        let buf = acquire_1d_u8_buffer(py, data)?;
-        let ptr = buf.buf_ptr().cast::<u8>();
-        let len = buf.len_bytes();
-        buf.release(py);
-        if ranges_overlap(ptr, len, scratch.0 as *const u8, scratch.1) {
-            return Err(PyBufferError::new_err(
-                "input buffer overlaps the chunker's working buffer",
-            ));
-        }
-    }
-    with_read_bytes(py, data, f)
 }
 
 /// Runs `f` exactly once over a validated `&str` view of `data` while releasing the GIL.
