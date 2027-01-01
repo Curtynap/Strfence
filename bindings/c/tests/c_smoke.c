@@ -22,8 +22,29 @@ static void on_chunk(const uint8_t *chunk, size_t chunk_len, void *user_data) {
 }
 
 int main(void) {
-    assert(strcmp(strfence_version(), "0.0.4") == 0);
+    /* Diagnostics: the library reports the header's version, every enumerator names itself,
+     * a code outside the enum is a defined "UNKNOWN" rather than undefined behaviour, and
+     * the C codes behind the names are pinned. */
+    assert(strcmp(strfence_version(), STRFENCE_VERSION_STRING) == 0);
     assert(strcmp(strfence_status_name(STRFENCE_STATUS_OK), "OK") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_NULL_POINTER), "NULL_POINTER") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_LENGTH_OVERFLOW), "LENGTH_OVERFLOW") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_INVALID_ARGUMENT), "INVALID_ARGUMENT") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_INVALID_UTF8), "INVALID_UTF8") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_ZERO_LIMIT), "ZERO_LIMIT") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_CHARACTER_TOO_WIDE), "CHARACTER_TOO_WIDE") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_BUFFER_TOO_SMALL), "BUFFER_TOO_SMALL") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_OFFSET_OVERFLOW), "OFFSET_OVERFLOW") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_STREAM_FINISHED), "STREAM_FINISHED") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_INTERNAL_ERROR), "INTERNAL_ERROR") == 0);
+    assert(strcmp(strfence_status_name(11), "UNKNOWN") == 0);
+    assert(strcmp(strfence_status_name((uint32_t)-1), "UNKNOWN") == 0);
+    assert(strcmp(strfence_status_name(UINT32_MAX), "UNKNOWN") == 0);
+    assert(STRFENCE_STATUS_INVALID_ARGUMENT == 3);
+    assert(STRFENCE_STATUS_ZERO_LIMIT == 5);
+    assert(STRFENCE_STATUS_OFFSET_OVERFLOW == 8);
+    assert(STRFENCE_STATUS_STREAM_FINISHED == 9);
+    assert(STRFENCE_STATUS_INTERNAL_ERROR == 10);
 
     /* Core truncate & suffix + error details */
     {
@@ -323,6 +344,14 @@ int main(void) {
         assert(strfence_stream_clamper_finish(hc, &sres, &serr) == STRFENCE_STATUS_OK);
         assert(sres.retained_len == 2);
         strfence_stream_clamper_deinit(hc);
+
+        /* The heap constructor reports which of its two NULL causes occurred. */
+        StrfenceStatus cst = STRFENCE_STATUS_INTERNAL_ERROR;
+        assert(strfence_stream_clamper_new_with_status(SIZE_MAX, &cst) == NULL);
+        assert(cst == STRFENCE_STATUS_LENGTH_OVERFLOW);
+        StrfenceStreamClamper *hnew = strfence_stream_clamper_new_with_status(4, &cst);
+        assert(hnew != NULL && cst == STRFENCE_STATUS_OK);
+        strfence_stream_clamper_free(hnew);
 
         assert(strfence_stream_chunker_sizeof() <= STRFENCE_STREAM_CHUNKER_SIZE);
         assert(strfence_stream_chunker_alignof() <= STRFENCE_STREAM_CHUNKER_ALIGN);

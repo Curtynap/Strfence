@@ -299,7 +299,11 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   pairs. Enforces strict non-null pointer and `PTRDIFF_MAX` length checks,
   rejects overlapping buffers, catches Rust panics at the `extern "C"`
   boundary (`STRFENCE_STATUS_INTERNAL_ERROR`), and keeps all status/error
-  outputs free of payload bytes. Build and test offline from the checkout
+  outputs free of payload bytes. `strfence_status_name` takes a plain
+  `uint32_t` and returns `"UNKNOWN"` for codes outside `StrfenceStatus`
+  instead of undefined behaviour, and `STRFENCE_VERSION_MAJOR`/`_MINOR`/`_PATCH`
+  and `STRFENCE_VERSION_STRING` let a consumer compare its header with
+  `strfence_version()`. Build and test offline from the checkout
   root with `cargo test --offline --manifest-path bindings/c/Cargo.toml`, run
   the C smoke test on Linux, macOS, and Windows with
   `python3 -EB dev/c_smoke.py`, and install the header and static library

@@ -129,9 +129,15 @@ was initialized — never pass such handles to `*_free`.
 - **Unwind & privacy safety:** All FFI entrypoints catch unexpected Rust panics
   at the `extern "C"` boundary (`STRFENCE_STATUS_INTERNAL_ERROR`) and never
   include input payload bytes in diagnostics or status strings.
+- **Status and version diagnostics:** `strfence_status_name` takes a plain
+  `uint32_t` and returns `"UNKNOWN"` for codes outside `StrfenceStatus`
+  instead of undefined behaviour, and `STRFENCE_VERSION_MAJOR`/`_MINOR`/`_PATCH`
+  and `STRFENCE_VERSION_STRING` let a consumer compare its header with
+  `strfence_version()`.
 - **Opaque heap handle lifecycles:**
   - `strfence_utf8_validator_new` / `strfence_utf8_validator_free`
-  - `strfence_stream_clamper_new` / `strfence_stream_clamper_free`
+  - `strfence_stream_clamper_new` / `strfence_stream_clamper_new_with_status`
+    (reports why a NULL return happened) / `strfence_stream_clamper_free`
   - `strfence_stream_chunker_new` / `strfence_stream_chunker_free`
   Calling `*_free(NULL)` is a safe no-op. `finish` finalizes stream state
   without freeing the handle; callers must still call `*_free` once.

@@ -27,7 +27,10 @@ extern "C" {
 #endif
 
 /**
- * Strfence C99/C11 FFI bindings (v0.0.4).
+ * Strfence C99/C11 FFI bindings. The library version is available at compile time as
+ * the `STRFENCE_VERSION_MAJOR`/`_MINOR`/`_PATCH` macros and `STRFENCE_VERSION_STRING`
+ * next to `strfence_version` below, so a consumer can compare its header with the
+ * library it links against.
  *
  * General contracts:
  * - Strict non-null contract: unless explicitly marked "optional, may be NULL",
@@ -108,7 +111,14 @@ typedef enum StrfenceStatus {
     STRFENCE_STATUS_ZERO_LIMIT = 5,
     /** A UTF-8 scalar exceeded the requested chunk size limit. */
     STRFENCE_STATUS_CHARACTER_TOO_WIDE = 6,
-    /** Stream chunker buffer size was below the minimum 4-byte scalar width. */
+    /**
+     * A supplied buffer was smaller than required. Returned by the chunker constructors
+     * (`strfence_stream_chunker_new`, `_init`, `_init_alloc`) when the chunk buffer is below
+     * the 4-byte scalar width (its size is in `StrfenceStreamChunkError.provided_bytes`) and by
+     * `strfence_stream_clamper_copy` when `dst_len < retained_len` (no payload is written).
+     * Never returned by `*_write_into`, `*_writer_*`, or `strfence_cstr_write_*`: an
+     * undersized `dst` returns STRFENCE_STATUS_OK with `was_truncated = true`.
+     */
     STRFENCE_STATUS_BUFFER_TOO_SMALL = 7,
     /** Cumulative stream length would overflow uint64_t. */
     STRFENCE_STATUS_OFFSET_OVERFLOW = 8,
@@ -384,11 +394,32 @@ typedef void (*StrfenceChunkCallback)(const uint8_t *chunk, size_t chunk_len, vo
 /* Version & Diagnostics                                                      */
 /* -------------------------------------------------------------------------- */
 
-/** Returns static NUL-terminated crate version string (e.g., "0.0.4"). */
+/*
+ * Library version. Keep the three numbers in step with the `strfence-ffi` package version;
+ * the Rust tests compare them with the package version and the C smoke test compares
+ * `STRFENCE_VERSION_STRING` with `strfence_version()`. The string is derived from the
+ * numbers through the two helper levels below because a direct `#major` inside the outer
+ * macro would stringify the macro names instead of their values.
+ */
+#define STRFENCE_VERSION_MAJOR 0
+#define STRFENCE_VERSION_MINOR 0
+#define STRFENCE_VERSION_PATCH 4
+#define STRFENCE_STR_(x) #x
+#define STRFENCE_VERSION_STR_(major, minor, patch) \
+    STRFENCE_STR_(major) "." STRFENCE_STR_(minor) "." STRFENCE_STR_(patch)
+#define STRFENCE_VERSION_STRING \
+    STRFENCE_VERSION_STR_(STRFENCE_VERSION_MAJOR, STRFENCE_VERSION_MINOR, STRFENCE_VERSION_PATCH)
+
+/** Returns the static NUL-terminated crate version string, equal to `STRFENCE_VERSION_STRING`. */
 const char *strfence_version(void);
 
-/** Returns static ASCII name for a `StrfenceStatus` code (never contains payload). */
-const char *strfence_status_name(StrfenceStatus status);
+/**
+ * Returns a static ASCII name for a `StrfenceStatus` code (never contains payload).
+ * `status` is a plain integer, not a `StrfenceStatus` by value: any value that is not one
+ * of the `StrfenceStatus` enumerators (a truncated, sign-extended, or newer code) returns
+ * "UNKNOWN" rather than being undefined behaviour.
+ */
+const char *strfence_status_name(uint32_t status);
 
 /* -------------------------------------------------------------------------- */
 /* Core UTF-8 Truncation & Lossless Chunking                                  */
@@ -534,9 +565,25 @@ void strfence_utf8_validator_deinit(StrfenceUtf8Validator *storage);
 
 /**
  * Creates a streaming UTF-8 validator and prefix clamper owning an internal
- * `max_bytes` buffer. Returns NULL on allocation failure or `max_bytes > PTRDIFF_MAX`.
+ * `max_bytes` buffer. Returns NULL when `max_bytes > PTRDIFF_MAX`
+ * (`STRFENCE_STATUS_LENGTH_OVERFLOW`) or when the buffer allocation fails
+ * (`STRFENCE_STATUS_INTERNAL_ERROR`); `strfence_stream_clamper_new_with_status`
+ * reports which of the two occurred.
  */
 StrfenceStreamClamper *strfence_stream_clamper_new(size_t max_bytes);
+
+/**
+ * Creates a clamper like `strfence_stream_clamper_new` and reports why a NULL return
+ * happened. When `out_status` is non-NULL it is zeroed on entry and holds
+ * `STRFENCE_STATUS_OK` with a handle, or otherwise `STRFENCE_STATUS_LENGTH_OVERFLOW` when
+ * `max_bytes > PTRDIFF_MAX` or `STRFENCE_STATUS_INTERNAL_ERROR` when the buffer allocation
+ * fails or an internal panic was caught. A misaligned `out_status` cannot be written, so
+ * the call fails with NULL and leaves it untouched.
+ */
+StrfenceStreamClamper *strfence_stream_clamper_new_with_status(
+    size_t max_bytes,
+    StrfenceStatus *out_status /* optional, may be NULL */
+);
 
 /** Frees a `StrfenceStreamClamper`. NULL is a safe no-op. */
 void strfence_stream_clamper_free(StrfenceStreamClamper *handle);
@@ -647,7 +694,16 @@ StrfenceStatus strfence_stream_chunker_max_bytes(
     size_t *out_max_bytes
 );
 
-/** Returns cumulative valid input bytes accepted by the chunker. */
+/**
+ * Returns the chunker byte counter in `*out_total_bytes`. The counter is maintained by
+ * this C layer (`strfence::stream::StreamChunker` has no `total_bytes`) under the same
+ * rule as the Python binding, and it never moves backwards: after each
+ * `strfence_stream_chunker_push` that returns STRFENCE_STATUS_OK it is the sum of the
+ * pushed `chunk_len` values, including the bytes of a partial scalar still carried; after
+ * a push that returns STRFENCE_STATUS_INVALID_UTF8 it is the larger of the previous value
+ * and `out_error.utf8.valid_up_to`. Errors from `strfence_stream_chunker_flush`/`_finish`
+ * and STRFENCE_STATUS_STREAM_FINISHED leave it unchanged.
+ */
 StrfenceStatus strfence_stream_chunker_total_bytes(
     const StrfenceStreamChunker *handle,
     uint64_t *out_total_bytes

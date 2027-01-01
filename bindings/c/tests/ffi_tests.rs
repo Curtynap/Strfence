@@ -3,32 +3,236 @@ use core::ptr;
 
 use strfence_ffi::*;
 
+/// Returns the integer body of `#define <name> <value>` in `text`.
+fn define_value<'a>(text: &'a str, name: &str) -> &'a str {
+    let prefix = format!("#define {name} ");
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("{name} is not defined"))
+        .trim()
+}
+
+/// Returns the `version` declared by the `[package]` table of a Cargo manifest.
+fn manifest_package_version(manifest: &str) -> &str {
+    let after_package = manifest
+        .split_once("[package]")
+        .expect("manifest has a [package] table")
+        .1;
+    let table = after_package.split("\n[").next().unwrap_or(after_package);
+    let line = table
+        .lines()
+        .find(|line| line.trim_start().starts_with("version"))
+        .expect("[package] declares a version");
+    line.split('"').nth(1).expect("version is a quoted string")
+}
+
 #[test]
 fn version_and_status_names_never_contain_payload() {
     let ver = unsafe { CStr::from_ptr(strfence_version()) }
         .to_str()
         .unwrap();
-    assert_eq!(ver, "0.0.4");
+    assert_eq!(ver, env!("CARGO_PKG_VERSION"));
 
-    for status in [
-        StrfenceStatus::Ok,
-        StrfenceStatus::NullPointer,
-        StrfenceStatus::LengthOverflow,
-        StrfenceStatus::InvalidArgument,
-        StrfenceStatus::InvalidUtf8,
-        StrfenceStatus::ZeroLimit,
-        StrfenceStatus::CharacterTooWide,
-        StrfenceStatus::BufferTooSmall,
-        StrfenceStatus::OffsetOverflow,
-        StrfenceStatus::StreamFinished,
-        StrfenceStatus::InternalError,
+    // Every enumerator: discriminant, checked decoder and name agree across the boundary.
+    for (status, code, name) in [
+        (StrfenceStatus::Ok, 0, "OK"),
+        (StrfenceStatus::NullPointer, 1, "NULL_POINTER"),
+        (StrfenceStatus::LengthOverflow, 2, "LENGTH_OVERFLOW"),
+        (StrfenceStatus::InvalidArgument, 3, "INVALID_ARGUMENT"),
+        (StrfenceStatus::InvalidUtf8, 4, "INVALID_UTF8"),
+        (StrfenceStatus::ZeroLimit, 5, "ZERO_LIMIT"),
+        (StrfenceStatus::CharacterTooWide, 6, "CHARACTER_TOO_WIDE"),
+        (StrfenceStatus::BufferTooSmall, 7, "BUFFER_TOO_SMALL"),
+        (StrfenceStatus::OffsetOverflow, 8, "OFFSET_OVERFLOW"),
+        (StrfenceStatus::StreamFinished, 9, "STREAM_FINISHED"),
+        (StrfenceStatus::InternalError, 10, "INTERNAL_ERROR"),
     ] {
-        let name = unsafe { CStr::from_ptr(strfence_status_name(status)) }
+        assert_eq!(status as u32, code);
+        assert_eq!(StrfenceStatus::from_code(code), Some(status));
+        let decoded = unsafe { CStr::from_ptr(strfence_status_name(code)) }
             .to_str()
             .unwrap();
-        assert!(!name.is_empty());
-        assert!(name.is_ascii());
+        assert_eq!(decoded, name);
+        assert!(decoded.is_ascii());
     }
+
+    // Codes outside the enum decode to a defined name instead of undefined behaviour.
+    assert_eq!(StrfenceStatus::from_code(11), None);
+    assert_eq!(StrfenceStatus::from_code(u32::MAX), None);
+    for code in [11_u32, 12, 42, 256, 1000, 0x8000_0000, u32::MAX] {
+        let name = unsafe { CStr::from_ptr(strfence_status_name(code)) }
+            .to_str()
+            .unwrap();
+        assert_eq!(name, "UNKNOWN");
+    }
+}
+
+#[test]
+fn header_version_macros_match_the_manifest() {
+    let components: Vec<&str> = env!("CARGO_PKG_VERSION").split('.').collect();
+    assert_eq!(
+        components.len(),
+        3,
+        "the header macros cover major.minor.patch"
+    );
+    let header = include_str!("../include/strfence.h");
+    for (name, component) in [
+        ("STRFENCE_VERSION_MAJOR", 0),
+        ("STRFENCE_VERSION_MINOR", 1),
+        ("STRFENCE_VERSION_PATCH", 2),
+    ] {
+        assert_eq!(define_value(header, name), components[component], "{name}");
+    }
+
+    // The root crate and the bindings crate move in lockstep.
+    let root = include_str!("../../../Cargo.toml");
+    assert_eq!(manifest_package_version(root), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn short_destination_writers_truncate_instead_of_buffer_too_small() {
+    let mut err = StrfenceUtf8Error::default();
+
+    // `STRFENCE_STATUS_BUFFER_TOO_SMALL` is a stream-handle error: every `*_write_into`
+    // reports an undersized `dst` as plain truncation.
+    let mut dst = [0_u8; 3];
+    let mut json = StrfenceEscapedWriteResult::default();
+    assert_eq!(
+        unsafe {
+            strfence_json_write_into(
+                dst.as_mut_ptr(),
+                dst.len(),
+                b"a\"bcdef".as_ptr(),
+                7,
+                &mut json,
+                &mut err,
+            )
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(json.written_bytes, 3);
+    assert!(json.was_truncated);
+    assert_eq!(&dst, b"a\\\"");
+
+    let mut dst = [0_u8; 2];
+    let mut csv = StrfenceCsvWriteResult::default();
+    assert_eq!(
+        unsafe {
+            strfence_csv_write_into(
+                dst.as_mut_ptr(),
+                dst.len(),
+                b"a\"b".as_ptr(),
+                3,
+                &mut csv,
+                &mut err,
+            )
+        },
+        StrfenceStatus::Ok
+    );
+    // A quoting trigger that would not fit makes CSV keep the unquoted prefix instead.
+    assert_eq!(csv.written_bytes, 1);
+    assert!(!csv.quoted);
+    assert!(csv.was_truncated);
+
+    // Escape sequences stay atomic: the writer stops after the last one that fits.
+    let mut dst = [0_u8; 4];
+    let mut url = StrfenceUrlWriteResult::default();
+    assert_eq!(
+        unsafe {
+            strfence_url_write_into(
+                dst.as_mut_ptr(),
+                dst.len(),
+                b"a b".as_ptr(),
+                3,
+                &mut url,
+                &mut err,
+            )
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(url.written_bytes, 4);
+    assert_eq!(&dst, b"a%20");
+    assert!(url.was_truncated);
+
+    let mut dst = [0_u8; 6];
+    let mut xml = StrfenceXmlWriteResult::default();
+    assert_eq!(
+        unsafe {
+            strfence_xml_write_into(
+                dst.as_mut_ptr(),
+                dst.len(),
+                b"a&b".as_ptr(),
+                3,
+                &mut xml,
+                &mut err,
+            )
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(xml.written_bytes, 6);
+    assert_eq!(&dst, b"a&amp;");
+    assert!(xml.was_truncated);
+
+    // The NUL-terminated writer reserves the last byte for its terminator.
+    let mut dst = [0_u8; 2];
+    let mut cstr = StrfenceCStrWriteResult::default();
+    assert_eq!(
+        unsafe {
+            strfence_cstr_write_prefix(
+                dst.as_mut_ptr(),
+                dst.len(),
+                b"caf\xc3\xa9".as_ptr(),
+                5,
+                &mut cstr,
+                &mut err,
+            )
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(cstr.written_bytes, 1);
+    assert_eq!(&dst, b"c\0");
+    assert!(cstr.nul_terminated);
+    assert!(cstr.was_truncated);
+
+    // The chunker constructors are one of the two sites that do return it
+    // (`strfence_stream_clamper_copy` is the other; see the clamper lifecycle test).
+    let mut chunk_err = StrfenceStreamChunkError::default();
+    let mut status = StrfenceStatus::Ok;
+    assert!(unsafe { strfence_stream_chunker_new(3, &mut status, &mut chunk_err) }.is_null());
+    assert_eq!(status, StrfenceStatus::BufferTooSmall);
+    assert_eq!(chunk_err.provided_bytes, 3);
+}
+
+#[test]
+fn clamper_new_with_status_reports_the_failure_cause() {
+    // `SIZE_MAX` is above `PTRDIFF_MAX`: refused before any allocation is attempted.
+    let mut status = StrfenceStatus::InvalidUtf8;
+    assert!(unsafe { strfence_stream_clamper_new_with_status(usize::MAX, &mut status) }.is_null());
+    assert_eq!(status, StrfenceStatus::LengthOverflow);
+
+    // Success overwrites the caller's previous value with OK.
+    status = StrfenceStatus::InternalError;
+    let clamper = unsafe { strfence_stream_clamper_new_with_status(4, &mut status) };
+    assert!(!clamper.is_null());
+    assert_eq!(status, StrfenceStatus::Ok);
+    let mut cap = 0_usize;
+    assert_eq!(
+        unsafe { strfence_stream_clamper_max_bytes(clamper, &mut cap) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(cap, 4);
+    unsafe { strfence_stream_clamper_free(clamper) };
+
+    // The out-parameter is optional.
+    let bare = unsafe { strfence_stream_clamper_new_with_status(4, ptr::null_mut()) };
+    assert!(!bare.is_null());
+    unsafe { strfence_stream_clamper_free(bare) };
+
+    // A misaligned `out_status` cannot receive a status; the call fails and leaves it alone.
+    let mut raw = [0_u8; core::mem::size_of::<StrfenceStatus>() + 1];
+    let misaligned = unsafe { raw.as_mut_ptr().add(1) }.cast::<StrfenceStatus>();
+    assert!(unsafe { strfence_stream_clamper_new_with_status(4, misaligned) }.is_null());
+    assert!(raw.iter().all(|byte| *byte == 0));
 }
 
 #[test]
@@ -515,6 +719,120 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
     );
     assert_eq!(state.1, StrfenceStatus::InvalidArgument);
     unsafe { strfence_stream_chunker_free(guard_chunker) };
+}
+
+/// One chunker step together with the status and byte counter it must leave behind.
+#[derive(Debug)]
+enum CounterStep {
+    Push(&'static [u8], StrfenceStatus, u64),
+    Flush(StrfenceStatus, u64),
+    Finish(StrfenceStatus, u64),
+}
+
+/// Runs `steps` on a fresh chunker with chunk limit `max_bytes`, once in callback mode and
+/// once in pull mode, asserting every expected status and counter value. Returns the recorded
+/// `out_error` of each step for the callback run and for the pull run.
+fn assert_counter_rule(
+    max_bytes: usize,
+    steps: &[CounterStep],
+) -> [Vec<StrfenceStreamChunkError>; 2] {
+    let mut recorded = [Vec::new(), Vec::new()];
+    for ((callback_mode, mode), errors) in [(true, "callback"), (false, "pull")]
+        .into_iter()
+        .zip(recorded.iter_mut())
+    {
+        let mut status = StrfenceStatus::Ok;
+        let mut err = StrfenceStreamChunkError::default();
+        let chunker = unsafe { strfence_stream_chunker_new(max_bytes, &mut status, &mut err) };
+        assert!(!chunker.is_null(), "{mode} mode");
+        assert_eq!(status, StrfenceStatus::Ok);
+        let mut collected: Vec<String> = Vec::new();
+        let cb: StrfenceChunkCallback = if callback_mode {
+            Some(collect_chunk)
+        } else {
+            None
+        };
+        let ctx = (&raw mut collected).cast::<core::ffi::c_void>();
+        let mut total = 0_u64;
+        for step in steps {
+            let (got, want_status, want_total) = unsafe {
+                match step {
+                    CounterStep::Push(bytes, want_status, want_total) => (
+                        strfence_stream_chunker_push(
+                            chunker,
+                            bytes.as_ptr(),
+                            bytes.len(),
+                            cb,
+                            ctx,
+                            &mut err,
+                        ),
+                        *want_status,
+                        *want_total,
+                    ),
+                    CounterStep::Flush(want_status, want_total) => (
+                        strfence_stream_chunker_flush(chunker, cb, ctx, &mut err),
+                        *want_status,
+                        *want_total,
+                    ),
+                    CounterStep::Finish(want_status, want_total) => (
+                        strfence_stream_chunker_finish(chunker, cb, ctx, &mut err),
+                        *want_status,
+                        *want_total,
+                    ),
+                }
+            };
+            errors.push(err);
+            assert_eq!(got, want_status, "{step:?} in {mode} mode");
+            assert_eq!(
+                unsafe { strfence_stream_chunker_total_bytes(chunker, &mut total) },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(total, want_total, "after {step:?} in {mode} mode");
+        }
+        unsafe { strfence_stream_chunker_free(chunker) };
+    }
+    recorded
+}
+
+#[test]
+fn chunker_byte_counter_never_moves_backwards() {
+    use CounterStep::{Finish, Flush, Push};
+    let ok = StrfenceStatus::Ok;
+    let invalid = StrfenceStatus::InvalidUtf8;
+    let finished = StrfenceStatus::StreamFinished;
+
+    // (i) The bytes of a partial scalar still carried count.
+    assert_counter_rule(4, &[Push(b"caf\xc3", ok, 4)]);
+
+    // (ii) A finish() error leaves the counter unchanged although valid_up_to is only 3.
+    let errors = assert_counter_rule(4, &[Push(b"abc\xc3", ok, 4), Finish(invalid, 4)]);
+    for run in &errors {
+        assert_eq!(run[1].utf8.valid_up_to, 3);
+    }
+
+    // (iii) A push error never lowers the counter to its valid_up_to of 2.
+    let errors = assert_counter_rule(4, &[Push(b"ab\xe2\x82", ok, 4), Push(b"\xff", invalid, 4)]);
+    for run in &errors {
+        assert_eq!(run[1].utf8.valid_up_to, 2);
+    }
+
+    // (iv) A valid_up_to above the previous counter is adopted.
+    let errors = assert_counter_rule(4, &[Push(b"abcdef\xff", invalid, 6)]);
+    for run in &errors {
+        assert_eq!(run[0].utf8.valid_up_to, 6);
+    }
+
+    // (v) STREAM_FINISHED leaves the counter unchanged.
+    assert_counter_rule(
+        4,
+        &[
+            Push(b"abcd", ok, 4),
+            Finish(ok, 4),
+            Push(b"x", finished, 4),
+            Flush(finished, 4),
+            Finish(finished, 4),
+        ],
+    );
 }
 
 #[test]

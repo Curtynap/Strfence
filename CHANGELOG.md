@@ -4,6 +4,18 @@
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/c/` status and version diagnostics:** `strfence_status_name` now
+  takes a `uint32_t` and returns `"UNKNOWN"` for any code outside
+  `StrfenceStatus` (source- and ABI-compatible; previously undefined
+  behaviour). The header exposes `STRFENCE_VERSION_MAJOR`, `_MINOR`, `_PATCH`,
+  and `STRFENCE_VERSION_STRING`; the runtime string comes from
+  `CARGO_PKG_VERSION` instead of a hand-written literal, and tests tie the
+  macros, the root manifest, and `strfence_version()` together.
+  `strfence_stream_clamper_new_with_status` reports why a heap clamper
+  constructor returned NULL, the `STRFENCE_STATUS_BUFFER_TOO_SMALL` docs list
+  its sites, and `strfence_stream_chunker_total_bytes` follows one rule in
+  both bindings: a failed push never lowers the counter below what earlier
+  pushes accepted.
 - **`bindings/c/` (`strfence-ffi`):** Add standalone zero-dependency C99/C11
   FFI bindings (`bindings/c/include/strfence.h`, `staticlib`/`cdylib`/`rlib`)
   exposing UTF-8 truncation, suffix reservation, stack-allocated

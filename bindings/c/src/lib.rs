@@ -57,7 +57,9 @@ use strfence::{
     clamp_utf8_for_suffix, floor_char_boundary, truncate_utf8,
 };
 
-const VERSION_CSTR: &[u8] = b"0.0.4\0";
+/// The `strfence-ffi` crate version, the same value `dev/install_c_bindings.py` writes into
+/// `strfence.pc` and the CMake package.
+const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 static EMPTY_BYTES: [u8; 1] = [0];
 const CHUNK_CURSOR_MAGIC: u64 = 0x5354_5246_4348_4B31;
 
@@ -106,6 +108,29 @@ pub enum StrfenceStatus {
     StreamFinished = 9,
     /// Unexpected internal panic caught at FFI boundary.
     InternalError = 10,
+}
+
+impl StrfenceStatus {
+    /// Returns the status whose C code is `code`, or `None` when `code` is not a discriminant.
+    ///
+    /// An integer from C must pass through here before it is matched as a [`StrfenceStatus`]:
+    /// a fieldless enum received by value is undefined behaviour for an invalid discriminant.
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Ok),
+            1 => Some(Self::NullPointer),
+            2 => Some(Self::LengthOverflow),
+            3 => Some(Self::InvalidArgument),
+            4 => Some(Self::InvalidUtf8),
+            5 => Some(Self::ZeroLimit),
+            6 => Some(Self::CharacterTooWide),
+            7 => Some(Self::BufferTooSmall),
+            8 => Some(Self::OffsetOverflow),
+            9 => Some(Self::StreamFinished),
+            10 => Some(Self::InternalError),
+            _ => None,
+        }
+    }
 }
 
 /// Strict UTF-8 validation failure details for finite slices.
@@ -704,20 +729,25 @@ pub extern "C" fn strfence_version() -> *const c_char {
 }
 
 /// Returns a static ASCII name for `status` (never includes payload bytes).
+///
+/// `status` is taken as a plain integer, never as a [`StrfenceStatus`] by value: a code that is
+/// not one of the enum's discriminants (truncated, sign-extended, or newer) yields `"UNKNOWN"`
+/// instead of undefined behaviour.
 #[unsafe(no_mangle)]
-pub extern "C" fn strfence_status_name(status: StrfenceStatus) -> *const c_char {
-    let name: &'static [u8] = match status {
-        StrfenceStatus::Ok => b"OK\0",
-        StrfenceStatus::NullPointer => b"NULL_POINTER\0",
-        StrfenceStatus::LengthOverflow => b"LENGTH_OVERFLOW\0",
-        StrfenceStatus::InvalidArgument => b"INVALID_ARGUMENT\0",
-        StrfenceStatus::InvalidUtf8 => b"INVALID_UTF8\0",
-        StrfenceStatus::ZeroLimit => b"ZERO_LIMIT\0",
-        StrfenceStatus::CharacterTooWide => b"CHARACTER_TOO_WIDE\0",
-        StrfenceStatus::BufferTooSmall => b"BUFFER_TOO_SMALL\0",
-        StrfenceStatus::OffsetOverflow => b"OFFSET_OVERFLOW\0",
-        StrfenceStatus::StreamFinished => b"STREAM_FINISHED\0",
-        StrfenceStatus::InternalError => b"INTERNAL_ERROR\0",
+pub extern "C" fn strfence_status_name(status: u32) -> *const c_char {
+    let name: &'static [u8] = match StrfenceStatus::from_code(status) {
+        Some(StrfenceStatus::Ok) => b"OK\0",
+        Some(StrfenceStatus::NullPointer) => b"NULL_POINTER\0",
+        Some(StrfenceStatus::LengthOverflow) => b"LENGTH_OVERFLOW\0",
+        Some(StrfenceStatus::InvalidArgument) => b"INVALID_ARGUMENT\0",
+        Some(StrfenceStatus::InvalidUtf8) => b"INVALID_UTF8\0",
+        Some(StrfenceStatus::ZeroLimit) => b"ZERO_LIMIT\0",
+        Some(StrfenceStatus::CharacterTooWide) => b"CHARACTER_TOO_WIDE\0",
+        Some(StrfenceStatus::BufferTooSmall) => b"BUFFER_TOO_SMALL\0",
+        Some(StrfenceStatus::OffsetOverflow) => b"OFFSET_OVERFLOW\0",
+        Some(StrfenceStatus::StreamFinished) => b"STREAM_FINISHED\0",
+        Some(StrfenceStatus::InternalError) => b"INTERNAL_ERROR\0",
+        None => b"UNKNOWN\0",
     };
     name.as_ptr().cast::<c_char>()
 }
@@ -1477,6 +1507,11 @@ pub unsafe extern "C" fn strfence_stream_clamper_deinit(storage: *mut StrfenceSt
 }
 
 /// Creates a streaming UTF-8 clamper retaining at most `max_bytes` bytes.
+///
+/// Returns null when `max_bytes > PTRDIFF_MAX` (which
+/// [`strfence_stream_clamper_init_alloc`] reports as `STRFENCE_STATUS_LENGTH_OVERFLOW`) or when
+/// the prefix buffer cannot be allocated (`STRFENCE_STATUS_INTERNAL_ERROR`);
+/// [`strfence_stream_clamper_new_with_status`] tells the two apart.
 #[unsafe(no_mangle)]
 pub extern "C" fn strfence_stream_clamper_new(max_bytes: usize) -> *mut StrfenceStreamClamper {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1491,6 +1526,52 @@ pub extern "C" fn strfence_stream_clamper_new(max_bytes: usize) -> *mut Strfence
         }
     }))
     .unwrap_or(None)
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Creates a streaming UTF-8 clamper like [`strfence_stream_clamper_new`], reporting why a
+/// null return happened.
+///
+/// `*out_status` is zeroed on entry when `out_status` is non-null and holds the construction
+/// status on return: `STRFENCE_STATUS_OK` with a handle, otherwise the reason the handle is
+/// null (`STRFENCE_STATUS_LENGTH_OVERFLOW` when `max_bytes > PTRDIFF_MAX`;
+/// `STRFENCE_STATUS_INTERNAL_ERROR` when the prefix buffer cannot be allocated or a panic was
+/// caught). A misaligned `out_status` cannot be written; the call then fails with null and
+/// leaves it untouched.
+///
+/// # Safety
+///
+/// `out_status` may be null or aligned writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_stream_clamper_new_with_status(
+    max_bytes: usize,
+    out_status: *mut StrfenceStatus,
+) -> *mut StrfenceStreamClamper {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if unsafe { clear_optional(out_status) }.is_err() {
+            return None;
+        }
+        let mut storage = Box::<StrfenceStreamClamper>::new_uninit();
+        // SAFETY: The fresh `Box` provides valid, aligned, writable storage.
+        let status = unsafe { strfence_stream_clamper_init_alloc(storage.as_mut_ptr(), max_bytes) };
+        if !out_status.is_null() {
+            // SAFETY: Non-null and aligned because `clear_optional` succeeded above.
+            unsafe { out_status.write(status) };
+        }
+        if status == StrfenceStatus::Ok {
+            // SAFETY: `strfence_stream_clamper_init_alloc` succeeded, so `storage` is initialized.
+            Some(Box::into_raw(unsafe { storage.assume_init() }))
+        } else {
+            None
+        }
+    }))
+    .unwrap_or_else(|_| {
+        if !out_status.is_null() && out_status.is_aligned() {
+            // SAFETY: Checked non-null and aligned.
+            unsafe { out_status.write(StrfenceStatus::InternalError) };
+        }
+        None
+    })
     .unwrap_or(ptr::null_mut())
 }
 
@@ -2071,7 +2152,15 @@ pub unsafe extern "C" fn strfence_stream_chunker_max_bytes(
     })
 }
 
-/// Returns cumulative valid bytes accepted by `handle`.
+/// Returns the byte counter of `handle` in `*out_total_bytes`.
+///
+/// The counter is maintained by this C layer (`strfence::stream::StreamChunker` has no
+/// `total_bytes`) and never moves backwards. After each [`strfence_stream_chunker_push`] that
+/// returns `STRFENCE_STATUS_OK` it is the sum of the pushed `chunk_len` values, including the
+/// bytes of a partial scalar still carried. After a push that returns
+/// `STRFENCE_STATUS_INVALID_UTF8` it is the larger of the previous value and
+/// `out_error.utf8.valid_up_to`. Errors from `flush`/`finish` and
+/// `STRFENCE_STATUS_STREAM_FINISHED` leave it unchanged.
 ///
 /// # Safety
 ///
@@ -2128,12 +2217,7 @@ unsafe fn chunker_run(
     };
     match op(chunker, &mut emit) {
         Ok(()) => StrfenceStatus::Ok,
-        Err(err) => {
-            if let StreamChunkError::InvalidUtf8(utf8_err) = err {
-                inner.total_bytes = utf8_err.valid_up_to();
-            }
-            unsafe { record_stream_chunk_error(out_error, err) }
-        }
+        Err(err) => unsafe { record_stream_chunk_error(out_error, err) },
     }
 }
 
@@ -2167,18 +2251,27 @@ pub unsafe extern "C" fn strfence_stream_chunker_push(
         let Ok(mut inner) = handle_ref.inner.try_borrow_mut() else {
             return StrfenceStatus::InvalidArgument;
         };
+        // The counter follows the rule the Python binding applies: it only moves forwards.
         let mut pushed_ok = false;
+        let mut invalid_up_to: Option<u64> = None;
         let status = unsafe {
             chunker_run(&mut inner, cb, user_data, out_error, |chunker, emit| {
                 let res = chunker.push(bytes, emit);
-                if res.is_ok() {
-                    pushed_ok = true;
+                match &res {
+                    Ok(()) => pushed_ok = true,
+                    Err(StreamChunkError::InvalidUtf8(utf8_err)) => {
+                        invalid_up_to = Some(utf8_err.valid_up_to());
+                    }
+                    Err(_) => {}
                 }
                 res
             })
         };
         if pushed_ok {
             inner.total_bytes = inner.total_bytes.saturating_add(bytes.len() as u64);
+        }
+        if let Some(valid_up_to) = invalid_up_to {
+            inner.total_bytes = inner.total_bytes.max(valid_up_to);
         }
         status
     })
