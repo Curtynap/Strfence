@@ -20,7 +20,9 @@ use crate::error::{
     stream_utf8_error_to_py, utf8_error_to_py,
 };
 use crate::results::OwnedStreamClamp;
-use crate::stream::{ChunkStorage, ChunkerOp, ChunkerState, clamp_prefix_end, run_chunker};
+use crate::stream::{
+    ChunkStorage, ChunkerOp, ChunkerState, ScratchRange, clamp_prefix_end, run_chunker,
+};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
@@ -246,6 +248,7 @@ fn write_all_to_sink(py: Python<'_>, sink: &Bound<'_, PyAny>, mut data: &[u8]) -
 pub struct ChunkWriter {
     chunker: ManuallyDrop<StreamChunker<'static>>,
     storage: ChunkStorage,
+    scratch: ScratchRange,
     sink: Py<PyAny>,
     sink_error: Option<PyErr>,
     max_bytes: usize,
@@ -301,11 +304,13 @@ impl ChunkWriter {
             return Err(err);
         }
         let (storage, scratch) = ChunkStorage::acquire(py, max_bytes, buffer, "chunk writer")?;
+        let scratch_range = (scratch.as_ptr() as usize, scratch.len());
         let chunker =
             StreamChunker::new(scratch).map_err(|err| stream_chunk_error_to_py(py, err, None))?;
         Ok(Self {
             chunker: ManuallyDrop::new(chunker),
             storage,
+            scratch: scratch_range,
             sink: sink.clone().unbind(),
             sink_error: None,
             max_bytes,
@@ -366,6 +371,7 @@ impl ChunkWriter {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
+            self.scratch,
             &mut self.total_bytes,
             &mut self.state,
             Some(data),
@@ -389,6 +395,7 @@ impl ChunkWriter {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
+            self.scratch,
             &mut self.total_bytes,
             &mut self.state,
             None,
@@ -413,6 +420,7 @@ impl ChunkWriter {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
+            self.scratch,
             &mut self.total_bytes,
             &mut self.state,
             None,

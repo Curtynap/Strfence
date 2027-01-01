@@ -1602,6 +1602,37 @@ class TestBorrowedChunkerBuffers(unittest.TestCase):
         self.assertIn("buffer='borrowed'", repr(writer))
         self.assertNotIn("secret", repr(writer))
 
+    def test_input_aliasing_the_borrowed_scratch_is_refused_without_side_effects(self):
+        # The chunker holds the first `max_bytes` bytes as live exclusive scratch, so reading the
+        # same memory back as input would alias it; every overlapping view is refused up front.
+        buf = bytearray(16)
+        chunker = strfence.StreamChunker(4, buffer=buf)
+        for data in (buf, memoryview(buf), memoryview(buf)[1:3]):
+            with self.subTest(view=type(data).__name__), self.assertRaises(BufferError):
+                chunker.push(data)
+        # Refused before any byte is consumed: nothing is buffered or counted.
+        self.assertEqual(chunker.total_bytes, 0)
+        self.assertEqual(chunker.flush(), [])
+        self.assertEqual(chunker.push(b"ok!"), [])
+        self.assertEqual(chunker.flush(), ["ok!"])
+        # Bytes beyond the lent prefix are not scratch, so a view of them is ordinary input.
+        buf[4:6] = b"ab"
+        self.assertEqual(chunker.push(memoryview(buf)[4:6]) + chunker.finish(), ["ab"])
+        owned = strfence.StreamChunker(4)
+        self.assertEqual(owned.push(b"ab") + owned.finish(), ["ab"])
+
+    def test_chunk_writer_refuses_input_aliasing_its_borrowed_scratch(self):
+        sink = io.BytesIO()
+        buf = bytearray(8)
+        writer = strfence.io.ChunkWriter(sink, max_bytes=8, buffer=buf)
+        for data in (buf, memoryview(buf)):
+            with self.subTest(view=type(data).__name__), self.assertRaises(BufferError):
+                writer.write(data)
+        self.assertEqual(writer.total_bytes, 0)
+        self.assertEqual(writer.write(b"caf\xc3\xa9!"), 6)
+        writer.close()
+        self.assertEqual(sink.getvalue(), b"caf\xc3\xa9!")
+
 
 if __name__ == "__main__":
     unittest.main()

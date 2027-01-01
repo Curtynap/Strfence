@@ -31,7 +31,11 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
   `bytearray` stays alive, is zeroed initially, has unspecified contents
   afterwards, and raises `BufferError` on any resize until the chunker is
   garbage-collected; give each chunker its own buffer, and do not write to it
-  from other threads while the chunker is alive.
+  from other threads while the chunker is alive. Passing that `bytearray`, or
+  a view overlapping its first `max_bytes` bytes, back as input to `push` or
+  `write` also raises `BufferError`, before any byte is consumed: the chunker
+  holds those bytes as live scratch, so reading them back as input would alias
+  it. A view of bytes beyond the lent prefix is ordinary input.
 - **CPython only.** Wheels target CPython 3.9–3.14 including free-threaded
   3.14t. PyPy is unsupported: the bindings read CPython's PEP 393 string
   representation and use the buffer protocol, which PyO3 does not provide on

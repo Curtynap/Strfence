@@ -12,7 +12,9 @@ use crate::error::{
     BufferTooSmallError, StreamFinishedError, chunk_error_to_py, stream_chunk_error_to_py,
     stream_utf8_error_to_py, utf8_error_to_py,
 };
-use crate::input::{SendBytes, acquire_1d_u8_buffer, extract_py_str_view, with_read_bytes};
+use crate::input::{
+    SendBytes, acquire_1d_u8_buffer, extract_py_str_view, with_read_bytes, with_read_bytes_outside,
+};
 use crate::results::{ClampResult, RetainedText};
 
 /// Output element type selected per call for chunk iterators and stream chunkers.
@@ -594,11 +596,16 @@ impl ChunkStorage {
     }
 }
 
+/// `(start, len)` address range of a chunker's working buffer. A caller can hand a borrowed
+/// `bytearray` back as input, so `push` and `write` refuse any input that overlaps this range.
+pub(crate) type ScratchRange = (usize, usize);
+
 /// Pull-based lossless UTF-8 stream chunker backed by `strfence::stream::StreamChunker`.
 #[pyclass(module = "strfence._strfence")]
 pub struct StreamChunker {
     chunker: ManuallyDrop<strfence::stream::StreamChunker<'static>>,
     storage: ChunkStorage,
+    scratch: ScratchRange,
     max_bytes: usize,
     total_bytes: u64,
     state: ChunkerState,
@@ -637,13 +644,15 @@ pub(crate) enum ChunkerOp {
 
 /// Runs one chunker operation with the GIL released, returning the raw emitted chunks and the
 /// core result. Only `push` updates `total_bytes`/`state` on failure (matching the original
-/// per-method bookkeeping: `flush` and `finish` leave both untouched).
+/// per-method bookkeeping: `flush` and `finish` leave both untouched). Input that overlaps
+/// `scratch` is refused with `BufferError` before the operation runs.
 /// Raw chunks emitted by one chunker step plus the core result for that step.
 pub(crate) type ChunkRunOutput = (Vec<Vec<u8>>, Result<(), strfence::stream::StreamChunkError>);
 
 pub(crate) fn run_chunker(
     py: Python<'_>,
     chunker: &mut strfence::stream::StreamChunker<'static>,
+    scratch: ScratchRange,
     total: &mut u64,
     state: &mut ChunkerState,
     input: Option<&Bound<'_, PyAny>>,
@@ -674,7 +683,7 @@ pub(crate) fn run_chunker(
         (out, res)
     };
     match input {
-        Some(data) => with_read_bytes(py, data, run),
+        Some(data) => with_read_bytes_outside(py, data, scratch, run),
         None => Ok(py.detach(|| run(&[]))),
     }
 }
@@ -688,7 +697,9 @@ impl StreamChunker {
     /// allocation is made, the first `max_bytes` bytes are used as scratch (zeroed on
     /// construction, unspecified afterwards), and the `bytearray` cannot be resized until
     /// the chunker is garbage-collected (`BufferError`). Do not write to it from other
-    /// threads while the chunker is alive.
+    /// threads while the chunker is alive. Passing that `bytearray`, or a view overlapping its
+    /// first `max_bytes` bytes, back as `push` input raises `BufferError` without consuming
+    /// anything: the chunker holds those bytes as live scratch.
     #[new]
     #[pyo3(signature = (max_bytes, buffer = None))]
     fn new<'py>(
@@ -703,11 +714,13 @@ impl StreamChunker {
             return Err(err);
         }
         let (storage, scratch) = ChunkStorage::acquire(py, max_bytes, buffer, "stream chunker")?;
+        let scratch_range = (scratch.as_ptr() as usize, scratch.len());
         let chunker = strfence::stream::StreamChunker::new(scratch)
             .map_err(|err| stream_chunk_error_to_py(py, err, None))?;
         Ok(Self {
             chunker: ManuallyDrop::new(chunker),
             storage,
+            scratch: scratch_range,
             max_bytes,
             total_bytes: 0,
             state: ChunkerState::Open,
@@ -743,6 +756,7 @@ impl StreamChunker {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
+            self.scratch,
             &mut self.total_bytes,
             &mut self.state,
             Some(data),
@@ -762,6 +776,7 @@ impl StreamChunker {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
+            self.scratch,
             &mut self.total_bytes,
             &mut self.state,
             None,
@@ -781,6 +796,7 @@ impl StreamChunker {
         let (chunks, res) = run_chunker(
             py,
             &mut self.chunker,
+            self.scratch,
             &mut self.total_bytes,
             &mut self.state,
             None,

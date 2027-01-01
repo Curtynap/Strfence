@@ -4,6 +4,13 @@
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/python/` borrowed scratch can no longer alias the input:**
+  `StreamChunker.push` and `strfence.io.ChunkWriter.write` raise `BufferError`,
+  before consuming any byte, when the input is the `bytearray` lent as
+  `buffer=` or a view overlapping its first `max_bytes` bytes. The chunker
+  holds those bytes as a live exclusive scratch slice, so reading them back as
+  input was undefined behaviour (a copy between overlapping ranges). Views of
+  bytes beyond the lent prefix remain ordinary input.
 - **`bindings/c/` per-scalar hygiene and bounded writer capacity:** Adds
   `strfence_hygiene_is_bidi_control`,
   `strfence_hygiene_is_unsafe_display_control`, and

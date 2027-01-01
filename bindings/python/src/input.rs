@@ -303,6 +303,34 @@ where
     Ok(out)
 }
 
+/// Runs `f` over `data` like `with_read_bytes`, but refuses any buffer whose bytes overlap the
+/// address range `scratch` (`(start, len)`) without running `f`: the chunkers hold that range
+/// as a live `&'static mut [u8]`, so reading it back as input would alias their scratch.
+pub fn with_read_bytes_outside<T, F>(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    scratch: (usize, usize),
+    f: F,
+) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce(&[u8]) -> T + Send,
+{
+    // Immutable `bytes` never share storage with a `bytearray`, so only exporters need the check.
+    if data.cast::<PyBytes>().is_err() {
+        let buf = acquire_1d_u8_buffer(py, data)?;
+        let ptr = buf.buf_ptr().cast::<u8>();
+        let len = buf.len_bytes();
+        buf.release(py);
+        if ranges_overlap(ptr, len, scratch.0 as *const u8, scratch.1) {
+            return Err(PyBufferError::new_err(
+                "input buffer overlaps the chunker's working buffer",
+            ));
+        }
+    }
+    with_read_bytes(py, data, f)
+}
+
 /// Runs `f` exactly once over a validated `&str` view of `data` while releasing the GIL.
 ///
 /// `str` input uses the PEP 393 / cached UTF-8 view; byte buffers are validated as strict UTF-8
@@ -334,7 +362,12 @@ where
 
 /// Returns `true` if two non-empty byte ranges overlap in address space.
 #[inline]
-fn ranges_overlap(a_ptr: *const u8, a_len: usize, b_ptr: *const u8, b_len: usize) -> bool {
+pub(crate) fn ranges_overlap(
+    a_ptr: *const u8,
+    a_len: usize,
+    b_ptr: *const u8,
+    b_len: usize,
+) -> bool {
     if a_len == 0 || b_len == 0 {
         return false;
     }
