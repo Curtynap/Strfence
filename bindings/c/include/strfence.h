@@ -1277,8 +1277,8 @@ StrfenceStatus strfence_hygiene_is_bidi_control(uint32_t codepoint, bool *out);
 
 /**
  * Mirrors `strfence::hygiene::is_unsafe_display_control`: writes `true` to `out` when
- * `codepoint` is a C0 control other than `\t`, `\n`, `\r`, ASCII DEL, a C1 control
- * (`U+0080..=U+009F`), or a bidirectional control.
+ * `codepoint` is a C0 control other than `\t`, `\n`, and `\r`, ASCII DEL (`\x7f`), a C1
+ * control (`U+0080..=U+009F`), or a bidirectional control.
  */
 StrfenceStatus strfence_hygiene_is_unsafe_display_control(uint32_t codepoint, bool *out);
 

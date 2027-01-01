@@ -4413,9 +4413,10 @@ pub unsafe extern "C" fn strfence_hygiene_is_bidi_control(
 }
 
 /// Classifies one code point without encoding it: writes `true` to `out` when `codepoint` is
-/// an unsafe display control (`strfence::hygiene::is_unsafe_display_control`: C0/C1 controls
-/// other than `\t`, `\n`, `\r`, ASCII DEL, or any bidirectional control). Returns
-/// `STRFENCE_STATUS_INVALID_ARGUMENT` for a non-scalar code point instead of `false`.
+/// an unsafe display control (`strfence::hygiene::is_unsafe_display_control`: C0 controls
+/// other than `\t`, `\n`, and `\r`, ASCII DEL (`\x7f`), C1 controls (`U+0080..=U+009F`), or
+/// any bidirectional control). Returns `STRFENCE_STATUS_INVALID_ARGUMENT` for a non-scalar
+/// code point instead of `false`.
 ///
 /// # Safety
 ///
