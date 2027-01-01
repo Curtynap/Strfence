@@ -1579,8 +1579,8 @@ pub unsafe extern "C" fn strfence_stream_clamper_new_with_status(
 ///
 /// # Safety
 ///
-/// `handle` must be null or a pointer returned by [`strfence_stream_clamper_new`]
-/// that has not yet been freed.
+/// `handle` must be null or a pointer returned by [`strfence_stream_clamper_new`] or
+/// [`strfence_stream_clamper_new_with_status`] that has not yet been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strfence_stream_clamper_free(handle: *mut StrfenceStreamClamper) {
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
