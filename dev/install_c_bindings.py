@@ -205,6 +205,25 @@ def find_tool(name, required):
     return path
 
 
+def find_pkg_config(required):
+    """Return a *working* ``pkg-config`` path, or ``None`` when absent, not ``required``.
+
+    Windows runner images ship a broken ``pkg-config.BAT`` shim with Strawberry Perl; a
+    tool that fails ``--version`` is treated as missing so the CMake consumer still runs.
+    """
+    path = find_tool("pkg-config", required)
+    if path is None:
+        return None
+    probe = subprocess.run([path, "--version"], capture_output=True, text=True)
+    if probe.returncode == 0:
+        return path
+    detail = (probe.stderr or probe.stdout).strip().splitlines()
+    if required:
+        raise RuntimeError(f"pkg-config at {path} is not usable: {detail[-1] if detail else 'exit ' + str(probe.returncode)}")
+    sys.stderr.write(f"note: ignoring unusable pkg-config at {path}; skipping the pkg-config consumer\n")
+    return None
+
+
 def pkg_config(pkg_config_exe, pc_dir, *arguments):
     """Return the ``pkg-config`` tokens for ``arguments`` against ``pc_dir``."""
     env = dict(os.environ)
@@ -268,7 +287,7 @@ def verify_cmake_consumer(cmake, prefix, libdir, build_dir):
 
 def verify(prefix, libdir, version, require_pkg_config=False, require_cmake=False):
     """Exercise the installed prefix as a consumer. Returns the list of checks performed."""
-    pkg_config_exe = find_tool("pkg-config", require_pkg_config)
+    pkg_config_exe = find_pkg_config(require_pkg_config)
     cmake = find_tool("cmake", require_cmake)
     if pkg_config_exe is None and cmake is None:
         raise RuntimeError("--verify found neither pkg-config nor CMake on PATH")

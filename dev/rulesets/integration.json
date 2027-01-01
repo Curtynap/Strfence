@@ -49,7 +49,7 @@
             "integration_id": 15368
           },
           {
-            "context": "Python bindings (ubuntu-latest, 3.9)",
+            "context": "Python bindings (ubuntu-24.04, 3.9)",
             "integration_id": 15368
           },
           {

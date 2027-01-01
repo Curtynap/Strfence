@@ -56,7 +56,9 @@
   release library and compiles and runs the smoke test with `cc` on POSIX
   hosts and MSVC through `vswhere` and `vcvars64` on Windows, linking the
   extra system libraries the Rust `staticlib` needs; `--compiler` and
-  `--extra-flags` support sanitizer runs.
+  `--extra-flags` support sanitizer runs. The installer ignores an unusable
+  `pkg-config` (Strawberry Perl's broken shim on Windows runner images)
+  unless one was explicitly required.
 - **`bindings/python/` API additions:** Adds `io` adapters
   (`strfence.io.clamp_reader`, `read_utf8_stream` with bounded reads and an
   `InputLimitExceededError` guard, and the file-like `ChunkWriter` that
@@ -94,9 +96,10 @@
   `dev/c_smoke.py`, and the install plus pkg-config/CMake consumer
   verification on Linux, macOS, and Windows for both toolchains; replace the
   staged-library `bindings-python` job with a nine-entry matrix
-  (`ubuntu-latest` on CPython 3.9–3.14 and free-threaded 3.14t plus
-  `macos-latest` and `windows-latest` on 3.14; the end-of-life 3.9 entry
-  stays on the last `actions/setup-python` v6 release because v7 dropped it)
+  (`ubuntu-latest` on CPython 3.10–3.14 and free-threaded 3.14t, end-of-life
+  3.9 on `ubuntu-24.04` with the last `actions/setup-python` v6 release
+  because v7 dropped it and the newest Ubuntu image ships no 3.9 build, plus
+  `macos-latest` and `windows-latest` on 3.14)
   that fetches the locked dependency set, runs Clippy, builds real wheels
   from the checkout and (on
   one entry) from a standalone sdist, and verifies each with
@@ -104,7 +107,7 @@
   nightly (Miri and AddressSanitizer over the C FFI tests, UBSan over the C
   smoke test) that is deliberately not a required check.
 - `dev/rulesets/integration.json` and `docs/launch.md` now require eleven
-  checks: the previous six plus `Python bindings (ubuntu-latest, 3.9)`,
+  checks: the previous six plus `Python bindings (ubuntu-24.04, 3.9)`,
   `(ubuntu-latest, 3.14)`, `(ubuntu-latest, 3.14t)`, `(macos-latest, 3.14)`,
   and `(windows-latest, 3.14)`; `test_verification_entrypoints.py` checks
   that every required context is a job the workflow can report.

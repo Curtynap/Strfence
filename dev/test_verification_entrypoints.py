@@ -53,7 +53,7 @@ def _python_binding_job_names(workflow):
         for os_name in map(unquote, match.group(1).split(","))
         for python in map(unquote, match.group(2).split(","))
     }
-    for os_name, python in re.findall(r"- os: (\"?[-\w]+\"?)\n\s+python: (\"?[.\w]+\"?)", job):
+    for os_name, python in re.findall(r"- os: (\"?[.\w-]+\"?)\n\s+python: (\"?[.\w-]+\"?)", job):
         names.add(f"Python bindings ({unquote(os_name)}, {unquote(python)})")
     return names
 
@@ -730,7 +730,7 @@ class VerificationEntrypointTests(unittest.TestCase):
                                "Test (ubuntu-latest, Rust stable)",
                                "Test (windows-latest, Rust stable)",
                                "Test (macos-latest, Rust stable)",
-                               "Python bindings (ubuntu-latest, 3.9)",
+                               "Python bindings (ubuntu-24.04, 3.9)",
                                "Python bindings (ubuntu-latest, 3.14)",
                                "Python bindings (ubuntu-latest, 3.14t)",
                                "Python bindings (macos-latest, 3.14)",

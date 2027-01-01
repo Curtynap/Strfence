@@ -426,8 +426,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
         include:
+          # CPython 3.9 is end of life: setup-python v7 dropped it and the newest Ubuntu
+          # image ships no 3.9 build, so this entry pins the last v6 action and Ubuntu 24.04.
+          - os: ubuntu-24.04
+            python: "3.9"
           - os: macos-latest
             python: "3.14"
           - os: windows-latest
@@ -436,8 +440,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # CPython 3.9 is end of life and setup-python v7 no longer serves it, so that one
-      # entry uses the last v6 release (ece7cb06 = v6.3.0; 6d4fd22b = v7.1.0).
+      # The end-of-life 3.9 entry uses the last setup-python v6 release
+      # (ece7cb06 = v6.3.0; 6d4fd22b = v7.1.0); see the matrix comment above.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.python != '3.9'
         with:

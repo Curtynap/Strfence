@@ -188,6 +188,30 @@ class ConsumerVerificationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 installer.verify("/opt/strfence", "lib", "0.0.4", require_pkg_config=True)
 
+    def test_verify_ignores_a_broken_pkg_config_and_fails_only_when_required(self):
+        broken = mock.Mock(returncode=1, stdout="", stderr="Can't find C:\\Strawberry\\perl\\bin\\pkg-config.BAT on PATH")
+        which = mock.Mock(side_effect=lambda name: {"pkg-config": "C:/Strawberry/perl/bin/pkg-config.BAT", "cmake": "/usr/bin/cmake"}.get(name))
+        with mock.patch.object(installer.shutil, "which", which), \
+                mock.patch.object(installer.subprocess, "run", return_value=broken), \
+                mock.patch.object(installer, "verify_cmake_consumer", return_value="CMake consumer") as cmake_consumer, \
+                mock.patch.object(installer, "verify_pkgconfig_consumer") as pkgconfig_consumer:
+            self.assertEqual(installer.verify("/opt/strfence", "lib", "0.0.4"), ["CMake consumer"])
+            with self.assertRaises(RuntimeError) as ctx:
+                installer.verify("/opt/strfence", "lib", "0.0.4", require_pkg_config=True)
+            self.assertIn("not usable", str(ctx.exception))
+        pkgconfig_consumer.assert_not_called()
+        cmake_consumer.assert_called_once()
+        working = mock.Mock(returncode=0, stdout="3.0.7\n", stderr="")
+        with mock.patch.object(installer.shutil, "which", which), \
+                mock.patch.object(installer.subprocess, "run", return_value=working), \
+                mock.patch.object(installer, "verify_pkgconfig_consumer", return_value="pkg-config consumer") as pkgconfig_consumer, \
+                mock.patch.object(installer, "verify_cmake_consumer", return_value="CMake consumer"):
+            self.assertEqual(
+                installer.verify("/opt/strfence", "lib", "0.0.4"),
+                ["pkg-config consumer", "CMake consumer"],
+            )
+        pkgconfig_consumer.assert_called_once()
+
     def test_verify_runs_whichever_tool_is_installed(self):
         with mock.patch.object(installer.shutil, "which", side_effect=lambda name: "/usr/bin/" + name if name == "cmake" else None), \
                 mock.patch.object(installer, "verify_cmake_consumer", return_value="CMake consumer") as cmake_consumer, \
