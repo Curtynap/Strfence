@@ -587,7 +587,10 @@ const char *strfence_status_name(uint32_t status);
 /* Core UTF-8 Truncation & Lossless Chunking                                  */
 /* -------------------------------------------------------------------------- */
 
-/** Validates `input` as strict UTF-8 and computes the longest prefix <= `max_bytes`. */
+/**
+ * Validates `input` as strict UTF-8 and computes the longest prefix <= `max_bytes`.
+ * `input_len` and `max_bytes` are UTF-8 bytes.
+ */
 StrfenceStatus strfence_truncate_utf8(
     const uint8_t *input,
     size_t input_len,
@@ -602,7 +605,8 @@ StrfenceStatus strfence_truncate_utf8(
  * meaningful result. Does not validate and never returns
  * STRFENCE_STATUS_INVALID_UTF8; on malformed input `retained_len` is an
  * unspecified offset within [0, min(max_bytes, input_len)] (always in bounds,
- * never undefined behaviour). Runs in O(1).
+ * never undefined behaviour). Runs in O(1). `input_len` and `max_bytes` are
+ * UTF-8 bytes.
  */
 StrfenceStatus strfence_truncate_utf8_trusted(
     const uint8_t *input,
@@ -613,7 +617,8 @@ StrfenceStatus strfence_truncate_utf8_trusted(
 
 /**
  * Validates `input` as strict UTF-8 and clamps within `max_bytes`, reserving
- * `suffix_bytes` only when truncation occurs.
+ * `suffix_bytes` only when truncation occurs. `input_len`, `max_bytes`, and
+ * `suffix_bytes` are UTF-8 bytes.
  */
 StrfenceStatus strfence_clamp_utf8_for_suffix(
     const uint8_t *input,
@@ -631,7 +636,8 @@ StrfenceStatus strfence_clamp_utf8_for_suffix(
  * meaningful result. Does not validate and never returns
  * STRFENCE_STATUS_INVALID_UTF8; on malformed input `retained_len` is an
  * unspecified offset within [0, min(max_bytes, input_len)] (always in bounds,
- * never undefined behaviour). Runs in O(1).
+ * never undefined behaviour). Runs in O(1). `input_len`, `max_bytes`, and
+ * `suffix_bytes` are UTF-8 bytes.
  */
 StrfenceStatus strfence_clamp_utf8_for_suffix_trusted(
     const uint8_t *input,
@@ -645,6 +651,7 @@ StrfenceStatus strfence_clamp_utf8_for_suffix_trusted(
  * Validates `input` upfront and initializes `cursor` for lossless chunking.
  * Fails upfront with `STRFENCE_STATUS_ZERO_LIMIT`, `STRFENCE_STATUS_INVALID_UTF8`,
  * or `STRFENCE_STATUS_CHARACTER_TOO_WIDE` before any chunks can be pulled.
+ * `input_len` and `max_bytes` are UTF-8 bytes.
  */
 StrfenceStatus strfence_chunk_utf8_init(
     StrfenceChunkCursor *cursor,
@@ -671,6 +678,7 @@ StrfenceStatus strfence_chunk_cursor_next(
  * in result only: this form validates the whole buffer first (see the Validation
  * contract), so it costs O(input_len) instead of O(1). Use
  * `strfence_floor_char_boundary_trusted` when the input is already known to be valid.
+ * `input_len` is the UTF-8 byte length of `input` and `index` a byte offset into it.
  */
 StrfenceStatus strfence_floor_char_boundary(
     const uint8_t *input,
@@ -687,7 +695,8 @@ StrfenceStatus strfence_floor_char_boundary(
  * meaningful result. Does not validate and never returns
  * STRFENCE_STATUS_INVALID_UTF8; on malformed input the boundary is an
  * unspecified offset within [0, min(index, input_len)] (always in bounds, never
- * undefined behaviour). Runs in O(1).
+ * undefined behaviour). Runs in O(1). `input_len` is the UTF-8 byte length of
+ * `input` and `index` a byte offset into it.
  */
 StrfenceStatus strfence_floor_char_boundary_trusted(
     const uint8_t *input,
@@ -698,7 +707,8 @@ StrfenceStatus strfence_floor_char_boundary_trusted(
 
 /**
  * Validates `input` and clamps to at most `max_chars` Unicode scalar values.
- * `out_result->retained_len` is the UTF-8 byte length of that prefix.
+ * `out_result->retained_len` is the UTF-8 byte length of that prefix. `input_len` is
+ * UTF-8 bytes; `max_chars` counts Unicode scalar values.
  */
 StrfenceStatus strfence_clamp_chars(
     const uint8_t *input,
@@ -710,7 +720,8 @@ StrfenceStatus strfence_clamp_chars(
 
 /**
  * Validates `input` and clamps to at most `max_chars` Unicode scalar values, reserving
- * `suffix_chars` only when `input` has more than `max_chars` scalars.
+ * `suffix_chars` only when `input` has more than `max_chars` scalars. `input_len` is
+ * UTF-8 bytes; `max_chars` and `suffix_chars` count Unicode scalar values.
  */
 StrfenceStatus strfence_clamp_chars_for_suffix(
     const uint8_t *input,
@@ -727,7 +738,8 @@ StrfenceStatus strfence_clamp_chars_for_suffix(
  * UTF-8 for a meaningful result. Does not validate and never returns
  * STRFENCE_STATUS_INVALID_UTF8; on malformed input `retained_len` is an
  * unspecified offset within [0, input_len] (always in bounds, never undefined
- * behaviour). Runs in O(max_chars).
+ * behaviour). Runs in O(max_chars). `input_len` is UTF-8 bytes; `max_chars` counts
+ * Unicode scalar values.
  */
 StrfenceStatus strfence_clamp_chars_trusted(
     const uint8_t *input,
@@ -743,7 +755,8 @@ StrfenceStatus strfence_clamp_chars_trusted(
  * validating. `input` MUST be valid UTF-8 for a meaningful result. Does not
  * validate and never returns STRFENCE_STATUS_INVALID_UTF8; on malformed input
  * `retained_len` is an unspecified offset within [0, input_len] (always in
- * bounds, never undefined behaviour). Runs in O(max_chars).
+ * bounds, never undefined behaviour). Runs in O(max_chars). `input_len` is UTF-8
+ * bytes; `max_chars` and `suffix_chars` count Unicode scalar values.
  */
 StrfenceStatus strfence_clamp_chars_for_suffix_trusted(
     const uint8_t *input,
@@ -763,7 +776,10 @@ StrfenceUtf8Validator *strfence_utf8_validator_new(void);
 /** Frees a validator created by `strfence_utf8_validator_new`. NULL is a safe no-op. */
 void strfence_utf8_validator_free(StrfenceUtf8Validator *handle);
 
-/** Validates the next chunk of bytes; latches any error fail-closed. */
+/**
+ * Validates the next chunk of bytes; latches any error fail-closed.
+ * `chunk_len` is the byte length of `chunk`.
+ */
 StrfenceStatus strfence_utf8_validator_push(
     StrfenceUtf8Validator *handle,
     const uint8_t *chunk,
@@ -813,7 +829,7 @@ void strfence_utf8_validator_deinit(StrfenceUtf8Validator *storage);
  * `max_bytes` buffer. Returns NULL when `max_bytes > PTRDIFF_MAX`
  * (`STRFENCE_STATUS_LENGTH_OVERFLOW`) or when the buffer allocation fails
  * (`STRFENCE_STATUS_INTERNAL_ERROR`); `strfence_stream_clamper_new_with_status`
- * reports which of the two occurred.
+ * reports which of the two occurred. `max_bytes` counts bytes.
  */
 StrfenceStreamClamper *strfence_stream_clamper_new(size_t max_bytes);
 
@@ -823,7 +839,7 @@ StrfenceStreamClamper *strfence_stream_clamper_new(size_t max_bytes);
  * `STRFENCE_STATUS_OK` with a handle, or otherwise `STRFENCE_STATUS_LENGTH_OVERFLOW` when
  * `max_bytes > PTRDIFF_MAX` or `STRFENCE_STATUS_INTERNAL_ERROR` when the buffer allocation
  * fails or an internal panic was caught. A misaligned `out_status` cannot be written, so
- * the call fails with NULL and leaves it untouched.
+ * the call fails with NULL and leaves it untouched. `max_bytes` counts bytes.
  */
 StrfenceStreamClamper *strfence_stream_clamper_new_with_status(
     size_t max_bytes,
@@ -845,7 +861,10 @@ StrfenceStatus strfence_stream_clamper_total_bytes(
     uint64_t *out_total_bytes
 );
 
-/** Validates `chunk` and captures leading prefix bytes into the internal buffer. */
+/**
+ * Validates `chunk` and captures leading prefix bytes into the internal buffer.
+ * `chunk_len` is the byte length of `chunk`.
+ */
 StrfenceStatus strfence_stream_clamper_push(
     StrfenceStreamClamper *handle,
     const uint8_t *chunk,
@@ -868,6 +887,7 @@ StrfenceStatus strfence_stream_clamper_finish(
  * Borrows the finalized clamped UTF-8 prefix owned by `handle`.
  * Only valid after `strfence_stream_clamper_finish` succeeds; the returned
  * pointer remains valid until `strfence_stream_clamper_free(handle)`.
+ * `*out_len` is the byte length of that prefix.
  */
 StrfenceStatus strfence_stream_clamper_data(
     const StrfenceStreamClamper *handle,
@@ -878,6 +898,7 @@ StrfenceStatus strfence_stream_clamper_data(
 /**
  * Copies the finalized clamped UTF-8 prefix into caller buffer `dst`.
  * Returns `STRFENCE_STATUS_BUFFER_TOO_SMALL` if `dst_len < retained_len`.
+ * `dst_len` is the byte length of `dst`.
  */
 StrfenceStatus strfence_stream_clamper_copy(
     const StrfenceStreamClamper *handle,
@@ -897,7 +918,8 @@ size_t strfence_stream_clamper_alignof(void);
  * borrowing `prefix_buf` (length = prefix cap) without any heap allocation. `prefix_buf` must
  * remain valid and unmodified until `strfence_stream_clamper_deinit`. After a successful
  * `strfence_stream_clamper_finish`, the retained prefix is the first `retained_len` bytes of
- * `prefix_buf` (also available via `strfence_stream_clamper_data`).
+ * `prefix_buf` (also available via `strfence_stream_clamper_data`). `prefix_buf_len` is the
+ * byte length of `prefix_buf` and the maximum retained prefix.
  */
 StrfenceStatus strfence_stream_clamper_init(
     StrfenceStreamClamper *storage,
@@ -908,7 +930,7 @@ StrfenceStatus strfence_stream_clamper_init(
 /**
  * Initializes a clamper directly in caller-provided storage, allocating an owned `max_bytes`
  * prefix buffer on the heap. Returns `STRFENCE_STATUS_LENGTH_OVERFLOW` or
- * `STRFENCE_STATUS_INTERNAL_ERROR` instead of NULL.
+ * `STRFENCE_STATUS_INTERNAL_ERROR` instead of NULL. `max_bytes` counts bytes.
  */
 StrfenceStatus strfence_stream_clamper_init_alloc(StrfenceStreamClamper *storage, size_t max_bytes);
 
@@ -923,6 +945,7 @@ void strfence_stream_clamper_deinit(StrfenceStreamClamper *storage);
  * Creates a streaming lossless UTF-8 chunker with chunk limit `max_bytes` (>= 4).
  * On failure returns NULL and sets `*out_status` (`STRFENCE_STATUS_BUFFER_TOO_SMALL`
  * if `max_bytes < 4`, or `STRFENCE_STATUS_LENGTH_OVERFLOW` / allocation error).
+ * `max_bytes` counts bytes.
  */
 StrfenceStreamChunker *strfence_stream_chunker_new(
     size_t max_bytes,
@@ -960,6 +983,7 @@ StrfenceStatus strfence_stream_chunker_total_bytes(
  * emitted chunks directly to `cb(ptr, len, user_data)`.
  * If `cb == NULL`, queues emitted chunks internally to be pulled via
  * `strfence_stream_chunker_next_chunk` (`user_data` is ignored).
+ * `chunk_len` is the byte length of `chunk`.
  */
 StrfenceStatus strfence_stream_chunker_push(
     StrfenceStreamChunker *handle,
@@ -995,7 +1019,8 @@ StrfenceStatus strfence_stream_chunker_finish(
 /**
  * Pulls the next queued chunk produced in pull mode (`cb == NULL`).
  * `*out_ptr` remains valid until the next `next_chunk`, `push`, `flush`,
- * `finish`, `recover`, or `free` call on `handle`.
+ * `finish`, `recover`, or `free` call on `handle`. `*out_len` is the byte
+ * length of the chunk.
  */
 StrfenceStatus strfence_stream_chunker_next_chunk(
     StrfenceStreamChunker *handle,
@@ -1008,7 +1033,8 @@ StrfenceStatus strfence_stream_chunker_next_chunk(
  * One-shot recovery of valid, undelivered buffered text after a stream error.
  * Sets `*out_has_data = true` once if non-empty buffered text was available;
  * subsequent calls set `*out_has_data = false`. `*out_ptr` remains valid until
- * `strfence_stream_chunker_free(handle)` or another `recover` call.
+ * `strfence_stream_chunker_free(handle)` or another `recover` call. `*out_len` is
+ * the byte length of the recovered text.
  */
 StrfenceStatus strfence_stream_chunker_recover(
     StrfenceStreamChunker *handle,
@@ -1028,6 +1054,7 @@ size_t strfence_stream_chunker_alignof(void);
  * borrowing `chunk_buf` (>= 4 bytes; its length is the maximum chunk size) without any heap
  * allocation in callback mode (`cb != NULL`). Pull mode (`cb == NULL`) still queues copies.
  * `chunk_buf` must remain valid and unmodified until `strfence_stream_chunker_deinit`.
+ * `chunk_buf_len` is the byte length of `chunk_buf` and the maximum chunk size.
  */
 StrfenceStatus strfence_stream_chunker_init(
     StrfenceStreamChunker *storage,
@@ -1039,6 +1066,7 @@ StrfenceStatus strfence_stream_chunker_init(
 /**
  * Initializes a chunker directly in caller-provided storage, allocating an owned `max_bytes`
  * chunk buffer on the heap. Returns the status and also writes it to `out_status`.
+ * `max_bytes` counts bytes.
  */
 StrfenceStatus strfence_stream_chunker_init_alloc(
     StrfenceStreamChunker *storage,
@@ -1474,7 +1502,7 @@ StrfenceStatus strfence_cstr_clamp_until_nul(
  * Like `strfence_cstr_clamp_until_nul`, but reports why the prefix ended through
  * `out_result->stopped_at_nul`: true when `input[retained_len]` is a `\0` (including one
  * exactly at `max_bytes`), false when the byte cap or the end of the input ended it. The
- * same whole-buffer Validation contract applies.
+ * same whole-buffer Validation contract applies. `input_len` and `max_bytes` are UTF-8 bytes.
  */
 StrfenceStatus strfence_cstr_clamp_until_nul_plan(
     const uint8_t *input,
@@ -1490,7 +1518,7 @@ StrfenceStatus strfence_cstr_clamp_until_nul_plan(
  * (when `suffix_bytes <= max_bytes`). A prefix that an interior `\0` stopped
  * (`stopped_at_nul`) is the complete NUL-fenced string and is returned unchanged, so append
  * a marker only when `was_truncated && !stopped_at_nul`. The same whole-buffer Validation
- * contract applies.
+ * contract applies. `input_len`, `max_bytes`, and `suffix_bytes` are UTF-8 bytes.
  */
 StrfenceStatus strfence_cstr_clamp_until_nul_for_suffix(
     const uint8_t *input,
@@ -1508,7 +1536,8 @@ StrfenceStatus strfence_cstr_clamp_until_nul_for_suffix(
  * result. Does not validate and never returns STRFENCE_STATUS_INVALID_UTF8, not
  * even for a malformed byte past the `\0`; on malformed input `retained_len` is
  * an unspecified offset within [0, min(max_bytes, input_len)] (always in bounds,
- * never undefined behaviour). Runs in O(min(max_bytes, input_len)).
+ * never undefined behaviour). Runs in O(min(max_bytes, input_len)). `input_len` and
+ * `max_bytes` are UTF-8 bytes.
  */
 StrfenceStatus strfence_cstr_clamp_until_nul_trusted(
     const uint8_t *input,
@@ -1546,7 +1575,8 @@ StrfenceStatus strfence_cstr_write_prefix(
  * (STRFENCE_STATUS_INVALID_ARGUMENT), since a C string cannot carry one. `written_bytes`
  * includes the suffix while `retained_prefix_bytes`, `dropped_bytes`, and `was_truncated`
  * describe the input alone. Pass any valid non-null pointer with `suffix_len == 0` for no
- * suffix (identical to `strfence_cstr_write_prefix`).
+ * suffix (identical to `strfence_cstr_write_prefix`). `dst_len`, `input_len`, and
+ * `suffix_len` are bytes.
  */
 StrfenceStatus strfence_cstr_write_prefix_for_suffix(
     uint8_t *dst,
@@ -1562,7 +1592,8 @@ StrfenceStatus strfence_cstr_write_prefix_for_suffix(
 /**
  * Validates the whole of `input` (see the Validation contract) and plans the longest
  * prefix whose `\0`-to-U+FFFD sanitized output fits within `max_bytes`. A malformed
- * byte past `max_bytes` still returns STRFENCE_STATUS_INVALID_UTF8.
+ * byte past `max_bytes` still returns STRFENCE_STATUS_INVALID_UTF8. `input_len` is the
+ * UTF-8 byte length of `input`; `max_bytes` counts sanitized bytes.
  */
 StrfenceStatus strfence_cstr_clamp_nul_sanitized(
     const uint8_t *input,
@@ -1576,7 +1607,8 @@ StrfenceStatus strfence_cstr_clamp_nul_sanitized(
  * Validates the whole of `input` (see the Validation contract) and plans a `\0`-to-U+FFFD
  * sanitized prefix fitting within `max_bytes`, reserving `suffix_bytes` only when
  * truncation occurs. A malformed byte past `max_bytes` still returns
- * STRFENCE_STATUS_INVALID_UTF8.
+ * STRFENCE_STATUS_INVALID_UTF8. `input_len` is the UTF-8 byte length of `input`;
+ * `max_bytes` and `suffix_bytes` count sanitized bytes.
  */
 StrfenceStatus strfence_cstr_clamp_nul_sanitized_for_suffix(
     const uint8_t *input,
@@ -1760,7 +1792,8 @@ StrfenceStatus strfence_cstr_writer_init(
  * (STRFENCE_STATUS_INVALID_UTF8 otherwise), must not contain a `\0` byte
  * (STRFENCE_STATUS_INVALID_ARGUMENT, since a C string cannot carry one), must not overlap
  * `dst` (STRFENCE_STATUS_INVALID_ARGUMENT), and must outlive the writer until
- * `strfence_cstr_writer_finish`.
+ * `strfence_cstr_writer_finish`. `dst_len` is the byte length of `dst`; `suffix_len`
+ * is the byte length of `suffix`.
  */
 StrfenceStatus strfence_cstr_writer_init_with_suffix(
     StrfenceCStrWriter *writer,
@@ -1783,8 +1816,12 @@ StrfenceStatus strfence_cstr_writer_written_bytes(const StrfenceCStrWriter *writ
 StrfenceStatus strfence_cstr_writer_retained_raw_bytes(const StrfenceCStrWriter *writer, size_t *out);
 /** Returns in `*out` the total raw bytes passed to `writer`, including dropped bytes. */
 StrfenceStatus strfence_cstr_writer_original_len(const StrfenceCStrWriter *writer, size_t *out);
-/** Returns in `*out` whether payload capacity or an interior `\0` has truncated `writer`: an
- * interior `\0` counts as truncation under both policies. */
+/**
+ * Returns in `*out` whether payload capacity or an interior `\0` has truncated `writer`.
+ * Only the `nul_sanitized = false` policy stops at an interior `\0`, and that stop counts
+ * as truncation; under `nul_sanitized = true` a `\0` is replaced with U+FFFD and reported
+ * by `strfence_cstr_writer_had_nul` alone, so there only payload capacity truncates.
+ */
 StrfenceStatus strfence_cstr_writer_was_truncated(const StrfenceCStrWriter *writer, bool *out);
 /** Returns in `*out` whether an interior `\0` has been encountered by `writer`. */
 StrfenceStatus strfence_cstr_writer_had_nul(const StrfenceCStrWriter *writer, bool *out);
@@ -1810,7 +1847,8 @@ size_t strfence_bounded_writer_alignof(void);
 /**
  * Initializes a bounded UTF-8 writer with an optional truncation `suffix` (appended only once
  * output overflows `dst_len`). Pass a valid non-null pointer such as `(const uint8_t *)""`
- * with `suffix_len == 0` for no suffix. `suffix` must outlive the writer.
+ * with `suffix_len == 0` for no suffix. `suffix` must outlive the writer. `dst_len` is
+ * the byte length of `dst`; `suffix_len` is the byte length of `suffix`.
  */
 StrfenceStatus strfence_bounded_writer_init(
     StrfenceBoundedWriter *writer,
@@ -1975,14 +2013,16 @@ StrfenceStatus strfence_hygiene_is_line_separator_control(uint32_t codepoint, bo
 /**
  * Mirrors `strfence::hygiene::BIDI_CONTROLS` (12 code points). Writes `min(cap, 12)` of
  * them to `out` as code points and `12` to `out_len`. `out` must be aligned for `uint32_t`
- * when `cap > 0`; a misaligned `out` returns STRFENCE_STATUS_INVALID_ARGUMENT.
+ * when `cap > 0`; a misaligned `out` returns STRFENCE_STATUS_INVALID_ARGUMENT. `out_len`
+ * counts code points: it always reports the full table length, whatever `cap` is.
  */
 StrfenceStatus strfence_hygiene_bidi_controls(uint32_t *out, size_t cap, size_t *out_len);
 
 /**
  * Mirrors `strfence::hygiene::LINE_SEPARATOR_CONTROLS` (`U+2028`, `U+2029`). Writes
  * `min(cap, 2)` of them to `out` as code points and `2` to `out_len`; the same `out`,
- * `cap`, and alignment rules as `strfence_hygiene_bidi_controls` apply.
+ * `cap`, and alignment rules as `strfence_hygiene_bidi_controls` apply. `out_len`
+ * counts code points: it always reports the full table length, whatever `cap` is.
  */
 StrfenceStatus strfence_hygiene_line_separator_controls(uint32_t *out, size_t cap, size_t *out_len);
 

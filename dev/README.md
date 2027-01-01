@@ -175,7 +175,7 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/test_step_summary_trial.py` | Tests for `step-summary-trial.py` budget reservation and export modes. |
 | `dev/test_verification_entrypoints.py` | Verification commands, CI workflow, package link integrity and repository privacy checks. |
 | `dev/test_verify_benchmark_archive.py` | Tests for `verify_benchmark_archive.py` receipt validation, header memory release, and tamper rejection. |
-| `dev/test_c_smoke.py` | Tests for `c_smoke.py` platform commands, the C99/C11/C17/C++17/C++20 standards matrix (builders, MSVC batch generation, and a mocked `main()` that pins the five build-and-run invocations), `native-static-libs` parsing, the header contract that every `strfence_*` declaration and every struct field carries its own `/** */` doc comment, and the CI C-FFI, installer, and sanitizer wiring. |
+| `dev/test_c_smoke.py` | Tests for `c_smoke.py` platform commands, the C99/C11/C17/C++17/C++20 standards matrix (builders, MSVC batch generation, and a mocked `main()` that pins the five build-and-run invocations), `native-static-libs` parsing, the header contract that every `strfence_*` declaration and every struct field carries its own `/** */` doc comment and that the doc of every `*_len` / `max_*` parameter states its unit, and the CI C-FFI, installer, and sanitizer wiring. |
 | `dev/test_install_c_bindings.py` | Tests for `install_c_bindings.py` metadata rendering, consumer verification, CI wiring, and a real install into a temporary prefix (requires Cargo). |
 | `dev/test_verify_wheel.py` | Tests for `verify_wheel.py` archive inspection plus the `bindings/python` packaging contract (license copies, `license-files`, committed lockfile, wheel-verifying CI job). |
 

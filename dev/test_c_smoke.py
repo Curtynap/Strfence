@@ -1,5 +1,6 @@
 """Keep the C smoke driver portable, the header's in-place storage macros MSVC-safe, every header
-declaration and struct field documented, and the CI C-FFI steps honest."""
+declaration and struct field documented with the unit of every length and budget parameter, and
+the CI C-FFI steps honest."""
 import contextlib
 import io
 from pathlib import Path
@@ -55,18 +56,27 @@ def declaration_indices(header_text):
     return [index for index, line in enumerate(header_text.split("\n")) if DECLARATION_RE.match(line)]
 
 
+def declaration_spans(lines):
+    """Return ``(index, close)`` for every ``strfence_*`` declaration in ``lines``: the line
+    holding its name and the line holding its closing ``;``."""
+    spans = []
+    for index in declaration_indices("\n".join(lines)):
+        close = index
+        while close < len(lines) and ";" not in lines[close]:
+            close += 1
+        spans.append((index, close))
+    return spans
+
+
 def declarations_without_doc(header_text):
     """Return the 1-based line numbers of the ``strfence_*`` declarations in ``header_text``
     that lack a ``/** */`` doc block of their own."""
     lines = header_text.split("\n")
     missing = []
     previous_close = None
-    for index in declaration_indices(header_text):
+    for index, close in declaration_spans(lines):
         if _lacks_own_doc(lines, index, previous_close):
             missing.append(index + 1)
-        close = index
-        while close < len(lines) and ";" not in lines[close]:
-            close += 1
         previous_close = close
     return missing
 
@@ -100,6 +110,67 @@ def fields_without_doc(header_text):
                     field_start = None
             index += 1
         index += 1
+    return missing
+
+
+# Parameters whose unit every doc must state: byte lengths and the max_* budgets.
+UNIT_PARAMETER_RE = re.compile(r"(?:_len$|^max_)")
+# A unit clause: after the backticked parameter, a linking or counting verb and, within three
+# words, the unit noun ("`input_len` is UTF-8 bytes", "`max_chars` counts Unicode scalar
+# values", "`max_units` counts UTF-16 code units"). Naming the parameter is not enough.
+UNIT_CLAUSE_RE = re.compile(
+    r"\b(?:is|are|counts?|as)\s+(?:the\s+)?(?:[A-Za-z0-9+/\-]+\s+){0,3}?"
+    r"(?:bytes?|code units?|lines?|scalars?|scalar values?|code points?)\b"
+)
+
+
+def doc_block_text(lines, start, index):
+    """Return the prose of the comment block spanning ``lines[start:index]`` without its
+    ``/** ... */`` delimiters and leading asterisks."""
+    prose = []
+    for offset, line in enumerate(lines[start:index]):
+        line = line.strip()
+        if offset == 0:
+            line = re.sub(r"^/\*\*?", "", line)
+        line = re.sub(r"\*/$", "", line).strip()
+        line = re.sub(r"^\*(?!/)", "", line).strip()
+        prose.append(line)
+    return " ".join(part for part in prose if part)
+
+
+def parameter_names(declaration_text):
+    """Return the parameter names of the declaration whose text is ``declaration_text``."""
+    body = declaration_text.split("(", 1)[1].rsplit(")", 1)[0]
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    names = []
+    for parameter in body.split(","):
+        parameter = parameter.strip()
+        if parameter and parameter != "void":
+            names.append(re.findall(r"[A-Za-z_]\w*", parameter)[-1])
+    return names
+
+
+def _states_unit(doc, parameter):
+    """Return whether some clause of ``doc`` states the unit of ``parameter`` after naming it."""
+    mention = re.compile(r"[`*>]" + re.escape(parameter) + "`")
+    for clause in re.split(r"[.;]", doc):
+        for found in mention.finditer(clause):
+            if UNIT_CLAUSE_RE.search(clause[found.end():]):
+                return True
+    return False
+
+
+def parameters_without_unit(header_text):
+    """Return ``(line, parameter)`` pairs for every ``*_len`` / ``max_*`` parameter of a
+    ``strfence_*`` declaration in ``header_text`` whose own doc block states no unit for it."""
+    lines = header_text.split("\n")
+    missing = []
+    for index, close in declaration_spans(lines):
+        start = doc_block_above(lines, index)
+        doc = "" if start is None else doc_block_text(lines, start, index)
+        for parameter in parameter_names(" ".join(lines[index:close + 1])):
+            if UNIT_PARAMETER_RE.search(parameter) and not _states_unit(doc, parameter):
+                missing.append((index + 1, parameter))
     return missing
 
 
@@ -316,6 +387,15 @@ StrfenceStatus strfence_with_trailing_comment(
  */
 StrfenceStatus strfence_after_trailing_block(void);
 
+/** Clamps `input` within `max_bytes`. `input_len` and `max_bytes` are UTF-8 bytes. */
+StrfenceStatus strfence_with_units(const uint8_t *input, size_t input_len, size_t max_bytes);
+
+/** Clamps `input` within `max_bytes` but never says what `input_len` counts. */
+StrfenceStatus strfence_unitless(const uint8_t *input, size_t input_len, size_t max_bytes);
+
+/** `input_len` is the UTF-8 byte length of `input`; the cap stays unexplained. */
+StrfenceStatus strfence_cap_unitless(const uint8_t *input, size_t input_len, size_t max_bytes);
+
 /** Result struct. */
 typedef struct StrfenceExample {
     /** Documented field. */
@@ -405,6 +485,45 @@ class HeaderContractTests(unittest.TestCase):
         # A nearest-line-ends-with-*/ test would accept the banner and the plain block.
         banner = lines[line_of("StrfenceStatus strfence_under_banner(void);") - 2]
         self.assertTrue(banner.rstrip().endswith("*/") and not banner.lstrip().startswith("/**"))
+
+    def test_every_len_and_max_parameter_states_its_unit(self):
+        self.assertEqual(parameters_without_unit(self.HEADER), [])
+        # The scan must keep seeing the length and budget parameters, or it would pass vacuously.
+        lines = self.HEADER.split("\n")
+        checked = [
+            parameter
+            for index, close in declaration_spans(lines)
+            for parameter in parameter_names(" ".join(lines[index:close + 1]))
+            if UNIT_PARAMETER_RE.search(parameter)
+        ]
+        self.assertGreaterEqual(len(checked), 126)
+        self.assertIn("input_len", checked)
+        self.assertIn("max_bytes", checked)
+        self.assertIn("chunk_len", checked)
+        self.assertIn("max_units", checked)
+
+    def test_unit_guard_requires_a_unit_clause_after_the_parameter_name(self):
+        lines = SYNTHETIC_HEADER.split("\n")
+
+        def line_of(fragment):
+            return next(number for number, line in enumerate(lines, start=1) if fragment in line)
+
+        self.assertEqual(
+            parameters_without_unit(SYNTHETIC_HEADER),
+            [
+                (line_of("StrfenceStatus strfence_unitless("), "input_len"),
+                (line_of("StrfenceStatus strfence_unitless("), "max_bytes"),
+                (line_of("StrfenceStatus strfence_cap_unitless("), "max_bytes"),
+            ],
+        )
+        self.assertEqual(parameter_names("StrfenceStatus f(uint8_t *d, size_t d_len, void);"), ["d", "d_len"])
+        self.assertEqual(parameter_names("size_t f(void);"), [])
+        # Naming the parameter, or naming it before a verb without a unit, does not count.
+        self.assertFalse(_states_unit("`max_bytes` is UTF-8 bytes and `input_len` is never given a unit", "input_len"))
+        self.assertFalse(_states_unit("`max_bytes` floored to a scalar boundary", "max_bytes"))
+        self.assertTrue(_states_unit("`input_len` and `max_bytes` are UTF-8 bytes", "max_bytes"))
+        self.assertTrue(_states_unit("`*out_utf16_len` counts UTF-16 code units", "out_utf16_len"))
+        self.assertTrue(_states_unit("`chunk_len` is the byte length of `chunk`", "chunk_len"))
 
 
 class SmokeDriverMainTests(unittest.TestCase):

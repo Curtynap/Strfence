@@ -91,7 +91,9 @@ each mode rather than only compiling it, so a header edit that drops the
 Every `strfence_*` declaration and every struct field in `strfence.h` carries
 its own `/** */` doc comment, including the units (UTF-8 bytes, UTF-16 code
 units, escaped or encoded bytes) of every `*_len` and `max_*` parameter;
-`dev/test_c_smoke.py` keeps that true.
+`dev/test_c_smoke.py` keeps that true, failing on a declaration or field
+without its own block and on a length or budget parameter whose doc names it
+without stating its unit.
 
 ## In-place handles (no heap allocation)
 

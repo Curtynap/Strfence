@@ -691,7 +691,8 @@ int main(void) {
         assert(strfence_cstr_writer_init(cw, cdst, sizeof(cdst), false) == STRFENCE_STATUS_OK);
         assert(strfence_cstr_writer_capacity(cw, &n) == STRFENCE_STATUS_OK && n == sizeof(cdst));
         assert(strfence_cstr_writer_write(cw, (const uint8_t *)"ab\0cd", 5, &err) == STRFENCE_STATUS_OK);
-        /* An interior `\0` stops the policy and counts as truncation, like a capacity stop. */
+        /* Under the until-NUL policy an interior `\0` stops the payload and counts as truncation,
+         * like a capacity stop. */
         assert(strfence_cstr_writer_written_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 2);
         assert(strfence_cstr_writer_retained_raw_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 2);
         assert(strfence_cstr_writer_original_len(cw, &n) == STRFENCE_STATUS_OK && n == 5);
@@ -699,6 +700,22 @@ int main(void) {
         assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
         assert(cr.written_bytes == 2 && cr.retained_raw_bytes == 2 && cr.original_len == 5 && cr.was_truncated && cr.had_nul);
         assert(memcmp(cdst, "ab\0", 3) == 0);
+
+        /* Under the sanitized policy an interior `\0` that fits is replaced with U+FFFD, not
+         * truncated: only `had_nul` reports it, so `was_truncated` stays false before and after
+         * finish. */
+        uint8_t ndst[8];
+        assert(strfence_cstr_writer_init(cw, ndst, sizeof(ndst), true) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"a\0b", 3, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_written_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 5);
+        assert(strfence_cstr_writer_retained_raw_bytes(cw, &n) == STRFENCE_STATUS_OK && n == 3);
+        assert(strfence_cstr_writer_original_len(cw, &n) == STRFENCE_STATUS_OK && n == 3);
+        assert(strfence_cstr_writer_was_truncated(cw, &b) == STRFENCE_STATUS_OK && !b);
+        assert(strfence_cstr_writer_had_nul(cw, &b) == STRFENCE_STATUS_OK && b);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 5 && cr.retained_raw_bytes == 3 && cr.original_len == 3 && cr.dropped_bytes == 0);
+        assert(!cr.was_truncated && cr.had_nul && cr.nul_terminated && !cr.suffix_applied);
+        assert(memcmp(ndst, "a\xEF\xBF\xBD" "b\0", 6) == 0);
 
         /* The suffix-carrying writer appends "..." only after a capacity truncation. */
         uint8_t sdst[8];

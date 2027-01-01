@@ -2216,7 +2216,8 @@ fn in_place_encoded_writers_match_core_semantics() {
         unsafe { strfence_cstr_writer_write(cptr, b"ab\0cd".as_ptr(), 5, &mut err) },
         StrfenceStatus::Ok
     );
-    // An interior `\0` stops the policy and counts as truncation, like a capacity stop.
+    // Under the until-NUL policy an interior `\0` stops the payload and counts as truncation,
+    // like a capacity stop.
     accessor!(strfence_cstr_writer_written_bytes(cptr, &mut n), n, 2);
     accessor!(strfence_cstr_writer_retained_raw_bytes(cptr, &mut n), n, 2);
     accessor!(strfence_cstr_writer_original_len(cptr, &mut n), n, 5);
@@ -2236,6 +2237,42 @@ fn in_place_encoded_writers_match_core_semantics() {
         (2, 2, 5, true, true)
     );
     assert_eq!(&cdst[..3], b"ab\0");
+
+    // Under the sanitized policy an interior `\0` that fits is replaced with U+FFFD, not
+    // truncated: only `had_nul` reports it, so `was_truncated` stays false before and after
+    // `finish`.
+    let mut ndst = [0_u8; 8];
+    assert_eq!(
+        unsafe { strfence_cstr_writer_init(cptr, ndst.as_mut_ptr(), ndst.len(), true) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_cstr_writer_write(cptr, b"a\0b".as_ptr(), 3, &mut err) },
+        StrfenceStatus::Ok
+    );
+    accessor!(strfence_cstr_writer_written_bytes(cptr, &mut n), n, 5);
+    accessor!(strfence_cstr_writer_retained_raw_bytes(cptr, &mut n), n, 3);
+    accessor!(strfence_cstr_writer_original_len(cptr, &mut n), n, 3);
+    accessor!(strfence_cstr_writer_was_truncated(cptr, &mut b), b is false);
+    accessor!(strfence_cstr_writer_had_nul(cptr, &mut b), b is true);
+    assert_eq!(
+        unsafe { strfence_cstr_writer_finish(cptr, &mut cr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        cr,
+        StrfenceBoundedCStrResult {
+            written_bytes: 5,
+            retained_raw_bytes: 3,
+            original_len: 3,
+            dropped_bytes: 0,
+            was_truncated: false,
+            nul_terminated: true,
+            had_nul: true,
+            suffix_applied: false,
+        }
+    );
+    assert_eq!(&ndst[..6], b"a\xEF\xBF\xBDb\0");
 
     // Bounded writer with suffix reservation; invalid suffix is rejected up front.
     let mut bstore = aligned_in_place_storage::<12>();

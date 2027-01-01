@@ -64,16 +64,19 @@
   (overlap or a misaligned out-pointer), and `INVALID_UTF8`.
   `strfence_cstr_clamp_until_nul` now states that `was_truncated` is true
   whenever an interior `\0` or the byte cap stopped the scan.
-  `dev/test_c_smoke.py` keeps the header that way (a declaration or field
-  without its own `/** */` block, or one block shared by two declarations,
-  fails the test). No ABI or behaviour change: comment-only header edits.
+  `dev/test_c_smoke.py` keeps the header that way: a declaration or field
+  without its own `/** */` block, one block shared by two declarations, or a
+  `*_len` / `max_*` parameter whose doc states no unit after naming it fails
+  the test. No ABI or behaviour change: comment-only header edits.
 - **`bindings/c/` writer accessors and the chunk-limit query are tested:**
   the URL, XML, and C-string in-place writers are now polled through their
   full accessor set (`*_writer_capacity`, `_written_bytes`,
   `_retained_raw_bytes`, `_original_len`, `_was_truncated`, and
   `_had_nul`/`_payload_capacity`) in both the Rust FFI tests and the C smoke
   test, agreeing with the `finish` results (an interior `\0` stop counts as
-  truncation), the `sizeof`/`alignof` queries are compared with the exact
+  truncation under the until-NUL policy, while under `nul_sanitized = true` a
+  fitted `\0` is replaced with U+FFFD and only sets `had_nul`, which both
+  harnesses now pin), the `sizeof`/`alignof` queries are compared with the exact
   Rust layout for all five writers, and `strfence_stream_chunker_max_bytes`
   is exercised for every chunker constructor plus its NULL contracts. No
   exported C function is untested any more.
