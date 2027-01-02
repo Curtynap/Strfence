@@ -182,6 +182,14 @@ class PackageMetadataTests(unittest.TestCase):
         self.assertIn("needs: privacy", job)
         self.assertIn("cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml", job)
         self.assertIn("cargo +stable test --locked --offline --no-default-features", job)
+        # The crate declares rust-version = "1.85"; one entry must prove that toolchain still
+        # builds and tests it, otherwise only stable ever compiles the Python crate.
+        self.assertIn(
+            "cargo +1.85.0 test --locked --offline --no-default-features "
+            "--manifest-path bindings/python/Cargo.toml",
+            job,
+        )
+        self.assertIn("rustup toolchain install 1.85.0 --profile minimal", job)
         self.assertIn("python -m pip wheel --no-deps --wheel-dir", job)
         self.assertIn("dev/verify_wheel.py", job)
         self.assertIn("maturin sdist", job)

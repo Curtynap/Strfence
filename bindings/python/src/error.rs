@@ -47,7 +47,7 @@ create_exception!(
     strfence,
     BufferTooSmallError,
     StrfenceError,
-    "Raised when a streaming chunker limit is smaller than 4 bytes."
+    "Raised when a streaming chunker limit is smaller than 4 bytes, or when a caller-supplied `buffer=` bytearray is shorter than `max_bytes`; exposes `provided` (the offending size)."
 );
 
 create_exception!(

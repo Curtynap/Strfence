@@ -126,6 +126,10 @@ fn check_reader(reader: &Bound<'_, PyAny>) -> PyResult<()> {
 
 /// Validates a binary reader as strict UTF-8 and retains up to `max_prefix_bytes` on a scalar
 /// boundary, optionally failing fast once the stream exceeds `max_input_bytes`.
+///
+/// Reader contract: each `read(n)` must return a bytes-like object; `None` (a non-blocking raw
+/// stream) raises `BlockingIOError` instead of ending the input early, and `InterruptedError`
+/// is retried.
 #[pyfunction]
 #[pyo3(signature = (reader, max_prefix_bytes, max_input_bytes = None))]
 fn clamp_reader(
@@ -176,6 +180,10 @@ fn read_bytes_stream(
 /// `codecs.register_error`, ...) is opt-in; the bounded input bytes are then decoded by
 /// `CPython`'s own decoder, so the result equals `data.decode("utf-8", errors)`. Unknown
 /// handler names raise `LookupError` before anything is read.
+///
+/// Reader contract: each `read(n)` must return a bytes-like object; `None` (a non-blocking raw
+/// stream) raises `BlockingIOError` instead of ending the input early, and `InterruptedError`
+/// is retried.
 #[pyfunction]
 #[pyo3(signature = (reader, max_input_bytes, errors = "strict"))]
 fn read_utf8_stream(
@@ -242,6 +250,12 @@ fn write_all_to_sink(py: Python<'_>, sink: &Bound<'_, PyAny>, mut data: &[u8]) -
 /// Mirrors the core `stream::ChunkWriter` error semantics: malformed UTF-8 and an incomplete
 /// trailing scalar at `finish` fail closed; a sink exception stops delivery immediately and
 /// latches so later calls re-raise it without invoking the sink again.
+///
+/// `sink.write(data)` return contract: an `int` means that many bytes of `data` were accepted
+/// and the remainder is written again, `None` means the whole chunk was accepted, `0` raises
+/// `OSError` ("made no progress"), a count above `len(data)` raises `OSError` ("reported more
+/// bytes than provided"), and any other value raises `TypeError`; like a sink exception, these
+/// latch.
 #[pyclass(module = "strfence._strfence")]
 pub struct ChunkWriter {
     chunker: ManuallyDrop<StreamChunker<'static>>,
@@ -363,8 +377,8 @@ impl ChunkWriter {
     }
 
     /// Accepts all of `data` on success and returns its length, delivering zero or more chunks.
-    /// Raises `BufferError` without consuming anything when `data` overlaps the borrowed
-    /// `buffer`.
+    /// The return value is the number of input bytes accepted, never a chunk count. Raises
+    /// `BufferError` without consuming anything when `data` overlaps the borrowed `buffer`.
     fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
         if let Some(err) = &self.sink_error {
             return Err(err.clone_ref(py));

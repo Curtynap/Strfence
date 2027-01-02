@@ -500,6 +500,20 @@ class TestWireBudgetsAndWriters(unittest.TestCase):
         self.assertEqual(res.end, 5)
         self.assertTrue(res.was_truncated)
 
+        # Byte input validates the whole slice (`Utf8Error` parity with `bytes.decode`) while
+        # the NUL is searched only within `max_bytes`: a bad byte beyond the cap still raises.
+        res = strfence.cstr.clamp_until_nul(b"a\x00bc", 4)
+        self.assertEqual((res.text, res.end, res.original_len, res.was_truncated), ("a", 1, 4, True))
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            strfence.cstr.clamp_until_nul(b"a\x00b\xff", 4)
+        self.assertEqual((ctx.exception.valid_up_to, ctx.exception.error_len), (3, 1))
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            strfence.cstr.clamp_until_nul(b"a\x00b\xc3", 4)
+        self.assertEqual((ctx.exception.valid_up_to, ctx.exception.error_len), (3, None))
+        with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+            strfence.cstr.clamp_until_nul(b"a\x00b\xff", 2)
+        self.assertEqual((ctx.exception.valid_up_to, ctx.exception.error_len), (3, 1))
+
         dst = bytearray(b"\xaa" * 5)
         w = strfence.cstr.write_cstr_prefix(dst, "café")
         self.assertEqual(w.written_bytes, 3)
@@ -1278,6 +1292,14 @@ class TestParityAdditions(unittest.TestCase):
         self.assertFalse(hyg.is_unsafe_display_control("\n"))
         self.assertFalse(hyg.is_unsafe_display_control("\r"))
         self.assertFalse(hyg.is_unsafe_display_control("\u2028"))
+        # The docstring must describe the predicate as implemented (`src/hygiene.rs`); it
+        # used to read as if DEL and bidi controls were exempt, the opposite of the truth.
+        doc = hyg.is_unsafe_display_control.__doc__
+        self.assertIn("DEL", doc)
+        self.assertIn("bidirectional control", doc)
+        self.assertIn("other than `\\t`, `\\n`, and `\\r`", doc)
+        self.assertNotIn("DEL, or a bidi control", doc)
+        self.assertIn("U+2028", doc)  # not flagged here: `is_line_separator_control` covers it
 
         self.assertTrue(hyg.is_line_separator_control("\u2028"))
         self.assertTrue(hyg.is_line_separator_control("\u2029"))
@@ -1702,6 +1724,67 @@ class TestIncrementalWriters(unittest.TestCase):
         with self.assertRaises(ValueError):
             strfence.cstr.CStrWriter(8, suffix=".\x00.")
 
+    def test_getters_after_finish(self):
+        # `finish()` takes the core writer out of its slot (writers.rs `WriterState::take`),
+        # so every getter that reads the writer reports 0/False afterwards, even values that
+        # were non-zero or True right before. This pins the current zeroed readings; keeping
+        # the metadata alive after `finish()` would be a behaviour change. The byte accounting
+        # lives on the returned result.
+        for cls, name in (
+            (strfence.json.JsonWriter, "JsonWriter"),
+            (strfence.url.UrlWriter, "UrlWriter"),
+            (strfence.xml.XmlWriter, "XmlWriter"),
+        ):
+            with self.subTest(writer=name):
+                w = cls(6)
+                w.write("abc")
+                w.write("defgh")  # plain ASCII passes through all three encoders 1:1
+                self.assertEqual((w.capacity, w.written_bytes, w.retained_raw_bytes), (6, 6, 6))
+                self.assertEqual((w.original_len, w.was_truncated), (8, True))
+                res = w.finish()
+                self.assertEqual(
+                    (res.text, res.original_len, res.retained_raw_bytes, res.was_truncated),
+                    ("abcdef", 8, 6, True),
+                )
+                self.assertEqual((w.capacity, w.written_bytes, w.retained_raw_bytes), (0, 0, 0))
+                self.assertEqual((w.original_len, w.was_truncated), (0, False))
+                self.assertEqual(
+                    repr(w), f"{name}(capacity=0, written_bytes=0, original_len=0, was_truncated=False)"
+                )
+
+        w = strfence.writer.BoundedWriter(7, suffix="...")
+        w.write("café")
+        w.write(" world")
+        self.assertEqual(w.original_len, 11)
+        self.assertTrue(w.was_truncated)
+        res = w.finish()
+        self.assertEqual((res.text, res.original_len, res.was_truncated), ("caf...", 11, True))
+        self.assertEqual((w.capacity, w.original_len, w.was_truncated), (0, 0, False))
+        self.assertEqual(w.suffix, "...")  # configuration outlives the consumed writer
+        self.assertEqual(repr(w), "BoundedWriter(capacity=0, original_len=0, was_truncated=False)")
+
+        w = strfence.cstr.CStrWriter(6, nul_sanitized=True, suffix="")
+        w.write("a\x00")
+        w.write("bc")
+        self.assertEqual(w.payload_capacity, 5)
+        self.assertTrue(w.had_nul)
+        res = w.finish()
+        self.assertEqual(
+            (res.original_len, res.retained_raw_bytes, res.was_truncated, res.had_nul),
+            (4, 3, True, True),
+        )
+        self.assertEqual(
+            (w.capacity, w.payload_capacity, w.written_bytes, w.retained_raw_bytes, w.original_len),
+            (0, 0, 0, 0, 0),
+        )
+        self.assertEqual((w.was_truncated, w.had_nul), (False, False))
+        self.assertTrue(w.nul_sanitized)  # configuration outlives the consumed writer
+        self.assertEqual(
+            repr(w),
+            "CStrWriter(capacity=0, written_bytes=0, original_len=0, was_truncated=False, "
+            "nul_sanitized=True, had_nul=False)",
+        )
+
 
 class TestIoAdapters(unittest.TestCase):
     def test_chunk_writer_forwards_complete_chunks(self):
@@ -1794,6 +1877,100 @@ class TestIoAdapters(unittest.TestCase):
         w.write(b"abcdef")
         w.finish()
         self.assertEqual(sink.received, b"abcdef")
+
+    def test_chunk_writer_sink_return_value_contract(self):
+        # `write_all_to_sink` (io.rs): an int counts the bytes the sink accepted and the
+        # remainder is written again, None means the whole chunk was accepted, and anything
+        # else fails closed and latches exactly like a sink exception.
+        class Recorder:
+            def __init__(self, ret):
+                self.chunks = []
+                self.calls = 0
+                self.ret = ret
+
+            def write(self, data):
+                self.calls += 1
+                self.chunks.append(bytes(data))
+                return self.ret(len(data))
+
+        # None is the custom-sink convention for a complete write; `write` still reports the
+        # accepted input length. The sink call count is deliberately not pinned: a chunk of at
+        # most `max_bytes` is held back until flush or finish.
+        sink = Recorder(lambda n: None)
+        w = strfence.ChunkWriter(sink, 4)
+        self.assertEqual(w.write(b"abcdefgh"), 8)
+        w.finish()
+        self.assertEqual(b"".join(sink.chunks), b"abcdefgh")
+        self.assertTrue(all(len(chunk) <= 4 for chunk in sink.chunks))
+
+        # 0 makes no progress; the error latches and the sink is never called again.
+        sink = Recorder(lambda n: 0)
+        w = strfence.ChunkWriter(sink, 4)
+        with self.assertRaisesRegex(OSError, "made no progress"):
+            w.write(b"abcdefgh")
+        self.assertEqual(sink.calls, 1)
+        with self.assertRaisesRegex(OSError, "made no progress"):
+            w.write(b"x")
+        with self.assertRaisesRegex(OSError, "made no progress"):
+            w.finish()
+        self.assertIsNone(w.recover())
+        self.assertEqual(sink.calls, 1)
+
+        # Claiming more than the chunk holds would silently drop the tail of the stream.
+        sink = Recorder(lambda n: n + 1)
+        w = strfence.ChunkWriter(sink, 4)
+        with self.assertRaisesRegex(OSError, "reported more bytes than provided"):
+            w.write(b"abcdefgh")
+
+        # Anything that is neither a byte count nor None is a type error, not a byte count.
+        for bad in ("1", 1.0, -1):
+            with self.subTest(returned=bad):
+                sink = Recorder(lambda n, bad=bad: bad)
+                w = strfence.ChunkWriter(sink, 4)
+                with self.assertRaisesRegex(TypeError, "must return an int byte count or None"):
+                    w.write(b"abcdefgh")
+
+    def test_reader_returning_none_is_rejected_instead_of_ending_the_input(self):
+        # `read_chunk` (io.rs): a non-blocking raw stream returning None would otherwise look
+        # like EOF and silently truncate the stream, so every reader entry point fails closed.
+        class NoneReader:
+            def read(self, n=-1):
+                return None
+
+        for entry, call in (
+            ("clamp_reader", lambda: strfence.io.clamp_reader(NoneReader(), 4)),
+            ("read_utf8_stream strict", lambda: strfence.io.read_utf8_stream(NoneReader(), 8)),
+            ("read_utf8_stream replace", lambda: strfence.io.read_utf8_stream(NoneReader(), 8, errors="replace")),
+        ):
+            with self.subTest(entry=entry), self.assertRaisesRegex(
+                BlockingIOError, r"reader\.read\(\) returned None"
+            ):
+                call()
+
+    def test_reader_interrupted_error_is_retried(self):
+        # `read_chunk` retries an InterruptedError in an unbounded loop, so the fake must raise
+        # exactly once: a reader interrupted on every call would hang the suite.
+        class InterruptedOnce:
+            def __init__(self):
+                self.reads = 0
+                self.steps = ["raise", b"ok", b""]
+
+            def read(self, n=-1):
+                self.reads += 1
+                step = self.steps.pop(0)
+                if step == "raise":
+                    raise InterruptedError("interrupted system call")
+                return step
+
+        for entry, call in (
+            ("clamp_reader", lambda r: strfence.io.clamp_reader(r, 8).text),
+            ("read_utf8_stream strict", lambda r: strfence.io.read_utf8_stream(r, 8)),
+            ("read_utf8_stream replace", lambda r: strfence.io.read_utf8_stream(r, 8, errors="replace")),
+        ):
+            with self.subTest(entry=entry):
+                reader = InterruptedOnce()
+                self.assertEqual(call(reader), "ok")
+                self.assertEqual((reader.reads, reader.steps), (3, []))
 
     def test_clamp_reader_and_read_utf8_stream(self):
         out = strfence.io.clamp_reader(io.BytesIO(b"caf\xc3\xa9 world"), 4)
@@ -1973,6 +2150,230 @@ class TestIoAdapters(unittest.TestCase):
         self.assertGreater(ticks, 0)
 
 
+def _writer_subject(make, readers):
+    """Uniform surface over an incremental writer: ``(obj, write, probe, finish)``.
+
+    ``probe`` reads every listed read-only property and ``repr``; ``finish`` reports
+    ``(output_bytes, raw_bytes_in, encoded_bytes_out, was_truncated)``.
+    """
+    obj = make()
+
+    def probe():
+        return [getattr(obj, attr) for attr in readers] + [repr(obj)]
+
+    def finish():
+        res = obj.finish()
+        return res.bytes, res.original_len, res.written_bytes, res.was_truncated
+
+    return obj, (lambda data: obj.write(data)), probe, finish
+
+
+def _stream_chunker_subject():
+    """Uniform surface over ``StreamChunker(16)``; chunks come back from ``push``/``flush``/``finish``."""
+    obj = strfence.StreamChunker(16)
+    chunks = []
+    lock = threading.Lock()
+
+    def write(data):
+        # Only the shared list is guarded: the strfence call itself must stay unserialised so
+        # the workers really do overlap on one object.
+        emitted = obj.push(data, output="bytes")
+        with lock:
+            chunks.extend(emitted)
+
+    def probe():
+        return [obj.max_bytes, obj.borrows_buffer, obj.total_bytes, repr(obj)]
+
+    def finish():
+        flushed = obj.flush(output="bytes")
+        final = obj.finish(output="bytes")
+        with lock:
+            chunks.extend(flushed)
+            chunks.extend(final)
+        return b"".join(chunks), obj.total_bytes, None, None
+
+    return obj, write, probe, finish
+
+
+def _chunk_writer_subject():
+    """Uniform surface over ``ChunkWriter(sink, 16)``; the sink collects the delivered chunks."""
+    chunks = []
+    lock = threading.Lock()
+
+    class Sink:
+        def write(self, data):
+            with lock:
+                chunks.append(bytes(data))
+            return len(data)
+
+    obj = strfence.ChunkWriter(Sink(), 16)
+
+    def probe():
+        return [obj.max_bytes, obj.borrows_buffer, obj.total_bytes, obj.closed, repr(obj)]
+
+    def finish():
+        obj.finish()
+        with lock:
+            return b"".join(chunks), obj.total_bytes, None, None
+
+    return obj, (lambda data: obj.write(data)), probe, finish
+
+
+class TestThreadSafety(unittest.TestCase):
+    """One object, one call at a time: PyO3 refuses an overlapping call instead of corrupting state."""
+
+    def test_shared_object_rejects_concurrent_access_and_stays_consistent(self):
+        # Deterministic on every build: a sink that blocks inside the writer's own `write`
+        # call pins the object's exclusive borrow, so every other call on that object must be
+        # refused with the exact PyO3 messages, and the refused calls must change nothing.
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingSink:
+            def __init__(self):
+                self.chunks = []
+
+            def write(self, data):
+                entered.set()
+                release.wait(10)
+                self.chunks.append(bytes(data))
+                return len(data)
+
+        sink = BlockingSink()
+        w = strfence.ChunkWriter(sink, 16)
+        outcome = []
+
+        def writer_thread():
+            try:
+                outcome.append(w.write(b"A" * 32))
+            except Exception as exc:  # reported through `outcome`, not threading.excepthook
+                outcome.append(exc)
+
+        t = threading.Thread(target=writer_thread, name="strfence-chunk-writer")
+        t.start()
+        try:
+            self.assertTrue(entered.wait(10), "the writer thread never reached the sink")
+            for label, call in (("write", lambda: w.write(b"B")), ("flush", lambda: w.flush())):
+                with self.subTest(call=label), self.assertRaisesRegex(RuntimeError, "^Already borrowed$"):
+                    call()
+            for label, call in (("total_bytes", lambda: w.total_bytes), ("repr", lambda: repr(w))):
+                with self.subTest(call=label), self.assertRaisesRegex(RuntimeError, "^Already mutably borrowed$"):
+                    call()
+        finally:
+            release.set()
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(outcome, [32], "the in-flight write must complete once the sink returns")
+        self.assertEqual(w.total_bytes, 32)  # the refused write(b"B") was never counted
+        self.assertEqual(w.write(b"caf\xc3"), 4)
+        self.assertEqual(w.write(b"\xa9!"), 2)
+        w.finish()
+        self.assertEqual(b"".join(sink.chunks), b"A" * 32 + b"caf\xc3\xa9!")
+        self.assertEqual(w.total_bytes, 38)
+
+    def test_concurrent_access_is_rejected_not_corrupted(self):
+        # Seven classes declare `unsafe impl Send`/`Sync` for cross-thread use: `StreamChunker`,
+        # `ChunkWriter`, and the five incremental writers. Each relies on PyO3 admitting one
+        # call per object at a time, so hammer one object of each from four threads: every
+        # call either succeeds or is refused with the exact PyO3 borrow message, a refused
+        # call changes nothing, and the finished output accounts for every accepted byte plus
+        # a serial tail. A rejection is never asserted to have happened: on a GIL build the
+        # threads may simply take turns.
+        thread_count, iterations, block = 4, 32, 16 * 1024
+        capacity = 1 << 22  # 4 MiB, zero-filled up front; 2 MiB of input fits, so nothing truncates
+        encoded_readers = ("capacity", "written_bytes", "retained_raw_bytes", "original_len", "was_truncated")
+        subjects = (
+            ("StreamChunker", _stream_chunker_subject),
+            ("ChunkWriter", _chunk_writer_subject),
+            ("JsonWriter", lambda: _writer_subject(lambda: strfence.json.JsonWriter(capacity), encoded_readers)),
+            ("UrlWriter", lambda: _writer_subject(lambda: strfence.url.UrlWriter(capacity), encoded_readers)),
+            ("XmlWriter", lambda: _writer_subject(lambda: strfence.xml.XmlWriter(capacity), encoded_readers)),
+            ("BoundedWriter", lambda: _writer_subject(
+                lambda: strfence.writer.BoundedWriter(capacity, suffix="..."),
+                ("capacity", "suffix", "original_len", "was_truncated"),
+            )),
+            ("CStrWriter", lambda: _writer_subject(
+                lambda: strfence.cstr.CStrWriter(capacity, nul_sanitized=True),
+                ("capacity", "payload_capacity", "suffix", "written_bytes", "retained_raw_bytes",
+                 "original_len", "was_truncated", "had_nul", "nul_sanitized"),
+            )),
+        )
+        letters = [bytes([ord("a") + index]) for index in range(thread_count)]
+        tail = "é".encode("utf-8")  # two raw bytes, accepted by every class; each encodes it its own way
+        tail_raw = len(tail)
+        allowed = {
+            ("write", "ok", None),
+            ("probe", "ok", None),
+            ("write", "RuntimeError", "Already borrowed"),  # a second `&mut self` call
+            ("probe", "RuntimeError", "Already mutably borrowed"),  # a `&self` read during one
+        }
+        for name, make in subjects:
+            with self.subTest(cls=name):
+                obj, write, probe, finish = make()
+                # The expected tail encoding comes from a pristine single-threaded instance.
+                _, pristine_write, _, pristine_finish = make()
+                pristine_write(tail)
+                tail_bytes, pristine_raw, _, _ = pristine_finish()
+                self.assertEqual(pristine_raw, tail_raw)
+
+                outcomes = []
+                accepted = [0] * thread_count
+                lock = threading.Lock()
+                barrier = threading.Barrier(thread_count)
+
+                def attempt(label, call):
+                    try:
+                        call()
+                    except Exception as exc:
+                        with lock:
+                            outcomes.append((label, type(exc).__name__, str(exc)))
+                        return False
+                    with lock:
+                        outcomes.append((label, "ok", None))
+                    return True
+
+                def worker(index):
+                    try:
+                        barrier.wait(30)
+                    except Exception as exc:
+                        with lock:
+                            outcomes.append(("barrier", type(exc).__name__, str(exc)))
+                        return
+                    payload = letters[index] * block
+                    for _ in range(iterations):
+                        if attempt("write", lambda: write(payload)):
+                            accepted[index] += 1
+                        if index % 2 == 0:  # half the threads interleave read-only access
+                            attempt("probe", probe)
+
+                threads = [
+                    threading.Thread(target=worker, args=(index,), name=f"strfence-{name}-{index}")
+                    for index in range(thread_count)
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(120)
+                self.assertFalse(any(t.is_alive() for t in threads), "a worker thread hung")
+
+                # Every call succeeded or was refused with exactly the PyO3 borrow message.
+                self.assertTrue(set(outcomes) <= allowed, sorted(set(outcomes) - allowed))
+                write(tail)  # serial: every worker has joined
+                output, raw, encoded, truncated = finish()
+                accepted_bytes = sum(accepted) * block
+                self.assertTrue(output.endswith(tail_bytes), "the serial tail must come last")
+                body = output[: len(output) - len(tail_bytes)]
+                self.assertEqual(len(body), accepted_bytes)
+                # The output is a permutation of the accepted letters: a refused call consumed
+                # nothing, and an accepted call lost or duplicated nothing.
+                for index, letter in enumerate(letters):
+                    self.assertEqual(body.count(letter), accepted[index] * block, f"thread {index}")
+                self.assertEqual(raw, accepted_bytes + tail_raw)
+                if encoded is not None:
+                    self.assertEqual(encoded, accepted_bytes + len(tail_bytes))
+                    self.assertFalse(truncated)
+
+
 class TestBorrowedChunkerBuffers(unittest.TestCase):
     """`buffer=bytearray(...)` lends caller-managed scratch space to a chunker instead of allocating."""
 
@@ -2040,6 +2441,11 @@ class TestBorrowedChunkerBuffers(unittest.TestCase):
                 strfence.StreamChunker(4, buffer=bad)
         explicit_default = strfence.StreamChunker(4, buffer=None)
         self.assertFalse(explicit_default.borrows_buffer)
+        # The docstring names both conditions that raise it: the chunk-limit one above and
+        # the too-short `buffer=` case (which reports the available bytes, not the limit).
+        doc = strfence.BufferTooSmallError.__doc__
+        self.assertIn("smaller than 4 bytes", doc)
+        self.assertIn("shorter than `max_bytes`", doc)
 
     def test_larger_borrowed_buffer_only_lends_its_prefix(self):
         buf = bytearray(b"\xff" * 64)

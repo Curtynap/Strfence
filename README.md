@@ -354,14 +354,16 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   caller-supplied `bytearray` as scratch space (`buffer=`) instead of
   allocating,
   `floor_char_boundary` and `truncate_chars*`, incremental writers
-  (`strfence.writer.JsonWriter`, `UrlWriter`, `XmlWriter`, `CStrWriter`,
-  `BoundedWriter`), `io` adapters (`strfence.io.clamp_reader`,
-  `read_utf8_stream`, and the file-object `ChunkWriter`), and submodules
-  `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`, and `hygiene`
-  with single-character predicates (see `bindings/python/README.md`). CI
-  builds real wheels from the checkout and from a standalone sdist for every
-  supported interpreter, installs them, and runs the test suite against the
-  installed package.
+  (`strfence.json.JsonWriter`, `strfence.url.UrlWriter`,
+  `strfence.xml.XmlWriter`, `strfence.cstr.CStrWriter`, and
+  `strfence.writer.BoundedWriter`), `io` adapters
+  (`strfence.io.clamp_reader`, `read_utf8_stream`, and the file-object
+  `ChunkWriter`), and submodules `preview`, `utf16`, `json`, `csv`, `url`,
+  `xml`, `cstr`, and `hygiene` with single-character predicates (see
+  `bindings/python/README.md`). CI builds real wheels from the checkout for
+  every supported interpreter and, on one Linux 3.14 entry, from a
+  standalone sdist; it installs the wheels and runs the test suite against
+  the installed package.
 - **One expected-output corpus for all three surfaces:**
   `tests/support/strfence-vectors.tsv` is generated from the public Rust
   core (`tests/vectors.rs` fails when it goes stale), and both bindings are

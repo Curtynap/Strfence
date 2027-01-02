@@ -489,7 +489,12 @@ class json:
     def write_json_into(dst: WritableBuffer, data: TextInput) -> EscapedWriteResult: ...
 
     class JsonWriter:
-        """Incremental RFC 8259 JSON-escaping writer over an owned ``capacity``-byte buffer."""
+        """Incremental RFC 8259 JSON-escaping writer over an owned ``capacity``-byte buffer.
+
+        After ``finish()`` the writer is consumed: ``capacity``, ``written_bytes``,
+        ``retained_raw_bytes`` and ``original_len`` read 0, ``was_truncated`` reads
+        ``False``, and the byte accounting lives on the returned result.
+        """
         def __init__(self, capacity: int) -> None: ...
         @property
         def capacity(self) -> int: ...
@@ -532,7 +537,12 @@ class url:
     def write_url_into(dst: WritableBuffer, data: TextInput) -> UrlWriteResult: ...
 
     class UrlWriter:
-        """Incremental RFC 3986 percent-encoding writer over an owned ``capacity``-byte buffer."""
+        """Incremental RFC 3986 percent-encoding writer over an owned ``capacity``-byte buffer.
+
+        After ``finish()`` the writer is consumed: ``capacity``, ``written_bytes``,
+        ``retained_raw_bytes`` and ``original_len`` read 0, ``was_truncated`` reads
+        ``False``, and the byte accounting lives on the returned result.
+        """
         def __init__(self, capacity: int) -> None: ...
         @property
         def capacity(self) -> int: ...
@@ -561,7 +571,12 @@ class xml:
     def write_xml_into(dst: WritableBuffer, data: TextInput) -> EscapedWriteResult: ...
 
     class XmlWriter:
-        """Incremental XML/HTML-escaping writer over an owned ``capacity``-byte buffer."""
+        """Incremental XML/HTML-escaping writer over an owned ``capacity``-byte buffer.
+
+        After ``finish()`` the writer is consumed: ``capacity``, ``written_bytes``,
+        ``retained_raw_bytes`` and ``original_len`` read 0, ``was_truncated`` reads
+        ``False``, and the byte accounting lives on the returned result.
+        """
         def __init__(self, capacity: int) -> None: ...
         @property
         def capacity(self) -> int: ...
@@ -608,6 +623,11 @@ class cstr:
 
         ``suffix`` is appended before the ``\\0`` only when the payload capacity, never an
         interior ``\\0`` stop, truncates the output and the suffix fits it.
+
+        After ``finish()`` the writer is consumed: ``capacity``, ``payload_capacity``,
+        ``written_bytes``, ``retained_raw_bytes`` and ``original_len`` read 0,
+        ``was_truncated`` and ``had_nul`` read ``False``, and the byte accounting lives on
+        the returned result; ``suffix`` and ``nul_sanitized`` keep their configured values.
         """
 
         def __init__(
@@ -637,7 +657,12 @@ class cstr:
 
 class writer:
     class BoundedWriter:
-        """Incremental bounded UTF-8 writer with an optional truncation suffix."""
+        """Incremental bounded UTF-8 writer with an optional truncation suffix.
+
+        After ``finish()`` the writer is consumed: ``capacity`` and ``original_len`` read
+        0, ``was_truncated`` reads ``False``, and the byte accounting lives on the returned
+        result; ``suffix`` keeps its configured value.
+        """
         def __init__(self, capacity: int, suffix: str = ...) -> None: ...
         @property
         def capacity(self) -> int: ...
@@ -687,7 +712,13 @@ class io:
         reader: ReadableStream, max_input_bytes: int, errors: Optional[str] = ...
     ) -> str: ...
     class ChunkWriter:
-        """Push-style writer delivering complete UTF-8 chunks to a binary ``sink.write``."""
+        """Push-style writer delivering complete UTF-8 chunks to a binary ``sink.write``.
+
+        ``sink.write(data)`` returns an ``int`` count of bytes accepted (the remainder is
+        written again) or ``None`` for a complete write; ``0`` raises ``OSError`` ("made no
+        progress"), a count above ``len(data)`` raises ``OSError`` ("reported more bytes than
+        provided"), any other value raises ``TypeError``, and any exception latches.
+        """
         def __init__(
             self, sink: WritableStream, max_bytes: int = ..., buffer: Optional[bytearray] = ...
         ) -> None: ...

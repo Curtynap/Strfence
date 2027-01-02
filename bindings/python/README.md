@@ -14,7 +14,8 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 - **Zero-copy byte slicing:** Result objects expose `.end` (UTF-8 byte boundary offset), `.text`, `.original_len`, `.was_truncated`, `.dropped_bytes`, and `.slice(buf)` returning a zero-copy `memoryview`. They are frozen, compare by value, and hash consistently with `__eq__`, so they work in sets and as dictionary keys.
 - **Pull-based streaming:** `Utf8StreamValidator`, `StreamClamper`, and `StreamChunker` (`push`, `flush`, `finish`, `recover`, `total_bytes`) avoid per-chunk Python callback GIL roundtrips. `StreamChunker` and `chunk()` emit `str` by default or `bytes` with `output="bytes"`, so pipelines that write to sockets or files never pay a decode. `StreamChunker(max_bytes, buffer=bytearray(...))` and `ChunkWriter(sink, max_bytes, buffer=...)` borrow caller-managed scratch space instead of allocating it.
 - **Incremental writers:** `strfence.writer.BoundedWriter`, and `strfence.json.JsonWriter`, `strfence.url.UrlWriter`, `strfence.xml.XmlWriter`, `strfence.cstr.CStrWriter` mirror the Rust `core::fmt::Write` adapters: feed text in pieces, then `finish()` returns the encoded bytes and byte-accounting metadata (`EncodedWriteResult`, `BoundedWriteResult`, `BoundedCStrResult`). `BoundedWriter(capacity, suffix="...")` and `CStrWriter(capacity, nul_sanitized=False, suffix="...")` append a truncation marker only once output overflows the capacity (for `CStrWriter`, before the `\0`, and only when the payload capacity rather than an interior `\0` truncated the output); the result's `written_bytes`, `text`, and `bytes` include the marker while `retained_prefix_bytes`/`retained_raw_bytes`, `end`, `dropped_bytes`, and `was_truncated` describe the input alone, and `suffix_applied` reports whether it was appended.
-- **`io` adapters:** `strfence.io.clamp_reader(reader, max_prefix_bytes, max_input_bytes=None)` and `strfence.io.read_utf8_stream(reader, max_input_bytes, errors="strict")` read any `read()`-style object in bounded chunks, and `strfence.io.ChunkWriter` is a file-like object (`.write` returns the chunk count, `.flush`, `.finish`, `.recover`, `.close`, context manager) that pushes lossless UTF-8 chunks of at most `max_bytes` to any binary sink. `read_utf8_stream` is the one opt-in lossy path: pass `errors="replace"`, `"ignore"`, `"surrogateescape"`, or any handler `bytes.decode` accepts to decode the bounded input through CPython's own decoder.
+- **`io` adapters:** `strfence.io.clamp_reader(reader, max_prefix_bytes, max_input_bytes=None)` and `strfence.io.read_utf8_stream(reader, max_input_bytes, errors="strict")` read any `read()`-style object in bounded chunks, and `strfence.io.ChunkWriter` is a file-like object (`.write` returns the number of bytes accepted, never a chunk count; `.flush`, `.finish`, `.recover`, `.close`, context manager) that pushes lossless UTF-8 chunks of at most `max_bytes` to any binary sink. `read_utf8_stream` is the one opt-in lossy path: pass `errors="replace"`, `"ignore"`, `"surrogateescape"`, or any handler `bytes.decode` accepts to decode the bounded input through CPython's own decoder.
+- **Fail-closed sink and reader contracts:** a `ChunkWriter` sink's `write(data)` returns an `int` count of bytes accepted (the remainder is written again), `None` for a complete write, `0` (raises `OSError`, "made no progress"), more than `len(data)` (raises `OSError`, "reported more bytes than provided"), or anything else (raises `TypeError`); any exception latches, so later `write`, `flush`, and `finish` re-raise it without calling the sink again. A reader's `read(n)` must return a bytes-like object: `None` (a non-blocking raw stream) raises `BlockingIOError` instead of ending the input early, and `InterruptedError` is retried.
 
 ## Known limitations
 
@@ -36,6 +37,15 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
   `write` also raises `BufferError`, before any byte is consumed: the chunker
   holds those bytes as live scratch, so reading them back as input would alias
   it. A view of bytes beyond the lent prefix is ordinary input.
+- **One object, one thread at a time.** `StreamChunker`, `ChunkWriter`, and
+  the `JsonWriter`/`UrlWriter`/`XmlWriter`/`BoundedWriter`/`CStrWriter`
+  classes release the GIL while working, and PyO3 admits one call per
+  object at a time: a call that arrives while another thread is inside a
+  call on the same object fails immediately with
+  `RuntimeError('Already borrowed')` for mutating methods and
+  `RuntimeError('Already mutably borrowed')` for read-only properties and
+  `repr()`. The rejected call changes nothing, so guard shared objects with
+  a lock or retry.
 - **CPython only.** Wheels target CPython 3.9–3.14 including free-threaded
   3.14t. PyPy is unsupported: the bindings read CPython's PEP 393 string
   representation and use the buffer protocol, which PyO3 does not provide on
@@ -117,9 +127,12 @@ cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
 PYO3_PYTHON=$(command -v python3) cargo +stable test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
 PYO3_PYTHON=$(command -v python3) cargo +stable clippy --locked --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
 cargo +stable fmt --manifest-path bindings/python/Cargo.toml --check
+PYO3_PYTHON=$(command -v python3) cargo +1.85.0 test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
 ```
 
-CI builds wheels from the checkout and from the sdist for CPython 3.9–3.14 and 3.14t on Linux plus 3.14 on macOS and Windows, installs them with `pip`, and runs the suite with `-X dev`. An advisory job builds under PyPy and checks that the build stops with the single refusal above.
+The last command is the crate's declared minimum supported Rust version (`rust-version = "1.85"` in `bindings/python/Cargo.toml`); CI runs it on the Linux 3.14 entry.
+
+CI builds wheels from the checkout for CPython 3.9–3.14 and 3.14t on Linux plus 3.14 and 3.14t on macOS and Windows, and from the sdist on the Linux 3.14 entry only, installs them with `pip`, and runs the suite with `-X dev`. An advisory job builds under PyPy and checks that the build stops with the single refusal above.
 
 ## Quick Example
 

@@ -742,11 +742,19 @@ class VerificationEntrypointTests(unittest.TestCase):
         self.assertEqual(len({job["integration_id"] for job in settings["required_status_checks"]}), 1)
         # Every required check must be a job the workflow can actually report; a check
         # that never reports would wait forever. The in-between interpreter versions, the
-        # nightly sanitizer job, and the PyPy refusal job stay advisory.
+        # macOS/Windows free-threaded entries, the nightly sanitizer job, and the PyPy
+        # refusal job stay advisory.
         workflow = (DEV.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         templates = set(re.findall(r"^    name: (.+)$", workflow, re.MULTILINE))
         python_jobs = _python_binding_job_names(workflow)
-        self.assertEqual(len(python_jobs), 9, python_jobs)
+        self.assertEqual(len(python_jobs), 11, python_jobs)
+        # bindings/python/README.md promises free-threaded 3.14t on Linux, macOS, and Windows;
+        # the two non-Linux entries are matrix `include:` additions, not part of the os x
+        # python product, so a dropped include line would silently shrink the coverage.
+        python_job = workflow.split("\n  bindings-python:\n")[1].split("\n  sanitizers:\n")[0]
+        for os_name in ("macos-latest", "windows-latest"):
+            with self.subTest(free_threaded_on=os_name):
+                self.assertRegex(python_job, rf'- os: {os_name}\n\s+python: "3\.14t"')
         for context in [job["context"] for job in settings["required_status_checks"]]:
             with self.subTest(context=context):
                 if context.startswith("Python bindings ("):

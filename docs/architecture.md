@@ -611,8 +611,8 @@ and Windows (`stable`) with pinned Python `3.14`:
   `3.10`–`3.14` and free-threaded `3.14t`, end-of-life 3.9 on `ubuntu-24.04`
   (the newest Ubuntu image ships no 3.9 build) with the last
   `actions/setup-python` v6 release because v7 no longer serves it, plus
-  `macos-latest` and `windows-latest` on `3.14`. Each entry fetches the
-  locked PyO3 dependency
+  `macos-latest` and `windows-latest` on `3.14` and free-threaded `3.14t`
+  (eleven entries). Each entry fetches the locked PyO3 dependency
   set (`cargo +stable fetch --locked`), configures `PYO3_PYTHON`, runs
   `cargo +stable test --locked --offline --no-default-features` and Clippy
   (`-D warnings`), builds a real wheel from the checkout with
@@ -621,7 +621,10 @@ and Windows (`stable`) with pinned Python `3.14`:
   `RECORD`, both license files, `Requires-Python: >=3.9`), installs it with
   `pip --target` into a temporary directory, and runs
   `unittest discover -s bindings/python/tests` with `-X dev` against the
-  installed package. The `ubuntu-latest`/`3.14` entry additionally builds an
+  installed package. The `ubuntu-latest`/`3.14` entry additionally tests the
+  crate on its declared minimum supported Rust version
+  (`cargo +1.85.0 test --locked --offline --no-default-features`, the
+  `rust-version = "1.85"` in `bindings/python/Cargo.toml`), builds an
   sdist with `maturin sdist`, builds a wheel from that sdist alone, and
   verifies it the same way, proving the sdist is standalone.
 - **Sanitizers (advisory `sanitizers` job):** on `ubuntu-latest` with a pinned

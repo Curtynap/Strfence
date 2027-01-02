@@ -1070,7 +1070,14 @@ mod hygiene {
     }
 
     /// Returns `True` if `ch` is a potentially deceptive or terminal-affecting control
-    /// character (C0/C1 controls other than `\t`, `\n`, `\r`, DEL, or a bidi control).
+    /// character: C0 controls other than `\t`, `\n`, and `\r` (including NUL `\0` and ANSI
+    /// ESC `\x1b`), ASCII DEL (`\x7f`), C1 controls (`U+0080..=U+009F`), or any
+    /// bidirectional control in `BIDI_CONTROLS`.
+    ///
+    /// This predicate permits `\r` for CRLF compatibility and does not flag
+    /// `U+2028`/`U+2029`. Callers that also want to reject bare-CR terminal
+    /// line-overwrite spoofing (`"ok\rFAKE"`) or Unicode line/paragraph separators can
+    /// combine this check with `contains_bare_cr` and `is_line_separator_control`.
     #[pyfunction]
     fn is_unsafe_display_control(py: Python<'_>, ch: &Bound<'_, PyAny>) -> PyResult<bool> {
         Ok(strfence::hygiene::is_unsafe_display_control(single_char(
@@ -1378,6 +1385,8 @@ assert m.hygiene.is_bidi_control('\\u202e') is True
 assert m.hygiene.is_bidi_control('\\u061c') is True
 assert m.hygiene.is_bidi_control('a') is False
 assert m.hygiene.is_unsafe_display_control('\\x1b') is True
+assert m.hygiene.is_unsafe_display_control('\\x7f') is True
+assert m.hygiene.is_unsafe_display_control('\\u202e') is True
 assert m.hygiene.is_unsafe_display_control('\\t') is False
 assert m.hygiene.is_line_separator_control('\\u2028') is True
 assert m.hygiene.is_line_separator_control('\\n') is False

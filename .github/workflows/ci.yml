@@ -437,6 +437,12 @@ jobs:
             python: "3.14"
           - os: windows-latest
             python: "3.14"
+          # Free-threaded builds on every platform the READMEs claim: actions/python-versions
+          # publishes darwin (arm64, x64) and win32 (arm64, x64) 3.14t builds.
+          - os: macos-latest
+            python: "3.14t"
+          - os: windows-latest
+            python: "3.14t"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -465,6 +471,14 @@ jobs:
         run: |
           trap 'echo "Python bindings Clippy failed. Reproduce locally with: cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings" >&2' ERR
           cargo +stable clippy --locked --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings >/dev/null 2>&1
+      # bindings/python/Cargo.toml declares rust-version = "1.85", but every other step here
+      # runs on stable. PYO3_PYTHON is already exported and the fetch cache is shared across
+      # rustup toolchains, so --offline resolves.
+      - name: Test the Python crate on its declared MSRV (Rust 1.85)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
       - name: Build a wheel from the checkout, install it, and test the installed package
         run: |
           set -euo pipefail

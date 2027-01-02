@@ -46,6 +46,47 @@
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/python/` binding-only behaviours pinned and documented:** the
+  paths that exist only in the binding now have regression tests. A reader
+  whose `read()` returns `None` raises `BlockingIOError` from `clamp_reader`,
+  strict `read_utf8_stream`, and the opt-in `errors=` path instead of ending
+  the input early; a reader raising `InterruptedError` once is retried; the
+  `ChunkWriter` sink contract holds (`None` is a complete write and `write`
+  still returns the accepted input length, `0` raises `OSError` "made no
+  progress" and latches, a count above `len(data)` raises `OSError`
+  "reported more bytes than provided", and anything else raises `TypeError`);
+  `cstr.clamp_until_nul` on bytes validates the whole slice (a bad byte
+  beyond `max_bytes` still raises) while the NUL is searched only within the
+  cap; and after `finish()` every writer getter reads `0`/`False` while the
+  byte accounting lives on the returned result (`suffix` and `nul_sanitized`
+  keep their configured values). The `finish()` docstrings, the `.pyi` class
+  docstrings, the `ChunkWriter` class docstring, and the `io` bullets of
+  `bindings/python/README.md` now state these contracts, and
+  `is_unsafe_display_control`'s docstring no longer reads as if DEL and
+  bidirectional controls were exempt: it mirrors `src/hygiene.rs` (C0
+  controls other than `\t`, `\n`, and `\r`, ASCII DEL, C1 controls, or any
+  bidirectional control), with `\x7f` and U+202E asserted `True` in the
+  embedded-Python test. `BufferTooSmallError`'s docstring names both
+  conditions that raise it, including a `buffer=` `bytearray` shorter than
+  `max_bytes`. The root `README.md` names the writers where they live
+  (`strfence.json.JsonWriter`, `strfence.url.UrlWriter`,
+  `strfence.xml.XmlWriter`, `strfence.cstr.CStrWriter`, and
+  `strfence.writer.BoundedWriter`), and both READMEs state that CI verifies
+  wheels from the checkout for every interpreter but from a standalone sdist
+  on the Linux 3.14 entry only.
+- **`bindings/python/` one object, one thread at a time:** two tests back the
+  `unsafe impl Send`/`Sync` on `StreamChunker`, `ChunkWriter`, and the five
+  incremental writers. A deterministic test parks one thread inside
+  `ChunkWriter.write` (through a sink that blocks) and asserts that `write`,
+  `flush`, the `total_bytes` property, and `repr` from the main thread fail
+  with exactly `RuntimeError('Already borrowed')` or
+  `RuntimeError('Already mutably borrowed')` and change nothing; a second
+  test hammers one object of each class from four barrier-started threads
+  and requires every call to either succeed or be refused with those two
+  messages while the finished output is a permutation of the accepted input
+  plus a serial tail (a rejection is never asserted, because it is
+  timing-dependent on GIL builds). `bindings/python/README.md` documents the
+  limitation.
 - **`bindings/python/` internal sink helper unexported, stub corrected, results
   hashable:** `strfence.io.ChunkWriter.deliver` is no longer a Python method.
   It wrote arbitrary bytes to the sink without the UTF-8 validation `write`
@@ -272,6 +313,18 @@
 
 ### CI and documentation
 
+- The `bindings-python` job now enforces the Python crate's declared MSRV:
+  the Linux 3.14 entry installs Rust 1.85.0 and runs
+  `cargo +1.85.0 test --locked --offline --no-default-features` after
+  Clippy, so a PyO3 bump or crate edit that breaks 1.85 fails CI instead of
+  only users on the documented minimum. The matrix grows from nine to eleven
+  entries with free-threaded `3.14t` on `macos-latest` and `windows-latest`,
+  matching the README's "free-threaded 3.14t on Linux, macOS, and Windows"
+  claim; the eleven required check names in
+  `dev/rulesets/integration.json` and `docs/launch.md` are unchanged (the
+  two new entries stay advisory). `dev/test_verification_entrypoints.py`
+  pins the eleven-entry count and the two `include:` lines, and
+  `dev/test_verify_wheel.py` pins the MSRV command.
 - The C smoke driver enforces the header's compatibility claim on every OS:
   `dev/c_smoke.py` links and runs `bindings/c/tests/c_smoke.c` once as strict
   C11 and then as strict C99, C17, C++17, and C++20 (`STANDARDS`), with
@@ -286,12 +339,13 @@
 - Run offline `bindings/c` debug/release tests, the C11 smoke test through
   `dev/c_smoke.py`, and the install plus pkg-config/CMake consumer
   verification on Linux, macOS, and Windows for both toolchains; replace the
-  staged-library `bindings-python` job with a nine-entry matrix
+  staged-library `bindings-python` job with an eleven-entry matrix
   (`ubuntu-latest` on CPython 3.10–3.14 and free-threaded 3.14t, end-of-life
   3.9 on `ubuntu-24.04` with the last `actions/setup-python` v6 release
   because v7 dropped it and the newest Ubuntu image ships no 3.9 build, plus
-  `macos-latest` and `windows-latest` on 3.14)
-  that fetches the locked dependency set, runs Clippy, builds real wheels
+  `macos-latest` and `windows-latest` on 3.14 and free-threaded 3.14t)
+  that fetches the locked dependency set, runs Clippy, tests the crate on its
+  declared MSRV 1.85.0 on the Linux 3.14 entry, builds real wheels
   from the checkout and (on
   one entry) from a standalone sdist, and verifies each with
   `dev/verify_wheel.py`; add an advisory `sanitizers` job on a pinned
@@ -302,8 +356,11 @@
 - `dev/rulesets/integration.json` and `docs/launch.md` now require eleven
   checks: the previous six plus `Python bindings (ubuntu-24.04, 3.9)`,
   `(ubuntu-latest, 3.14)`, `(ubuntu-latest, 3.14t)`, `(macos-latest, 3.14)`,
-  and `(windows-latest, 3.14)`; `test_verification_entrypoints.py` checks
-  that every required context is a job the workflow can report.
+  and `(windows-latest, 3.14)` (the macOS/Windows 3.14t entries stay
+  advisory); `test_verification_entrypoints.py` checks that every required
+  context is a job the workflow can report, that the matrix produces eleven
+  entries, and that its `include:` list carries 3.14t on `macos-latest` and
+  `windows-latest`.
 - `dev/benchmark_strfence.py` tolerates `EPIPE` when closing a child's stdin
   after the child exited without draining it, removing a transient
   `BrokenPipeError` in the A/B parity harness under parallel test runs.

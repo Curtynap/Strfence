@@ -160,6 +160,10 @@ macro_rules! encoded_writer {
             }
 
             /// Finalizes the encoded output and closes the writer.
+            ///
+            /// After `finish()` the writer is consumed: `capacity`, `written_bytes`,
+            /// `retained_raw_bytes` and `original_len` read 0, `was_truncated` reads `False`,
+            /// and the byte accounting lives on the returned result.
             fn finish(&mut self, py: Python<'_>) -> PyResult<EncodedWriteResult> {
                 let writer = self.state.take()?;
                 let res = writer.finish();
@@ -280,6 +284,10 @@ impl BoundedWriter {
     }
 
     /// Finalizes the output, appending the suffix when applicable, and closes the writer.
+    ///
+    /// After `finish()` the writer is consumed: `capacity` and `original_len` read 0,
+    /// `was_truncated` reads `False`, and the byte accounting lives on the returned result;
+    /// `suffix` keeps reporting its configured value.
     fn finish(&mut self, py: Python<'_>) -> PyResult<BoundedWriteResult> {
         let writer = self.state.take()?;
         let res = writer.finish();
@@ -423,6 +431,11 @@ impl CStrWriter {
 
     /// Writes the truncation suffix when applicable, then the trailing `\0` (when
     /// `capacity > 0`), and closes the writer.
+    ///
+    /// After `finish()` the writer is consumed: `capacity`, `payload_capacity`,
+    /// `written_bytes`, `retained_raw_bytes` and `original_len` read 0, `was_truncated`
+    /// and `had_nul` read `False`, and the byte accounting lives on the returned result;
+    /// `suffix` and `nul_sanitized` keep reporting their configured values.
     fn finish(&mut self, py: Python<'_>) -> PyResult<BoundedCStrResult> {
         let writer = self.state.take()?;
         let res = writer.finish();
