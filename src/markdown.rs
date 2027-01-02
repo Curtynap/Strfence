@@ -22,7 +22,8 @@
 //! 4. The last line end, however short.
 //!
 //! A chunk also cuts a long code line at whitespace, and keeps the rest in its block.
-//! When no earlier line fits at all, any line can be cut, not only a paragraph.
+//! When no earlier line fits at all, any line can be cut, not only a paragraph. A word
+//! that would fit whole in the next chunk, such as a link, is not split.
 //!
 //! The scanner follows the `CommonMark` rules for block structure: block quotes,
 //! lists, paragraphs, indented code, fences and HTML blocks. A fence inside a list

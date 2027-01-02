@@ -19,7 +19,7 @@ use crate::error::{
     input_limit_exceeded_to_py, sanitize_unicode_decode_error, stream_chunk_error_to_py,
     stream_utf8_error_to_py, utf8_error_to_py,
 };
-use crate::input::copy_bytes_like;
+use crate::input::{copy_bytes_like, detach_for};
 use crate::results::{OwnedStreamClamp, new_py_bytes, new_py_str};
 use crate::stream::{ChunkerCore, ChunkerOp};
 
@@ -91,7 +91,7 @@ fn clamp_reader_impl(
             *rem -= count;
         }
 
-        let pushed = py.detach(|| validator.push(&chunk));
+        let pushed = detach_for(py, chunk.len(), || validator.push(&chunk));
         if let Err(err) = pushed {
             return Err(stream_utf8_error_to_py(py, err, None));
         }
