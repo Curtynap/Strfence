@@ -702,7 +702,8 @@ impl MarkdownClampResult {
 /// One piece of a Markdown document split by `chunk_markdown`.
 ///
 /// `text` is the chunk to show. `body`, `start`, `end` and `slice(buf)` describe the part of the
-/// input it carries, without the fences, list markers and `>` prefixes that `text` can add.
+/// input it carries, without the fences, list markers, table header and `>` prefixes that
+/// `text` can add.
 #[pyclass(frozen, module = "strfence._strfence")]
 pub struct MarkdownChunk {
     text: Py<PyString>,

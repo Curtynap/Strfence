@@ -342,21 +342,21 @@ fn chunks_that_start_inside_containers_keep_their_meaning() {
 #[test]
 fn text_stays_text_when_a_chunk_starts_inside_it() {
     for (input, limit, expected) in [
-        // The chunk's first line is fine without the marker, but a later one is not.
+        // Without the marker, the nested items would show as code.
         (
             "- A `Display` impl is generated.\n\n  The messages support this:\n\n    - one\n    - two\n",
             60,
             &[
-                "- A `Display` impl is generated.\n\n",
-                "-\n  The messages support this:\n\n    - one\n    - two\n",
+                "- A `Display` impl is generated.\n\n  ",
+                "- The messages support this:\n\n    - one\n    - two\n",
             ][..],
         ),
         (
             "* To skip a macro, name it.\n\n  Example:\n\n    ```rust\n    x\n    ```\n",
             48,
             &[
-                "* To skip a macro, name it.\n\n",
-                "*\n  Example:\n\n    ```rust\n    x\n    ```\n",
+                "* To skip a macro, name it.\n\n  Example:\n\n",
+                "*\n    ```rust\n    x\n    ```\n",
             ],
         ),
         // Only a list item can be followed by `2.`, which would continue other text.
@@ -377,13 +377,13 @@ fn text_stays_text_when_a_chunk_starts_inside_it() {
                 "- middle\n---\n\nNext section.\n",
             ],
         ),
-        // The marker is not repeated for lines that are out of the item, or of reach.
+        // The rest of an item stays above the next one.
         (
             "- One item that has to be split here\n- Two\n\n      - Three\n",
             32,
             &[
                 "- One item that has to be split ",
-                "here\n- Two\n\n      - Three\n",
+                "- here\n- Two\n\n      - Three\n",
             ],
         ),
         // The earlier chunk keeps indentation that would make the next one code.
@@ -392,7 +392,7 @@ fn text_stays_text_when_a_chunk_starts_inside_it() {
             50,
             &[
                 "- `ENDJMP`: Use one jump.\n            ",
-                "This is bad for speed,\n            but small.\n",
+                "- This is bad for speed,\n            but small.\n",
             ],
         ),
         (
@@ -422,6 +422,292 @@ fn text_stays_text_when_a_chunk_starts_inside_it() {
         ),
     ] {
         assert_eq!(split(input, limit), expected, "{input:?}, limit {limit}");
+    }
+}
+
+#[test]
+fn list_items_keep_their_level() {
+    for (input, limit, expected) in [
+        // The earlier chunk keeps the indentation, so that the markers can share a line.
+        (
+            "- first item\n  - second item\n  - third item\n- fourth\n",
+            32,
+            &[
+                "- first item\n  - second item\n  ",
+                "- - third item\n- fourth\n",
+            ][..],
+        ),
+        (
+            "- a\n  - one two three four five\n  - six\n",
+            26,
+            &["- a\n  - one two three ", "- - four five\n  - six\n"],
+        ),
+        // Every marker keeps its width, which the lines below it depend on.
+        (
+            "1.  Step one\n\n    - a first\n    - b second\n\n2.  Step two\n",
+            40,
+            &[
+                "1.  Step one\n\n    - a first\n    ",
+                "1.  - b second\n\n2.  Step two\n",
+            ],
+        ),
+        // There is no room for the indentation, so the marker gets its own line.
+        (
+            "- one\n\n  two three four\n\n  five\n\n  ---\n\n- six\n",
+            24,
+            &[
+                "- one\n\n  two three four\n",
+                "-\n  five\n\n  ---\n\n- six\n",
+            ],
+        ),
+        (
+            "> - one two three four\n>   five six\n> - seven\n",
+            24,
+            &[
+                "> - one two three four\n",
+                "> -\n>   five six\n",
+                "> - seven\n",
+            ],
+        ),
+        // A line can belong to the item without any indentation.
+        (
+            "- one two three\nfour five six\n- seven\n",
+            20,
+            &["- one two three\n", "- four five six\n", "- seven\n"],
+        ),
+        // The tag ends the nested item, although it lies past the limit in its own line.
+        (
+            "* ree\n  1.    this\n     <details",
+            11,
+            &["* ree\n  ", "* 1.    thi", "s\n     ", "* <details"],
+        ),
+    ] {
+        assert_eq!(split(input, limit), expected, "{input:?}, limit {limit}");
+    }
+}
+
+/// Independent model of lists with only `-` markers: every word with how many items it is
+/// in. Returns `None` if a line is indented like code, or is only in its item because it
+/// continues a paragraph.
+fn word_levels(text: &str) -> Option<Vec<(&str, usize)>> {
+    let mut items: Vec<usize> = Vec::new();
+    let mut paragraph = false;
+    let mut words = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim_start();
+        let mut column = line.len() - rest.len();
+        if rest.is_empty() {
+            paragraph = false;
+            continue;
+        }
+        let matched = items.iter().take_while(|&&start| column >= start).count();
+        let lazy = matched < items.len() && paragraph && !rest.starts_with('-');
+        items.truncate(matched);
+        if lazy || column >= items.last().unwrap_or(&0) + 4 {
+            return None;
+        }
+        while let Some(after) = rest.strip_prefix('-') {
+            rest = after.trim_start();
+            column += 1 + (after.len() - rest.len()).max(1);
+            items.push(column);
+        }
+        paragraph = !rest.is_empty();
+        words.extend(rest.split(' ').map(|word| (word, items.len())));
+    }
+    words.retain(|(word, _)| !word.is_empty());
+    Some(words)
+}
+
+#[test]
+fn every_word_of_a_split_list_keeps_its_level() {
+    const LINES: [&str; 7] = [
+        "- aa bb cc\n",
+        "  - dd ee ff\n",
+        "    - gg hh\n",
+        "  ii jj kk\n",
+        "    ll mm\n",
+        "nn oo\n",
+        "\n",
+    ];
+    let mut documents = vec!["- a b c\n  - d e\n".to_string()];
+    for _ in 0..4 {
+        documents = documents
+            .iter()
+            .flat_map(|head| LINES.iter().map(move |line| format!("{head}{line}")))
+            .collect();
+    }
+    let mut checked = 0;
+    for document in &documents {
+        let Some(levels) = word_levels(document) else {
+            continue;
+        };
+        for limit in [24, 28, 33, 44] {
+            let chunks = split(document, limit);
+            let shown: Option<Vec<_>> = chunks.iter().map(|chunk| word_levels(chunk)).collect();
+            assert_eq!(
+                shown.map(|chunks| chunks.concat()),
+                Some(levels.clone()),
+                "{document:?}, limit {limit}: {chunks:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 3000, "{checked} checks");
+}
+
+#[test]
+fn split_tables_repeat_their_header() {
+    for (input, limit, expected) in [
+        (
+            "| a | b |\n|---|---|\n| one | two |\n| three | four |\n| five | six |\n",
+            50,
+            &[
+                "| a | b |\n|---|---|\n| one | two |\n",
+                "| a | b |\n|---|---|\n| three | four |\n",
+                "| a | b |\n|---|---|\n| five | six |\n",
+            ][..],
+        ),
+        // In a list item or quote, both rows get what keeps them in there.
+        (
+            "- | a | b |\n  |---|---|\n  | one | two |\n  | three | four |\n",
+            48,
+            &[
+                "- | a | b |\n  |---|---|\n  | one | two |\n",
+                "- | a | b |\n  |---|---|\n  | three | four |\n",
+            ],
+        ),
+        (
+            "> a | b\n> --|:-:\n> one | two\n> three | four\n",
+            40,
+            &[
+                "> a | b\n> --|:-:\n> one | two\n",
+                "> a | b\n> --|:-:\n> three | four\n",
+            ],
+        ),
+        // The first two rows would take more than half of each chunk.
+        (
+            "| a long header | another |\n|---|---|\n| one | two |\n| three | four |\n",
+            60,
+            &[
+                "| a long header | another |\n|---|---|\n| one | two |\n",
+                "| three | four |\n",
+            ],
+        ),
+        // Both lines need the same number of cells, and `\|` does not end one.
+        (
+            "| a | b |\n|---|\n| one | two |\n| three | four |\n",
+            34,
+            &["| a | b |\n|---|\n| one | two |\n", "| three | four |\n"],
+        ),
+        (
+            "| a \\| b |\n|---|\n| one |\n| two two |\n",
+            36,
+            &[
+                "| a \\| b |\n|---|\n| one |\n",
+                "| a \\| b |\n|---|\n| two two |\n",
+            ],
+        ),
+        // A line that starts a list ends the table.
+        (
+            "| a | b |\n|---|---|\n| one | two |\n101. text\n| three | four |\n",
+            36,
+            &[
+                "| a | b |\n|---|---|\n| one | two |\n",
+                "101. text\n| three | four |\n",
+            ],
+        ),
+    ] {
+        assert_eq!(split(input, limit), expected, "{input:?}, limit {limit}");
+    }
+}
+
+/// Independent model of tables with two columns: the lines that show as rows.
+fn rows(text: &str) -> Vec<&str> {
+    let lines: Vec<_> = text.lines().collect();
+    let mut rows = Vec::new();
+    let mut in_table = false;
+    for (index, line) in lines.iter().enumerate() {
+        let is_header = line.matches('|').count() == 3 && lines.get(index + 1) == Some(&"|-|-|");
+        in_table = !line.is_empty() && (in_table || is_header);
+        if in_table {
+            rows.push(*line);
+        }
+    }
+    rows
+}
+
+#[test]
+fn every_row_of_a_split_table_shows_as_a_row() {
+    const LINES: [&str; 6] = [
+        "| a | b |\n",
+        "|-|-|\n",
+        "| cc dd | ee |\n",
+        "| ff gg hh | ii jj |\n",
+        "kk ll\n",
+        "\n",
+    ];
+    let mut documents = vec!["| c | d |\n|-|-|\n".to_string()];
+    for _ in 0..5 {
+        documents = documents
+            .iter()
+            .flat_map(|head| LINES.iter().map(move |line| format!("{head}{line}")))
+            .collect();
+    }
+    for document in &documents {
+        for limit in [54, 60, 72] {
+            let chunks = split(document, limit);
+            let bodies = chunk_str_markdown(document, limit).unwrap();
+            let mut shown = Vec::new();
+            for (chunk, body) in chunks.iter().zip(bodies.map(|chunk| chunk.body())) {
+                // Only the first two rows are ever added here.
+                let added = if chunk == body { 0 } else { 2 };
+                shown.extend_from_slice(&rows(chunk)[added..]);
+            }
+            assert_eq!(
+                shown,
+                rows(document),
+                "{document:?}, limit {limit}: {chunks:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_table_or_code_block_that_fits_in_a_chunk_is_not_split() {
+    for block in [
+        "| a | b |\n|---|---|\n| one | two |\n| three | four |\n",
+        "```sh\nmake\n\nmake test\nmake install\n```\n",
+    ] {
+        for text in ["Some words.\n\n", "Some words.\n", "One.\n\nTwo.\n\n"] {
+            let input = format!("{text}{block}\nThe end of it.\n");
+            for limit in block.len()..input.len() {
+                let chunks = split(&input, limit);
+                assert!(
+                    chunks.iter().any(|chunk| chunk.contains(block.trim_end())),
+                    "limit {limit}: {chunks:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paragraph_lines_that_would_start_a_block_do_not_start_a_chunk() {
+    for (input, expected) in [
+        (
+            "Words and words\n101. is a number\nhere\n",
+            ["Words and words\n101.", " is a number\nhere\n"],
+        ),
+        (
+            "Words and words\n<b>\nhere and here\n",
+            ["Words and words\n<b>\n", "here and here\n"],
+        ),
+        (
+            "Words and words\n[a]: is no link\nhere\n",
+            ["Words and words\n[a]:", " is no link\nhere\n"],
+        ),
+    ] {
+        assert_eq!(split(input, 20), expected, "{input:?}");
     }
 }
 
@@ -520,7 +806,7 @@ fn code_after_a_split_list_item_stays_fenced() {
             46,
             &[
                 "-   a\n\n    -   Run this now:\n\n",
-                "-    -\n        ```\n        x\n        ```\n",
+                "  -\n      -\n        ```\n        x\n        ```\n",
             ],
         ),
     ] {
@@ -539,6 +825,7 @@ fn lines_longer_than_a_chunk_can_end_next_to_wide_characters() {
         "🦀  🦀",
         "- a\n\u{3000}\u{3000}\u{3000}🦀",
         "😀😀😀😀😀😀",
+        "| 🦀🦀🦀 | é |\n|---|---|\n| one | two |\n| three | four |\n",
     ] {
         for limit in 4..=input.len() {
             checked(input, limit);
@@ -559,13 +846,13 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
     (
         "- 日本<!--\na~~~-->\r\n\n\n",
         15,
-        &["- 日本", "<!--\na~~~-->\r\n\n", "\n"],
+        &["- 日本", "- <!--\n", "- a~~~-->\r\n\n\n"],
     ),
     ("a\n\n===\n---\n  ", 6, &["a\n\n", "===\n--", "-\n  "]),
     (
         "  - 日本<!--\n\t---\n",
         8,
-        &["  - 日", "本", "-   <!", "-   --\n", "  -\n\t---", "\n"],
+        &["  - 日", "-   本", "-   <!", "--\n\t---\n"],
     ),
     (
         "10. </pre>\n\n\tb c***",
@@ -603,7 +890,7 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
     (
         "\\</pre>a<div>\n\n\t===\n***",
         21,
-        &["\\</pre>a<div>\n\n\t===\n", "***"],
+        &["\\</pre>a<div>\n\n", "\t===\n***"],
     ),
     (
         "- \t<br>\n  \t  \n  \t<search>\n  \t>>\n\n",
@@ -626,7 +913,7 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
         20,
         &[
             "- Run this:\n\n",
-            "   ~~~\n   ~~~",
+            "-\n   ~~~\n   ~~~",
             "-\n   ~~~\n   #\n   ~~~",
             "- ~~~\n    not\n   ~~~",
             "- ~~~\n   e\n   ~~~\n",
@@ -650,19 +937,19 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
     ),
     ("\n\r\n- # x\n\\", 6, &["\n\r\n- #", " x\n\\"]),
     ("* a\n  2. ~~~", 7, &["* a\n", "*\n  2. ", "~~~\n~~~"]),
-    ("* \n  é🦀", 6, &["* \n", "  é", "🦀"]),
+    ("* \n  é🦀", 6, &["* \n  ", "* é", "* 🦀"]),
     ("- 日本\na\n* ", 7, &["- 日", "- 本\na", "\n* "]),
-    ("\n- é\n\n\t  `", 5, &["\n- é", "\n\n", "\t  `"]),
-    ("\n- <b>\r\n\t> ", 6, &["\n- <b>", "\r\n\t> "]),
+    ("\n- é\n\n\t  `", 5, &["\n", "- é\n", "\n\t  `"]),
+    ("\n- <b>\r\n\t> ", 6, &["\n", "- <b>", "\r\n\t> "]),
     ("  1. \\\n    > ", 6, &["  1. \\", "\n", "    > "]),
     ("- - \n\n\n\t`", 5, &["- - \n", "\n\n\t`"]),
-    ("* \\\n\t2. > ", 7, &["* \\\n", "*\n\t2. >", " "]),
+    ("* \\\n\t2. > ", 7, &["* \\\n\t2.", " > "]),
     ("`\n   a", 5, &["`\n", "   a"]),
     ("<b>\n\t<b>", 5, &["<b>\n\t", "<b>"]),
     ("\\\na\r\n\ta", 5, &["\\\n", "a\r\n\ta"]),
     ("b c\n\t\\", 4, &["b c\n", "\t\\"]),
     ("- <!--\n\n", 6, &["- <!--", "\n\n"]),
-    ("- \\# xa\n  - ", 6, &["- \\# ", "xa\n", "  - "]),
+    ("- \\# xa\n  - ", 6, &["- \\# ", "- xa\n", "-\n  - "]),
     ("a\n\t* \\", 4, &["a\n\t*", " \\"]),
     (
         "\\\n```\n\n```~~~",
@@ -673,15 +960,15 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
     ("a\né<b>", 5, &["a\n", "é<b>"]),
     ("`\na`é", 5, &["`\n", "a`é"]),
     ("é</b>", 4, &["é", "</b>"]),
-    ("\n  10. `\n\ta", 8, &["\n  10. `", "\n\ta"]),
+    ("\n  10. `\n\ta", 8, &["\n", "  10. `\n", "\ta"]),
     ("\n* `\n\t`", 4, &["\n", "* `\n", "\t`"]),
     (
         "3456789\n- > 3) 1.\r\n    >\r  >     ` \n\n    a",
         24,
         &[
             "3456789\n- > 3) 1.\r\n",
-            "- > 3)\n    >\r  >     ` \n",
-            "-\n    a",
+            "-\n    >\r  >     ` \n\n    ",
+            "- a",
         ],
     ),
 ];

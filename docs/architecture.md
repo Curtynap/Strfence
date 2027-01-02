@@ -93,19 +93,24 @@ whole-input validation.
   `clamp_utf8_markdown`, and their `*_for_suffix` forms) or splits a document into
   chunks (`chunk_str_markdown`, `chunk_utf8_markdown`). One forward scanner tracks
   block quotes, lists, paragraphs, indented code, fences and HTML blocks under
-  the CommonMark rules, in fixed storage for up to 32 nested containers. It
+  the CommonMark rules, and for chunks also tables under the rules of GitHub
+  Flavored Markdown, in fixed storage for up to 32 nested containers. It
   prefers the last block boundary that fills at least half of the budget, then
-  the last line end, then a word or scalar inside a long paragraph. A
+  the last line end, then a word or scalar inside a long paragraph. A chunk also
+  leaves a table or code block to the next one if it fits whole there. A
   `MarkdownPiece` or `MarkdownChunk` borrows its `body()` from the input. Its
   `Display` and `write_into` output adds what the cut needs: a closing fence, and
-  for a chunk the reopened fence with its info string and the list markers and
-  `>` in front of it. A chunk that starts inside a list item compares how its text
-  reads with and without the item, and repeats the marker only if they differ.
-  `rendered_len()` includes those bytes and never exceeds the budget. Input that fits is returned unchanged, even with an open fence.
+  for a chunk the reopened fence with its info string, the markers of the list
+  items it starts in, the header of the table it starts in, and the `>` in front
+  of them. `rendered_len()` includes those bytes and never exceeds the budget.
+  Input that fits is returned unchanged, even with an open fence.
   Chunking checks the whole input when it is called, so every error comes before
-  the first chunk. An eighth of each chunk is left for the document's own text, so a
-  hostile fence cannot multiply the output. `clamp_str_markdown` reads only the
-  bytes near the budget, and chunking takes time proportional to the input.
+  the first chunk. Only a long or deeply nested fence can need a larger limit, so a
+  bound on each line that may open a code block usually settles this, and the
+  scanner first runs over the whole input only if that bound exceeds the limit. An
+  eighth of each chunk is left for the document's own text, so a hostile fence
+  cannot multiply the output. `clamp_str_markdown` reads only the bytes near the
+  budget, and chunking takes time proportional to the input.
 - For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams

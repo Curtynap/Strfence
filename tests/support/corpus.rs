@@ -2534,7 +2534,11 @@ const MARKDOWN_CHUNKS: &[(usize, &[[&str; 3]])] = &[
         48,
         &[
             ["", "Run the checks:\n\n```sh\ncargo fmt --check\n", "```"],
-            ["```sh\n", "cargo test\n```\n\nThen push.\n", ""],
+            [
+                "```sh\n",
+                "cargo clippy\ncargo test\n```\n\nThen push.\n",
+                "",
+            ],
         ],
     ),
     // A line of code longer than the limit.
@@ -2606,6 +2610,58 @@ const MARKDOWN_CHUNKS: &[(usize, &[[&str; 3]])] = &[
         &[
             ["", "1. Read the whole file and then ", ""],
             ["1. ", "sort it\n2. Close it\n3. Stop\n", ""],
+        ],
+    ),
+    // A code block that fits whole in the next chunk is not split.
+    (
+        48,
+        &[
+            ["", "Run the checks:\n\n", ""],
+            ["", "```sh\ncargo fmt --check\ncargo test\n```\n\n", ""],
+            ["", "Then push.\n", ""],
+        ],
+    ),
+    // A nested item keeps its level. Its indentation stays in the chunk before.
+    (
+        32,
+        &[
+            ["", "- first item\n  - second item\n  ", ""],
+            ["- ", "- third item\n- fourth\n", ""],
+        ],
+    ),
+    // Without room for that, the marker gets its own line.
+    (
+        24,
+        &[
+            ["", "- one\n\n  two three four\n", ""],
+            ["-", "\n  five\n\n  ---\n\n- six\n", ""],
+        ],
+    ),
+    // A table repeats its header, here in a list item and in a quote.
+    (
+        50,
+        &[
+            ["", "- | a | b |\n  |---|---|\n  | one | two |\n", ""],
+            [
+                "- | a | b |\n  |---|---|\n",
+                "  | three | four |\n- end\n",
+                "",
+            ],
+        ],
+    ),
+    (
+        40,
+        &[
+            ["", "> a | b\n> --|:-:\n> one | two\n", ""],
+            ["> a | b\n> --|:-:\n", "> three | four\n", ""],
+        ],
+    ),
+    // Without the break inside it, this line would start a list on its own.
+    (
+        20,
+        &[
+            ["", "Words and words\n101.", ""],
+            ["", " is a number\nhere\n", ""],
         ],
     ),
 ];

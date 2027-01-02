@@ -311,7 +311,8 @@ typedef struct StrfenceMarkdownChunk {
     /** Byte length of the body (`input[offset..offset + body_len]`). */
     size_t body_len;
     /** Byte length of the rendered chunk (`<= max_bytes`): the body plus the reopened fence, list
-     * marker, `>` prefixes, and closing fence added to it. Equal to `body_len` when nothing was. */
+     * markers, table header, `>` prefixes, and closing fence added to it. Equal to `body_len` when
+     * nothing was. */
     size_t rendered_len;
     /** True when the rendered chunk reopens a code block before the body. */
     bool reopens_fence;
@@ -1415,8 +1416,9 @@ size_t strfence_markdown_chunker_alignof(void);
  * Validates `input` upfront and initializes a Markdown chunker directly in caller-provided
  * storage (`STRFENCE_MARKDOWN_CHUNKER_STORAGE`). Every chunk fits within `max_bytes` when
  * rendered, and the bodies of all chunks joined are exactly `input`. A fenced code block that has
- * to be split is closed at the end of its chunk and reopened at the start of the next. Input of
- * at most `max_bytes` is one unchanged chunk, and empty input has no chunks.
+ * to be split is closed at the end of its chunk and reopened at the start of the next. A chunk
+ * that starts inside a list item or a table repeats the list markers or the table's header. Input
+ * of at most `max_bytes` is one unchanged chunk, and empty input has no chunks.
  *
  * Fails upfront with STRFENCE_STATUS_ZERO_LIMIT, STRFENCE_STATUS_INVALID_UTF8, or
  * STRFENCE_STATUS_LIMIT_TOO_SMALL. `storage` then holds no chunks, and
