@@ -7,10 +7,17 @@ as the Rust core (``tests/vectors.rs``) and the C ABI
 (``bindings/c/tests/vectors_ffi.rs``). The file is located relative to this
 module, never the working directory: ``dev/verify_wheel.py`` runs the suite
 from a temporary root with ``-I``. The schema is the file's leading ``#`` block.
+
+``bytes`` and ``str`` reach the core through different paths of the binding, so
+each record runs once per type its op takes. A run rebuilds the whole outcome of
+the record, which has to equal what the file holds: a parameter, field, step or
+detail this consumer does not know fails instead of going unseen.
 """
 
+import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import strfence
 import strfence.csv
@@ -26,55 +33,23 @@ import strfence.xml
 
 GOLDEN = Path(__file__).resolve().parents[3] / "tests" / "support" / "strfence-vectors.tsv"
 
-# The status vocabulary -> the exception the binding raises (None for OK).
-STATUS_EXCEPTION = {
-    "OK": None,
-    "INVALID_UTF8": strfence.StrfenceUtf8Error,
-    "ZERO_LIMIT": strfence.ZeroLimitError,
-    "CHARACTER_TOO_WIDE": strfence.CharacterTooWideError,
-    "BUFFER_TOO_SMALL": strfence.BufferTooSmallError,
-    "STREAM_FINISHED": strfence.StreamFinishedError,
+# The exceptions the binding raises -> the status vocabulary, which adds ``OK``.
+STATUS = {
+    strfence.StrfenceUtf8Error: "INVALID_UTF8",
+    strfence.ZeroLimitError: "ZERO_LIMIT",
+    strfence.CharacterTooWideError: "CHARACTER_TOO_WIDE",
+    strfence.BufferTooSmallError: "BUFFER_TOO_SMALL",
+    strfence.StreamFinishedError: "STREAM_FINISHED",
 }
 
 # The byte every destination is prefilled with, so a zero can only be a terminator.
 FILL = 0xAA
 
-# Every strfence exception, for the script steps that may fail mid-script.
-STRFENCE_ERRORS = (strfence.StrfenceError,)
-
-# The ops whose Rust form takes &str: the golden guarantees valid UTF-8 for them.
-STR_OPS = frozenset(
-    [
-        "truncate_str",
-        "clamp_str_for_suffix",
-        "clamp_str_chars",
-        "clamp_str_chars_for_suffix",
-        "floor_char_boundary",
-        "clamp_str_lines",
-        "clamp_str_lines_for_suffix",
-        "clamp_str_max_lines",
-        "clamp_str_words",
-        "clamp_str_words_for_suffix",
-        "utf16_len",
-        "clamp_str_utf16",
-        "clamp_str_utf16_for_suffix",
-        "write_json_escaped_into",
-        "write_xml_escaped_into",
-        "write_csv_field_into",
-        "write_percent_encoded_into",
-        "write_cstr_prefix",
-        "write_cstr_prefix_for_suffix",
-        "write_nul_sanitized",
-    ]
-)
+USIZE_MAX = 2 * sys.maxsize + 1
 
 
 def unhex(text):
     return b"" if text == "-" else bytes.fromhex(text)
-
-
-def hexlify(data):
-    return data.hex()
 
 
 def parse_pairs(text):
@@ -84,6 +59,7 @@ def parse_pairs(text):
     pairs = {}
     for item in text.split(","):
         key, _, value = item.partition("=")
+        assert key not in pairs, "listed twice: %s" % item
         pairs[key] = value
     return pairs
 
@@ -102,19 +78,20 @@ def parse_step_results(text):
 
 
 def parse(text):
-    """Parses the golden file into one dict per record."""
+    """Parses the golden file into one dict per record, as many as its header states."""
     records = []
+    stated = [line for line in text.splitlines() if line.startswith("# records: ")]
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
         op, input_hex, params, steps, expected, status, detail = line.split("\t")
-        step_results = None
-        if expected != "-" and expected.startswith("["):
-            step_results, _, expected = expected.partition(";")
-            step_results = parse_step_results(step_results)
         fields = {}
+        if expected.startswith("["):
+            step_results, _, expected = expected.partition(";")
+            fields["steps"] = parse_step_results(step_results)
         for item in expected.split(";") if expected not in ("", "-") else []:
             key, _, value = item.partition("=")
+            assert key not in fields, "listed twice: %s" % item
             if key in ("text", "char"):
                 fields[key] = unhex(value)
             elif key == "chunks":
@@ -129,19 +106,38 @@ def parse(text):
                 "input": unhex(input_hex),
                 "params": parse_pairs(params),
                 "steps": [] if steps == "-" else steps.split(","),
-                "step_results": step_results,
                 "fields": fields,
                 "status": status,
                 "detail": detail,
             }
         )
+    assert stated == ["# records: %d" % len(records)], "the file states %s but holds %d" % (stated, len(records))
     return records
 
 
-def size(record, key, data):
-    """A numeric parameter; ``max`` stands for every value at or above the input length."""
-    value = record["params"][key]
-    return len(data) + 1024 if value == "max" else int(value)
+class Params:
+    """The ``params`` cell of one run, which remembers the keys nobody has read yet."""
+
+    def __init__(self, cell):
+        self.cell = cell
+        self.unread = set(cell)
+
+    def raw(self, key):
+        self.unread.discard(key)
+        return self.cell[key]
+
+    def size(self, key):
+        value = self.raw(key)
+        return USIZE_MAX if value == "max" else int(value)
+
+    def flag(self, key):
+        return {"true": True, "false": False}[self.raw(key)]
+
+    def suffix(self):
+        """The ``suffix`` argument, which is left out for a record without ``suffix_hex``."""
+        if "suffix_hex" not in self.cell:
+            return {}
+        return {"suffix": unhex(self.raw("suffix_hex")).decode("utf-8")}
 
 
 def attributes(obj):
@@ -156,21 +152,20 @@ def attributes(obj):
     return observed
 
 
-def detail_numbers(record):
-    return [int(part) for part in record["detail"].split(",") if part not in ("true", "false")]
-
-
-def boolean_param(record, key):
-    return record["params"][key] == "true"
-
-
-def suffix_text(record):
-    suffix = record["params"].get("suffix_hex")
-    return "" if suffix is None else unhex(suffix).decode("utf-8")
+def failure(exc):
+    """The ``status`` and ``detail`` cells of an exception."""
+    status = STATUS[type(exc)]
+    if status == "INVALID_UTF8":
+        incomplete = "true" if exc.error_len is None else "false"
+        return status, "%d,%d,%s" % (exc.valid_up_to, exc.error_len or 0, incomplete)
+    if status == "CHARACTER_TOO_WIDE":
+        return status, "%d,%d,%d" % (exc.offset, exc.required, exc.limit)
+    if status == "BUFFER_TOO_SMALL":
+        return status, "%d" % exc.provided
+    return status, "-"
 
 
 # Single-call ops that return a result object: op -> callable(data, size).
-# ``size`` resolves a numeric parameter, mapping ``max`` to a value at or above the input length.
 RESULT_CALLS = {
     "truncate_utf8": lambda d, p: strfence.truncate(d, p("max_bytes")),
     "clamp_utf8_for_suffix": lambda d, p: strfence.truncate_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
@@ -178,9 +173,14 @@ RESULT_CALLS = {
     "clamp_str_for_suffix": lambda d, p: strfence.truncate_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
     "clamp_str_chars": lambda d, p: strfence.truncate_chars(d, p("max_chars")),
     "clamp_str_chars_for_suffix": lambda d, p: strfence.truncate_chars_for_suffix(d, p("max_chars"), p("suffix_chars")),
+    "clamp_utf8_chars": lambda d, p: strfence.truncate_chars(d, p("max_chars")),
+    "clamp_utf8_chars_for_suffix": lambda d, p: strfence.truncate_chars_for_suffix(d, p("max_chars"), p("suffix_chars")),
     "clamp_str_lines": lambda d, p: strfence.preview.clamp_lines(d, p("max_bytes")),
     "clamp_str_lines_for_suffix": lambda d, p: strfence.preview.clamp_lines_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
     "clamp_str_max_lines": lambda d, p: strfence.preview.clamp_max_lines(d, p("max_lines"), p("max_bytes")),
+    "clamp_utf8_max_lines_for_suffix": lambda d, p: strfence.preview.clamp_max_lines_for_suffix(
+        d, p("max_lines"), p("max_bytes"), p("suffix_bytes")
+    ),
     "clamp_str_words": lambda d, p: strfence.preview.clamp_words(d, p("max_bytes")),
     "clamp_str_words_for_suffix": lambda d, p: strfence.preview.clamp_words_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
     "clamp_str_utf16": lambda d, p: strfence.utf16.clamp_utf16(d, p("max_units")),
@@ -212,15 +212,15 @@ VALUE_CALLS = {
     "needs_csv_quoting": (lambda d, p: strfence.csv.needs_csv_quoting(d), "needs_quoting"),
 }
 
-# Writers into a caller buffer: op -> callable(dst, data, record).
+# Writers into a caller buffer: op -> callable(dst, data, params).
 INTO_CALLS = {
-    "write_json_escaped_into": lambda dst, d, r: strfence.json.write_json_into(dst, d),
-    "write_xml_escaped_into": lambda dst, d, r: strfence.xml.write_xml_into(dst, d),
-    "write_csv_field_into": lambda dst, d, r: strfence.csv.write_csv_into(dst, d),
-    "write_percent_encoded_into": lambda dst, d, r: strfence.url.write_url_into(dst, d),
-    "write_cstr_prefix": lambda dst, d, r: strfence.cstr.write_cstr_prefix(dst, d),
-    "write_cstr_prefix_for_suffix": lambda dst, d, r: strfence.cstr.write_cstr_prefix_for_suffix(dst, d, suffix_text(r)),
-    "write_nul_sanitized": lambda dst, d, r: strfence.cstr.write_nul_sanitized(dst, d, boolean_param(r, "nul_terminate")),
+    "write_json_escaped_into": lambda dst, d, p: strfence.json.write_json_into(dst, d),
+    "write_xml_escaped_into": lambda dst, d, p: strfence.xml.write_xml_into(dst, d),
+    "write_csv_field_into": lambda dst, d, p: strfence.csv.write_csv_into(dst, d),
+    "write_percent_encoded_into": lambda dst, d, p: strfence.url.write_url_into(dst, d),
+    "write_cstr_prefix": lambda dst, d, p: strfence.cstr.write_cstr_prefix(dst, d),
+    "write_cstr_prefix_for_suffix": lambda dst, d, p: strfence.cstr.write_cstr_prefix_for_suffix(dst, d, **p.suffix()),
+    "write_nul_sanitized": lambda dst, d, p: strfence.cstr.write_nul_sanitized(dst, d, p.flag("nul_terminate")),
 }
 
 # Hygiene scans: op -> (callable, a first_* hit carries a char).
@@ -241,6 +241,45 @@ PREDICATE_CALLS = {
     "is_line_separator_control": strfence.hygiene.is_line_separator_control,
 }
 
+# Scripts over one handle: op -> callable(params) that creates it.
+STREAMS = {
+    "Utf8StreamValidator": lambda p: strfence.Utf8StreamValidator(),
+    "StreamClamper": lambda p: strfence.StreamClamper(p.size("max_bytes"), **p.suffix()),
+    "StreamChunker": lambda p: strfence.StreamChunker(p.size("max_bytes")),
+}
+WRITERS = {
+    "BoundedWriter": lambda p: strfence.writer.BoundedWriter(p.size("dst_len"), **p.suffix()),
+    "BoundedJsonWriter": lambda p: strfence.json.JsonWriter(p.size("dst_len"), **p.suffix()),
+    "BoundedUrlWriter": lambda p: strfence.url.UrlWriter(p.size("dst_len"), **p.suffix()),
+    "BoundedXmlWriter": lambda p: strfence.xml.XmlWriter(p.size("dst_len"), **p.suffix()),
+    "BoundedCStrWriter": lambda p: strfence.cstr.CStrWriter(
+        p.size("dst_len"), nul_sanitized=p.flag("nul_sanitized"), **p.suffix()
+    ),
+}
+
+# The listed counts a result object only has as ``end`` or as the length of its text.
+UNNAMED = {
+    "StreamClamper": ("retained_prefix_bytes", "written_bytes"),
+    "BoundedCStrWriter": ("retained_prefix_bytes",),
+}
+
+
+def input_types(record):
+    """The types to pass the input as: both wherever both are taken and the input is text."""
+    if record["op"] in STREAMS:
+        return [bytes]
+    if record["op"] in PREDICATE_CALLS:
+        return [str]
+    try:
+        record["input"].decode("utf-8")
+    except UnicodeDecodeError:
+        return [bytes]
+    return [bytes, str]
+
+
+def as_type(raw, kind):
+    return raw.decode("utf-8") if kind is str else raw
+
 
 class TestSharedVectors(unittest.TestCase):
     def test_golden_exists_and_is_lf_only(self):
@@ -250,300 +289,202 @@ class TestSharedVectors(unittest.TestCase):
         self.assertTrue(raw.startswith(b"# strfence test vectors, schema v1"))
 
     def test_every_vector_matches_the_python_binding(self):
-        records = parse(GOLDEN.read_text(encoding="utf-8"))
-        self.assertGreater(len(records), 150)
-        statuses = set()
-        for index, record in enumerate(records):
-            status = self.run_record(record, index)
-            statuses.add(status)
-        self.assertEqual(
-            statuses,
-            {"OK", "INVALID_UTF8", "ZERO_LIMIT", "CHARACTER_TOO_WIDE", "BUFFER_TOO_SMALL", "STREAM_FINISHED"},
-        )
+        text = GOLDEN.read_text(encoding="utf-8")
+        ran = []
+        for index, record in enumerate(parse(text)):
+            with self.subTest(vector=index, op=record["op"], input=record["input"].hex()):
+                self.check_record(record)
+            ran.append(record["status"])
+        # Counted without the parser, which a consumer could call on part of the file.
+        held = [line for line in text.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(len(ran), len(held), "records run against records held")
+        self.assertEqual(set(ran), {"OK", *STATUS.values()})
+
+    # -- the consumer itself ---------------------------------------------------
+
+    CLAMP = "truncate_utf8\t6162\tmax_bytes=1\t-\ttext=61;original_len=2;dropped_bytes=1;was_truncated=true\tOK\t-"
+    REFUSED = "truncate_utf8\tff\tmax_bytes=1\t-\t-\tINVALID_UTF8\t0,1,false"
+    SCRIPT = "Utf8StreamValidator\t61\t-\tpush:61,finish\t[ok]>[ok];total_bytes=1\tOK\t-"
+
+    def check_line(self, line):
+        (record,) = parse("# records: 1\n%s\n" % line)
+        self.check_record(record)
+
+    def test_a_record_this_consumer_cannot_check_fails(self):
+        for intact in (self.CLAMP, self.REFUSED, self.SCRIPT):
+            self.check_line(intact)
+        for intact, old, new, complaint in [
+            (self.CLAMP, "truncate_utf8", "truncate", "no Python mapping for op truncate"),
+            (self.CLAMP, "=1\t", "=1,padding=1\t", "unknown parameters"),
+            (self.CLAMP, "\t-\t", "\tpush:61\t", "a single call takes no steps"),
+            (self.CLAMP, "text=", "padding=1;text=", "padding"),
+            (self.CLAMP, "\tOK", ";text=62\tOK", "listed twice"),
+            (self.CLAMP, "original_len=2;", "", "original_len"),
+            (self.CLAMP, "OK\t-", "OK\t0,1,false", "0,1,false"),
+            (self.REFUSED, "-\tI", "text=-\tI", "text"),
+            (self.REFUSED, "false", "true", "0,1,true"),
+            (self.SCRIPT, "\t61", "\t62", "the input of a script is what it pushes"),
+            (self.SCRIPT, "61\t-", "61\tpadding=1", "unknown parameters"),
+            (self.SCRIPT, "=1\t", "=1;padding=1\t", "padding"),
+            (self.SCRIPT, "[ok]>", "[err]>", "'err'"),
+            (self.SCRIPT, "OK\t-", "STREAM_FINISHED\t-", "STREAM_FINISHED"),
+        ]:
+            doctored = intact.replace(old, new)
+            self.assertNotEqual(doctored, intact)
+            with self.subTest(doctored), self.assertRaisesRegex(AssertionError, complaint):
+                self.check_line(doctored)
+
+    def test_a_file_missing_a_record_fails(self):
+        kept, _, _ = GOLDEN.read_text(encoding="utf-8").rstrip("\n").rpartition("\n")
+        with self.assertRaisesRegex(AssertionError, "states .* but holds"):
+            parse(kept)
+
+    def test_a_bug_in_one_input_type_is_seen(self):
+        truncate = RESULT_CALLS["truncate_utf8"]
+        for broken in (bytes, str):
+
+            def off_by_one(data, size):
+                return truncate(data, lambda key: size(key) + isinstance(data, broken))
+
+            with self.subTest(broken.__name__), mock.patch.dict(RESULT_CALLS, truncate_utf8=off_by_one):
+                with self.assertRaisesRegex(AssertionError, "as %s" % broken.__name__):
+                    self.check_line(self.CLAMP)
+
+    def test_ops_run_as_one_input_type_refuse_the_other(self):
+        for create in (strfence.Utf8StreamValidator, lambda: strfence.StreamClamper(4), lambda: strfence.StreamChunker(4)):
+            handle = create()
+            with self.subTest(type(handle).__name__), self.assertRaises(TypeError):
+                handle.push("a")
+        for op, call in PREDICATE_CALLS.items():
+            with self.subTest(op), self.assertRaises(TypeError):
+                call(b"a")
 
     # -- helpers ---------------------------------------------------------------
 
-    def identity(self, record):
-        return "%s input=%s params=%s steps=%s" % (
-            record["op"],
-            hexlify(record["input"]),
-            record["params"],
-            record["steps"],
-        )
+    def check_record(self, record):
+        """Runs a record once per input type and compares everything it holds."""
+        for kind in input_types(record):
+            params = Params(record["params"])
+            fields, outcome = self.run_op(record, params, kind)
+            identity = "%s input=%s as %s params=%s steps=%s" % (
+                record["op"],
+                record["input"].hex(),
+                kind.__name__,
+                record["params"],
+                record["steps"],
+            )
+            self.assertEqual(outcome, (record["status"], record["detail"]), identity)
+            self.assertEqual(fields, record["fields"], identity)
+            # True == 1 and False == 0, so the types are compared apart.
+            types = [{key: type(value) for key, value in side.items()} for side in (fields, record["fields"])]
+            self.assertEqual(types[0], types[1], identity)
+            self.assertEqual(params.unread, set(), "unknown parameters: %s" % identity)
 
-    def data_for(self, record):
-        data = record["input"]
-        return data.decode("utf-8") if record["op"] in STR_OPS else data
-
-    def check_exception(self, record, exc, chunks=None):
-        """Checks a raised exception against the record's status and detail.
-
-        ``chunks`` are the ``str`` pieces a chunker step emitted before failing;
-        every other call raises with an empty ``chunks`` list.
-        """
-        status = record["status"]
-        self.assertIsInstance(exc, STATUS_EXCEPTION[status], self.identity(record))
-        if status == "INVALID_UTF8":
-            valid_up_to, error_len, incomplete = record["detail"].split(",")
-            self.assertEqual(exc.valid_up_to, int(valid_up_to), self.identity(record))
-            self.assertEqual(exc.error_len, None if incomplete == "true" else int(error_len), self.identity(record))
-            self.assertEqual(exc.chunks, [] if chunks is None else chunks, self.identity(record))
-        elif status == "CHARACTER_TOO_WIDE":
-            offset, required, limit = (int(part) for part in record["detail"].split(","))
-            self.assertEqual((exc.offset, exc.required, exc.limit), (offset, required, limit), self.identity(record))
-        elif status == "BUFFER_TOO_SMALL":
-            self.assertEqual(exc.provided, detail_numbers(record)[0], self.identity(record))
-
-    def check_fields(self, record, observed):
-        """Compares every expected final field with what the binding produced."""
-        for key, expected in record["fields"].items():
-            if key not in observed and key == "retained_prefix_bytes":
-                # The C-FFI writer names the retained count retained_raw_bytes.
-                observed = dict(observed, retained_prefix_bytes=observed.get("retained_raw_bytes", observed.get("end")))
-            self.assertIn(key, observed, "%s: nothing observed for %s" % (self.identity(record), key))
-            actual = observed[key]
-            if key == "text" and isinstance(actual, str):
-                actual = actual.encode("utf-8")
-            self.assertEqual(actual, expected, "%s: %s" % (self.identity(record), key))
-        if "retained_prefix_bytes" in record["fields"]:
-            # `end` and the retained count exclude an applied suffix alike.
-            expected = record["fields"]["retained_prefix_bytes"]
-            for name in ("end", "retained_prefix_bytes", "retained_raw_bytes"):
-                if name in observed:
-                    self.assertEqual(observed[name], expected, "%s: %s" % (self.identity(record), name))
-
-    def check_terminator(self, record, dst, written, nul_terminated):
-        if nul_terminated:
-            self.assertEqual(dst[written], 0, self.identity(record))
-        self.assertTrue(all(byte == FILL for byte in dst[written + int(nul_terminated) :]), self.identity(record))
-
-    def step_results(self, record, index):
-        results = record["step_results"]
-        self.assertIsNotNone(results, self.identity(record))
-        self.assertLess(index, len(results), self.identity(record))
-        return results[index]
-
-    def check_step_ok(self, record, index, emitted=None):
-        items = self.step_results(record, index)
-        self.assertNotIn("err", items, "%s: step %d" % (self.identity(record), index))
-        if emitted is None:
-            self.assertEqual(items, ["ok"], "%s: step %d" % (self.identity(record), index))
-        else:
-            self.assertEqual(items, emitted, "%s: step %d" % (self.identity(record), index))
-
-    def check_step_error(self, record, index, exc, chunker=False):
-        items = self.step_results(record, index)
-        self.assertEqual(items[-1] if items else None, "err", "%s: step %d" % (self.identity(record), index))
-        if chunker and isinstance(exc, strfence.StrfenceUtf8Error):
-            # A chunker step that emitted chunks before failing lists them before `err`.
-            self.assertEqual(items[:-1], [chunk.encode("utf-8") for chunk in exc.chunks], "%s: step %d" % (self.identity(record), index))
-            self.check_exception(record, exc, chunks=exc.chunks)
-        else:
-            self.check_exception(record, exc)
-
-    # -- dispatch --------------------------------------------------------------
-
-    def run_record(self, record, index):
+    def run_op(self, record, params, kind):
+        """Returns the fields a run produced, and its status and detail."""
         op = record["op"]
-        with self.subTest(vector=index, op=op, input=hexlify(record["input"])):
-            if op == "Utf8StreamValidator":
-                self.run_validator(record)
-            elif op == "StreamClamper":
-                self.run_clamper(record)
-            elif op == "StreamChunker":
-                self.run_chunker(record)
-            elif op in ("BoundedWriter", "BoundedJsonWriter", "BoundedUrlWriter", "BoundedXmlWriter", "BoundedCStrWriter"):
-                self.run_writer(record)
-            elif op in RESULT_CALLS:
-                self.run_result_call(record)
-            elif op in VALUE_CALLS:
-                self.run_value_call(record)
-            elif op in INTO_CALLS:
-                self.run_into_call(record)
-            elif op in HYGIENE_CALLS:
-                self.run_hygiene_scan(record)
-            elif op in PREDICATE_CALLS:
-                self.run_predicate(record)
-            else:
-                self.fail("no Python mapping for op %s" % op)
-        return record["status"]
-
-    def expect(self, record, call):
-        """Runs ``call``; on a failing record checks the exception instead."""
-        if record["status"] == "OK":
-            return call()
-        with self.assertRaises(STATUS_EXCEPTION[record["status"]]) as caught:
-            call()
-        self.check_exception(record, caught.exception)
-        return None
-
-    def run_result_call(self, record):
-        data = self.data_for(record)
-        params = record["params"]
-
-        def p(key):
-            return size(record, key, data)
-
-        result = self.expect(record, lambda: RESULT_CALLS[record["op"]](data, p))
-        if result is not None:
-            self.check_fields(record, attributes(result))
-
-    def run_value_call(self, record):
-        data = self.data_for(record)
-        call, field = VALUE_CALLS[record["op"]]
-        params = record["params"]
-
-        def p(key):
-            return size(record, key, data)
-
-        value = self.expect(record, lambda: call(data, p))
-        if value is not None:
-            self.check_fields(record, {field: value})
-
-    def run_into_call(self, record):
-        data = self.data_for(record)
-        dst = bytearray([FILL]) * int(record["params"]["dst_len"])
-        result = self.expect(record, lambda: INTO_CALLS[record["op"]](dst, data, record))
-        if result is None:
-            return
-        observed = attributes(result)
-        observed["text"] = bytes(dst[: result.written_bytes])
-        if "nul_terminated" in observed:
-            self.check_terminator(record, dst, result.written_bytes, result.nul_terminated)
-        self.check_fields(record, observed)
-
-    def run_hygiene_scan(self, record):
-        call, carries_char = HYGIENE_CALLS[record["op"]]
-        hit = self.expect(record, lambda: call(self.data_for(record)))
-        if record["status"] != "OK":
-            return
-        if record["op"].startswith("contains_"):
-            # A contains_* scan answers with a bool: False is a clean scan, not a missing offset.
-            self.assertIsInstance(hit, bool, self.identity(record))
-            observed = {"found": hit}
-        elif hit is None:
-            observed = {"found": False}
-        elif carries_char:
-            offset, scalar = hit
-            observed = {"found": True, "offset": offset, "char": scalar.encode("utf-8")}
-        else:
-            observed = {"found": True, "offset": hit}
-        self.check_fields(record, observed)
-
-    def run_predicate(self, record):
-        data = record["input"]
-        self.assertEqual(len(data.decode("utf-8")), 1, self.identity(record))
-        value = self.expect(record, lambda: PREDICATE_CALLS[record["op"]](data.decode("utf-8")))
-        if value is not None:
-            self.check_fields(record, {"result": value})
-
-    # -- scripts ---------------------------------------------------------------
-
-    def run_validator(self, record):
-        validator = strfence.Utf8StreamValidator()
-        pushes = [i for i, step in enumerate(record["steps"]) if step.startswith("push:")]
-        for index, step in enumerate(record["steps"]):
-            kind, _, payload = step.partition(":")
-            try:
-                if kind == "push":
-                    validator.push(unhex(payload))
-                elif kind == "finish":
-                    validator.finish()
-                else:
-                    self.fail("%s: %s is not a validator step" % (self.identity(record), step))
-            except STRFENCE_ERRORS as exc:
-                self.check_step_error(record, index, exc)
-            else:
-                self.check_step_ok(record, index)
-            if pushes and index == pushes[-1]:
-                self.assertEqual(
-                    record["fields"].get("total_bytes"),
-                    validator.total_bytes,
-                    "%s: total_bytes after step %d" % (self.identity(record), index),
-                )
-
-    def run_clamper(self, record):
-        clamper = strfence.StreamClamper(size(record, "max_bytes", record["input"]))
-        pushes = [i for i, step in enumerate(record["steps"]) if step.startswith("push:")]
-        for index, step in enumerate(record["steps"]):
-            kind, _, payload = step.partition(":")
-            try:
-                if kind == "push":
-                    clamper.push(unhex(payload))
-                elif kind == "finish":
-                    result = clamper.finish()
-                else:
-                    self.fail("%s: %s is not a clamper step" % (self.identity(record), step))
-            except STRFENCE_ERRORS as exc:
-                self.check_step_error(record, index, exc)
-            else:
-                self.check_step_ok(record, index)
-            if pushes and index == pushes[-1]:
-                self.assertEqual(
-                    record["fields"].get("total_bytes"),
-                    clamper.total_bytes,
-                    "%s: total_bytes after step %d" % (self.identity(record), index),
-                )
-        if record["status"] == "OK" and record["steps"][-1] == "finish":
-            observed = attributes(result)
-            observed["total_bytes"] = record["fields"].get("total_bytes")
-            self.check_fields(record, observed)
-
-    def run_chunker(self, record):
-        max_bytes = size(record, "max_bytes", record["input"])
         try:
-            chunker = strfence.StreamChunker(max_bytes)
-        except strfence.BufferTooSmallError as exc:
-            self.assertEqual(record["steps"], [], self.identity(record))
-            self.check_exception(record, exc)
-            return
-        for index, step in enumerate(record["steps"]):
-            kind, _, payload = step.partition(":")
-            try:
-                if kind == "push":
-                    emitted = chunker.push(unhex(payload))
-                elif kind == "flush":
-                    emitted = chunker.flush()
-                elif kind == "finish":
-                    emitted = chunker.finish()
-                elif kind == "recover":
-                    recovered = chunker.recover()
-                    emitted = [] if recovered is None else [recovered]
-                else:
-                    self.fail("%s: %s is not a chunker step" % (self.identity(record), step))
-            except STRFENCE_ERRORS as exc:
-                self.check_step_error(record, index, exc, chunker=True)
-            else:
-                self.check_step_ok(record, index, [chunk.encode("utf-8") for chunk in emitted])
+            if op in STREAMS or op in WRITERS:
+                return self.run_script(record, params, kind)
+            return self.run_call(record, params, kind), ("OK", "-")
+        except strfence.StrfenceError as exc:
+            self.assertEqual(getattr(exc, "chunks", []), [], "only a chunker step emits before it fails")
+            return {}, failure(exc)
 
-    def run_writer(self, record):
+    def run_call(self, record, params, kind):
+        """The fields of a single-call op; a refused input raises."""
         op = record["op"]
-        capacity = int(record["params"]["dst_len"])
-        suffix = suffix_text(record)
-        if op == "BoundedWriter":
-            writer = strfence.writer.BoundedWriter(capacity, suffix=suffix)
-        elif op == "BoundedJsonWriter":
-            writer = strfence.json.JsonWriter(capacity)
-        elif op == "BoundedUrlWriter":
-            writer = strfence.url.UrlWriter(capacity)
-        elif op == "BoundedXmlWriter":
-            writer = strfence.xml.XmlWriter(capacity)
-        else:
-            writer = strfence.cstr.CStrWriter(capacity, nul_sanitized=boolean_param(record, "nul_sanitized"), suffix=suffix)
-        for index, step in enumerate(record["steps"]):
-            kind, _, payload = step.partition(":")
-            if kind == "write":
-                writer.write(unhex(payload).decode("utf-8"))
-                self.check_step_ok(record, index)
-            elif kind == "finish":
-                result = writer.finish()
-                self.check_step_ok(record, index)
+        self.assertEqual(record["steps"], [], "a single call takes no steps")
+        data = as_type(record["input"], kind)
+        if op in RESULT_CALLS:
+            return self.fields_of(record, RESULT_CALLS[op](data, params.size))
+        if op in VALUE_CALLS:
+            call, field = VALUE_CALLS[op]
+            return {field: call(data, params.size)}
+        if op in INTO_CALLS:
+            dst = bytearray([FILL]) * params.size("dst_len")
+            result = INTO_CALLS[op](dst, data, params)
+            written = result.written_bytes
+            if hasattr(result, "nul_terminated"):
+                tail = bytes(dst[written:])
+                self.assertEqual(tail, (b"\x00" if result.nul_terminated else b"").ljust(len(tail), bytes([FILL])))
+            return self.fields_of(record, result, text=bytes(dst[:written]))
+        if op in HYGIENE_CALLS:
+            call, carries_char = HYGIENE_CALLS[op]
+            hit = call(data)
+            if op.startswith("contains_"):
+                return {"found": hit}
+            if hit is None:
+                return {"found": False}
+            if not carries_char:
+                return {"found": True, "offset": hit}
+            offset, scalar = hit
+            return {"found": True, "offset": offset, "char": scalar.encode("utf-8")}
+        if op in PREDICATE_CALLS:
+            return {"result": PREDICATE_CALLS[op](data)}
+        self.fail("no Python mapping for op %s" % op)
+
+    def run_script(self, record, params, kind):
+        """Calls one method per step; every error after the first has to repeat it."""
+        op = record["op"]
+        pushed = b"".join(unhex(step.partition(":")[2]) for step in record["steps"] if ":" in step)
+        self.assertEqual(pushed, record["input"], "the input of a script is what it pushes")
+        handle = {**STREAMS, **WRITERS}[op](params)
+        fields, outcome = {"steps": []}, ("OK", "-")
+        for step in record["steps"]:
+            name, _, payload = step.partition(":")
+            self.assertIn(name, ("push", "write", "flush", "recover", "finish"))
+            arguments = [as_type(unhex(payload), kind)] if name in ("push", "write") else []
+            try:
+                returned = getattr(handle, name)(*arguments)
+            except strfence.StrfenceError as exc:
+                if outcome[0] == "OK":
+                    outcome = failure(exc)
+                self.assertEqual(failure(exc), outcome, "a later error repeats the first")
+                items = [chunk.encode("utf-8") for chunk in getattr(exc, "chunks", [])] + ["err"]
             else:
-                self.fail("%s: %s is not a writer step" % (self.identity(record), step))
-        observed = attributes(result)
-        if "nul_terminated" in observed:
-            self.assertEqual(result.bytes_with_nul[-1:], b"\x00" if result.nul_terminated else b"", self.identity(record))
-        self.check_fields(record, observed)
+                items = ["ok"]
+                if op == "StreamChunker":
+                    if name == "recover":
+                        returned = [] if returned is None else [returned]
+                    items = [chunk.encode("utf-8") for chunk in returned]
+                elif name == "finish" and op == "Utf8StreamValidator":
+                    self.assertEqual(returned, handle.total_bytes)
+                elif name == "finish":
+                    fields.update(self.fields_of(record, returned))
+            fields["steps"].append(items)
+            if name == "push" and op != "StreamChunker":
+                fields["total_bytes"] = handle.total_bytes
+        return fields, outcome
+
+    def fields_of(self, record, result, **extra):
+        """The attributes of a result object under the names the record lists.
+
+        What the record does not list has to follow from the rest, which makes an
+        unlisted ``suffix_applied`` false. An attribute without such a rule stays
+        in and fails the comparison.
+        """
+        observed = dict(attributes(result), **extra)
+        if isinstance(observed["text"], str):
+            observed["text"] = observed["text"].encode("utf-8")
+        retained = observed["original_len"] - observed["dropped_bytes"]
+        follows = {
+            "end": retained,
+            "retained_prefix_bytes": retained,
+            "retained_raw_bytes": retained,
+            "written_bytes": len(observed["text"]),
+            "bytes": observed["text"],
+            "bytes_with_nul": observed["text"] + b"\x00" if observed.get("nul_terminated") else b"",
+            "needs_quoting": observed.get("quoted"),
+            "suffix_applied": False,
+        }
+        listed = record["fields"]
+        for name in follows:
+            if name in observed and name not in listed:
+                self.assertEqual(observed.pop(name), follows[name], "%s of %s" % (name, record["op"]))
+            elif name in listed and name in UNNAMED.get(record["op"], ()):
+                observed[name] = follows[name]
+        return observed
 
 
 if __name__ == "__main__":
