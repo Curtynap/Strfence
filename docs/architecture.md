@@ -334,8 +334,11 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   `hygiene`, `writer`, and `io`, with `.pyi` stubs and `py.typed`). It
   accepts `str` (via PEP 393 ASCII/UTF-8 fast paths) and 1D C-contiguous
   byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`);
-  the byte-stream classes take byte buffers only. It releases the GIL
-  (`py.detach`) across validation, clamping, writing, and streaming pushes.
+  the byte-stream classes take byte buffers only. For inputs of 2 KiB and more it
+  releases the GIL (`py.detach`) across validation, clamping, writing, and
+  streaming pushes. CPython's ASCII flag saves scanning an ASCII `str`; of a long
+  non-ASCII `str`, a clamp encodes only the start and counts the UTF-8 length of
+  the rest from CPython's own characters.
   `str`, `bytes`, and a `memoryview` of `bytes` are read in place; only `chunk()`
   and `chunk_markdown()`, whose iterators outlive the call, copy a `memoryview`.
   Every other exporter can be rewritten by another thread meanwhile, so
