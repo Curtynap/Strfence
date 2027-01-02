@@ -115,11 +115,11 @@ class DocumentationTests(unittest.TestCase):
         lines = sum(len(path.read_text(encoding="utf-8").splitlines()) for path in sources)
         self.assertLess(lines, 13_000, "update the size claims in the documents below")
         modules = [path for path in sources if path.parent == REPO / "src"]
-        self.assertEqual(len(modules), 14, "update the module count in the documents below")
+        self.assertEqual(len(modules), 15, "update the module count in the documents below")
         for name in ("README.md", "CONTRIBUTING.md", "docs/pitch.md"):
             with self.subTest(document=name):
                 text = " ".join((REPO / name).read_text(encoding="utf-8").split())
-                self.assertRegex(text, r"under 13,000 lines (of safe Rust )?across fourteen")
+                self.assertRegex(text, r"under 13,000 lines (of safe Rust )?across fifteen")
 
     def test_install_snippet_offers_the_branch_the_readme_describes(self):
         readme = (REPO / "README.md").read_text(encoding="utf-8")

@@ -767,20 +767,7 @@ pub fn clamp_utf8_for_suffix(
 #[must_use]
 #[inline]
 pub fn clamp_str_chars(input: &str, max_chars: usize) -> ClampResult<'_> {
-    if input.len() <= max_chars {
-        return ClampResult {
-            text: input,
-            original_len: input.len(),
-        };
-    }
-    let end = match input.char_indices().nth(max_chars) {
-        Some((idx, _)) => idx,
-        None => input.len(),
-    };
-    ClampResult {
-        text: &input[..end],
-        original_len: input.len(),
-    }
+    clamp_str_chars_for_suffix(input, max_chars, 0)
 }
 
 /// Borrows a UTF-8 prefix of `input` containing at most `max_chars` Unicode
@@ -831,27 +818,20 @@ pub fn clamp_str_chars_for_suffix(
     max_chars: usize,
     suffix_chars: usize,
 ) -> ClampResult<'_> {
-    if input.len() <= max_chars {
-        return ClampResult {
-            text: input,
-            original_len: input.len(),
-        };
-    }
-    let prefix_chars = max_chars.saturating_sub(suffix_chars);
-    let mut prefix_end = 0_usize;
-    for (seen, (idx, _)) in input.char_indices().enumerate() {
-        if seen == prefix_chars {
-            prefix_end = idx;
-        }
-        if seen == max_chars {
-            return ClampResult {
-                text: &input[..prefix_end],
-                original_len: input.len(),
-            };
+    let mut text = input;
+    if input.len() > max_chars {
+        let prefix_chars = max_chars.saturating_sub(suffix_chars);
+        // `Chars::nth` skips whole blocks of text, and `CharIndices::nth` does not.
+        let mut rest = input.chars();
+        if prefix_chars == 0 || rest.nth(prefix_chars - 1).is_some() {
+            let prefix_end = input.len() - rest.as_str().len();
+            if rest.nth(max_chars - prefix_chars).is_some() {
+                text = &input[..prefix_end];
+            }
         }
     }
     ClampResult {
-        text: input,
+        text,
         original_len: input.len(),
     }
 }

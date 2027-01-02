@@ -16,8 +16,8 @@ use crate::error::{
     stream_chunk_error_to_py, stream_utf8_error_to_py, utf8_error_to_py,
 };
 use crate::input::{
-    SendBytes, SharedBytes, copy_bytes_like, copy_str, extract_py_str_view, extract_suffix,
-    keep_validated, with_export, with_read_bytes, with_read_bytes_disjoint,
+    SendBytes, SharedBytes, copy_bytes_like, copy_str, detach_for, extract_py_str_view,
+    extract_suffix, keep_validated, with_export, with_read_bytes, with_read_bytes_disjoint,
 };
 use crate::results::{ClampResult, MarkdownChunk, RetainedText, new_py_bytes, new_py_str};
 use crate::scratch::{ChunkStorage, Stable};
@@ -96,7 +96,7 @@ impl ChunkCore {
             let (keep, view, _is_ascii) = extract_py_str_view(py, py_str)?;
             // SAFETY: `keep` stays alive across `py.detach` and in `ChunkBacking::PyStr`.
             let len = unsafe { view.as_str() }.len();
-            let validate = py.detach(move || {
+            let validate = detach_for(py, view.len(), move || {
                 // SAFETY: `keep` stays alive until after `py.detach` returns.
                 let slice = unsafe { view.as_str() };
                 strfence::chunk_str(slice, max_bytes).map(|_| ())
@@ -121,7 +121,7 @@ impl ChunkCore {
             let raw = keep.as_bytes(py);
             let len = raw.len();
             let view = SendBytes::from_slice(raw);
-            let validate = py.detach(move || {
+            let validate = detach_for(py, view.len(), move || {
                 // SAFETY: `keep` stays alive until after `py.detach` returns.
                 let bytes = unsafe { view.as_bytes() };
                 strfence::chunk_utf8(bytes, max_bytes).map(|_| ())
@@ -343,25 +343,23 @@ impl MarkdownChunkIterator {
         } else {
             MarkdownInput::own(copy_bytes_like(py, data)?)
         };
-        let (chunks, remaining_bytes) = py
-            .detach(move || {
-                // SAFETY: `input` keeps these bytes alive and unchanged, here and in the
-                // iterator, which drops the borrow first.
-                let bytes: &'static [u8] = unsafe { &*core::ptr::from_ref(view.as_bytes()) };
-                let chunks = if is_str {
-                    // SAFETY: These are the UTF-8 bytes of a `str`.
-                    let text = unsafe { core::str::from_utf8_unchecked(bytes) };
-                    chunk_str_markdown(text, max_bytes)
-                } else {
-                    chunk_utf8_markdown(bytes, max_bytes)
-                };
-                chunks.map(|chunks| (chunks, bytes.len()))
-            })
-            .map_err(|err| markdown_chunk_error_to_py(py, err))?;
+        let chunks = detach_for(py, view.len(), move || {
+            // SAFETY: `input` keeps these bytes alive and unchanged, here and in the
+            // iterator, which drops the borrow first.
+            let bytes: &'static [u8] = unsafe { &*core::ptr::from_ref(view.as_bytes()) };
+            if is_str {
+                // SAFETY: These are the UTF-8 bytes of a `str`.
+                let text = unsafe { core::str::from_utf8_unchecked(bytes) };
+                chunk_str_markdown(text, max_bytes)
+            } else {
+                chunk_utf8_markdown(bytes, max_bytes)
+            }
+        })
+        .map_err(|err| markdown_chunk_error_to_py(py, err))?;
         Ok(Self {
             chunks,
             _input: input,
-            remaining_bytes,
+            remaining_bytes: view.len(),
             limit: max_bytes,
         })
     }
@@ -574,7 +572,7 @@ impl StreamClamper {
     ///
     /// Its `text` includes an appended suffix, which `suffix_applied` reports; `end`,
     /// `dropped_bytes`, `was_truncated` and `slice(buf)` describe the retained prefix alone.
-    fn finish(&mut self, py: Python<'_>) -> PyResult<ClampResult> {
+    fn finish(&mut self, py: Python<'_>) -> PyResult<Py<ClampResult>> {
         if let Some(err) = self.latched_error {
             return Err(stream_utf8_error_to_py(py, err, None));
         }
@@ -612,17 +610,19 @@ impl StreamClamper {
             .map_err(|_| PyMemoryError::new_err("failed to allocate the clamped text"))?;
         text.push_str(retained);
         text.push_str(suffix);
-
-        self.finished = true;
         let original_len = usize::try_from(total_bytes).map_err(|_| {
             pyo3::exceptions::PyOverflowError::new_err("stream length exceeds usize::MAX")
         })?;
-        Ok(ClampResult {
-            retained: RetainedText::from_owned_string(text),
+        let result = ClampResult {
+            retained: RetainedText::copy(py, &text)?,
             end,
             original_len,
             suffix_applied: !suffix.is_empty(),
-        })
+        };
+        // Last, so that a call that ran out of memory can be repeated.
+        let result = Py::new(py, result)?;
+        self.finished = true;
+        Ok(result)
     }
 
     fn __repr__(&self) -> String {
@@ -800,7 +800,7 @@ impl ChunkerCore {
         let mut step = move |bytes: &[u8]| run_step(chunker, bytes, op, scratch.is_some());
         let outcome = match input {
             Some(data) => with_read_bytes_disjoint(py, data, scratch, step)?,
-            None => py.detach(|| step(&[])),
+            None => detach_for(py, self.max_bytes, || step(&[])),
         };
         let step = outcome.map_err(|fault| self.latch(fault))?;
         self.record(op, &step.result);
