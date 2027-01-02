@@ -17,14 +17,13 @@ pub(crate) const BLOCK: usize = 32;
 
 /// An escaping format.
 pub(crate) trait Format {
-    /// What every byte turns into.
-    const TABLE: Table;
-    /// [`Table::units`] of [`Self::TABLE`].
-    const UNITS: &'static [[u8; 8]; 256] = &{ Self::TABLE.units };
-    /// [`Table::lens`] of [`Self::TABLE`].
-    const LENS: &'static [u8; 256] = &{ Self::TABLE.lens };
+    /// What every byte turns into. This and [`Self::LENS`] are `static` items, because a program
+    /// can hold several copies of a constant.
+    const UNITS: &'static Units;
+    /// [`Units::lens`] of [`Self::UNITS`].
+    const LENS: &'static [u8; 256];
 
-    /// Returns by how much the output of `byte` is longer than one byte. That is in the table
+    /// Returns by how much the output of `byte` is longer than one byte. [`Self::LENS`] says so
     /// too, but the compiler can do this arithmetic for a whole block at once.
     fn extra(byte: u8) -> u8;
 
@@ -33,41 +32,44 @@ pub(crate) trait Format {
     fn write_escape(writer: &mut impl fmt::Write, byte: u8) -> fmt::Result;
 }
 
-/// What every byte turns into: itself, or an escape of two to six bytes.
-pub(crate) struct Table {
-    /// The output of each byte, filled up with zeros.
-    units: [[u8; 8]; 256],
-    /// The length of each output.
-    lens: [u8; 256],
-}
+/// What every byte turns into: itself, or an escape of two to six bytes. The last of the eight
+/// bytes is the length of this output.
+pub(crate) struct Units([[u8; 8]; 256]);
 
-impl Table {
+impl Units {
     /// Every byte stays as it is.
     pub(crate) const PLAIN: Self = {
-        let mut units = [[0; 8]; 256];
+        let mut units = [[0, 0, 0, 0, 0, 0, 0, 1]; 256];
         let mut byte = 0_u8;
         loop {
             units[byte as usize][0] = byte;
             if byte == u8::MAX {
-                break;
+                break Self(units);
             }
             byte += 1;
-        }
-        Self {
-            units,
-            lens: [1; 256],
         }
     };
 
     /// Makes `byte` turn into `output`.
     pub(crate) const fn escape(mut self, byte: u8, output: &[u8]) -> Self {
-        let mut len = 0;
-        while (len as usize) < output.len() {
-            self.units[byte as usize][len as usize] = output[len as usize];
-            len += 1;
+        let mut unit = [0; 8];
+        while (unit[7] as usize) < output.len() {
+            unit[unit[7] as usize] = output[unit[7] as usize];
+            unit[7] += 1;
         }
-        self.lens[byte as usize] = len;
+        self.0[byte as usize] = unit;
         self
+    }
+
+    /// Returns the length of the output of each byte.
+    pub(crate) const fn lens(&self) -> [u8; 256] {
+        let mut lens = [0; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            lens[byte] = self.0[byte][7];
+            byte += 1;
+        }
+        lens
     }
 }
 
@@ -315,16 +317,17 @@ const LONG: usize = 8 * BLOCK + 8;
 #[inline(always)]
 pub(crate) fn encode<F: Format, const N: usize>(bytes: &[u8], buffer: &mut [u8; N]) -> usize {
     let mut len = 0;
-    // With a constant limit, compilers do not prepare this loop for long inputs. For a few bytes
-    // that would take more time than the loop itself.
-    for at in 0..(N - 8) / 8 {
-        let Some(&byte) = bytes.get(at) else {
+    for &byte in bytes {
+        // This never happens. Without it, compilers unroll the loop, and the preparation for that
+        // takes longer than a few bytes do.
+        if N == SHORT && len >= N - 8 {
             break;
-        };
+        }
         // This stores all eight bytes of a unit, and the next one overwrites those that are too
         // many. The remainder is `len` itself. It tells the compiler that the store is in bounds.
-        buffer[len % (N - 8)..][..8].copy_from_slice(&F::UNITS[usize::from(byte)]);
-        len += usize::from(F::LENS[usize::from(byte)]);
+        let unit = F::UNITS.0[usize::from(byte)];
+        buffer[len % (N - 8)..][..8].copy_from_slice(&unit);
+        len += usize::from(unit[7]);
     }
     len
 }
@@ -336,7 +339,7 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    use super::{BLOCK, Format, Table, block_len, clamp, encoded_len, fill, scan, write};
+    use super::{BLOCK, Format, Units, block_len, clamp, encoded_len, fill, scan, write};
     use crate::csv::Quoted;
     use crate::json::Json;
     use crate::stream_encode::NulSanitized;
@@ -355,12 +358,13 @@ mod tests {
     }
 
     fn output<F: Format>(byte: u8) -> Vec<u8> {
-        F::UNITS[usize::from(byte)][..usize::from(F::LENS[usize::from(byte)])].to_vec()
+        F::UNITS.0[usize::from(byte)][..usize::from(F::LENS[usize::from(byte)])].to_vec()
     }
 
     #[test]
     fn a_format_says_the_same_in_its_table_its_arithmetic_and_its_texts() {
         fn check<F: Format>() {
+            assert_eq!(F::UNITS.lens(), *F::LENS);
             for byte in 0..=u8::MAX {
                 let output = output::<F>(byte);
                 assert_eq!(output.len(), 1 + usize::from(F::extra(byte)), "{byte:#x}");
@@ -424,7 +428,8 @@ mod tests {
         static SEEN: AtomicUsize = AtomicUsize::new(0);
         struct Counting;
         impl Format for Counting {
-            const TABLE: Table = Table::PLAIN;
+            const UNITS: &'static Units = &Units::PLAIN;
+            const LENS: &'static [u8; 256] = &Units::PLAIN.lens();
             fn extra(_: u8) -> u8 {
                 SEEN.fetch_add(1, Ordering::Relaxed);
                 0

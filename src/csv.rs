@@ -62,13 +62,17 @@
 use core::fmt;
 use core::str::Utf8Error;
 
-use crate::encode::{self, BLOCK, Format, Table};
+use crate::encode::{self, BLOCK, Format, Units};
 
 /// The contents of a quoted field.
 pub(crate) struct Quoted;
 
+static UNITS: Units = Units::PLAIN.escape(b'"', b"\"\"");
+static LENS: [u8; 256] = UNITS.lens();
+
 impl Format for Quoted {
-    const TABLE: Table = Table::PLAIN.escape(b'"', b"\"\"");
+    const UNITS: &'static Units = &UNITS;
+    const LENS: &'static [u8; 256] = &LENS;
 
     #[inline]
     fn extra(byte: u8) -> u8 {
@@ -86,8 +90,8 @@ impl Format for Quoted {
 const TRIGGER: usize = 1 << 7;
 
 /// The output length of each byte inside the quotes, with [`TRIGGER`] if it needs them.
-const LENS: &[u8; 256] = &{
-    let mut lens = *Quoted::LENS;
+static TRIGGER_LENS: [u8; 256] = {
+    let mut lens = LENS;
     lens[b',' as usize] |= 1 << 7;
     lens[b'"' as usize] |= 1 << 7;
     lens[b'\r' as usize] |= 1 << 7;
@@ -104,7 +108,7 @@ fn is_trigger(byte: u8) -> u8 {
         | u8::from(byte == b'\n')
 }
 
-/// Returns the sum of [`LENS`] over `block`, but [`TRIGGER`] only once.
+/// Returns the sum of [`TRIGGER_LENS`] over `block`, but [`TRIGGER`] only once.
 #[inline]
 fn block_len(block: &[u8; BLOCK]) -> usize {
     // One loop for both. Compilers do much worse with two.
@@ -315,7 +319,9 @@ pub fn needs_csv_quoting(input: &str) -> bool {
             .fold(0, |found, &byte| found | is_trigger(byte));
         usize::from(found) * TRIGGER
     };
-    let plain = encode::scan(input.as_bytes(), LENS, block_trigger, |len| len < TRIGGER);
+    let plain = encode::scan(input.as_bytes(), &TRIGGER_LENS, block_trigger, |len| {
+        len < TRIGGER
+    });
     plain < input.len()
 }
 
@@ -340,7 +346,7 @@ pub fn needs_csv_quoting(input: &str) -> bool {
 #[must_use]
 pub fn csv_field_len(input: &str) -> usize {
     let (mut total, mut around) = (0_usize, 0);
-    encode::scan(input.as_bytes(), LENS, block_len, |len| {
+    encode::scan(input.as_bytes(), &TRIGGER_LENS, block_len, |len| {
         total = total.saturating_add(len % TRIGGER);
         around = if len < TRIGGER { around } else { 2 };
         true
@@ -453,7 +459,7 @@ pub fn clamp_str_csv_field_for_suffix(
     // The first byte that needs the quotes around the field pays for them. Every byte before it
     // takes one, so its step starts at `max - room`.
     let (mut room, mut around, mut step) = (max, 2, None);
-    let end = encode::scan(part.as_bytes(), LENS, block_len, |len| {
+    let end = encode::scan(part.as_bytes(), &TRIGGER_LENS, block_len, |len| {
         let due = if len < TRIGGER { 0 } else { around };
         let len = len % TRIGGER + due;
         let fits = len <= room;

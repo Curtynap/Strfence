@@ -47,18 +47,22 @@
 use core::fmt;
 use core::str::Utf8Error;
 
-use crate::encode::{self, Format, Table};
+use crate::encode::{self, Format, Units};
 
 /// XML/HTML text and attribute values.
 pub(crate) struct Xml;
 
+static UNITS: Units = Units::PLAIN
+    .escape(b'&', b"&amp;")
+    .escape(b'<', b"&lt;")
+    .escape(b'>', b"&gt;")
+    .escape(b'"', b"&quot;")
+    .escape(b'\'', b"&#39;");
+static LENS: [u8; 256] = UNITS.lens();
+
 impl Format for Xml {
-    const TABLE: Table = Table::PLAIN
-        .escape(b'&', b"&amp;")
-        .escape(b'<', b"&lt;")
-        .escape(b'>', b"&gt;")
-        .escape(b'"', b"&quot;")
-        .escape(b'\'', b"&#39;");
+    const UNITS: &'static Units = &UNITS;
+    const LENS: &'static [u8; 256] = &LENS;
 
     #[inline]
     fn extra(byte: u8) -> u8 {

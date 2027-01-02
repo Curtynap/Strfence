@@ -42,7 +42,7 @@
 use core::fmt;
 use core::str::Utf8Error;
 
-use crate::encode::{self, Format, Table};
+use crate::encode::{self, Format, Units};
 
 /// Percent-encoded text.
 pub(crate) struct Url;
@@ -66,21 +66,25 @@ const TRIPLETS: &str = {
     }
 };
 
-impl Format for Url {
-    const TABLE: Table = {
-        let mut table = Table::PLAIN;
-        let mut byte = 0_u8;
-        loop {
-            if !is_unreserved(byte) {
-                let (_, triplet) = TRIPLETS.as_bytes().split_at(byte as usize * 3);
-                table = table.escape(byte, triplet.split_at(3).0);
-            }
-            if byte == u8::MAX {
-                break table;
-            }
-            byte += 1;
+static UNITS: Units = {
+    let mut units = Units::PLAIN;
+    let mut byte = 0_u8;
+    loop {
+        if !is_unreserved(byte) {
+            let (_, triplet) = TRIPLETS.as_bytes().split_at(byte as usize * 3);
+            units = units.escape(byte, triplet.split_at(3).0);
         }
-    };
+        if byte == u8::MAX {
+            break units;
+        }
+        byte += 1;
+    }
+};
+static LENS: [u8; 256] = UNITS.lens();
+
+impl Format for Url {
+    const UNITS: &'static Units = &UNITS;
+    const LENS: &'static [u8; 256] = &LENS;
 
     #[inline]
     fn extra(byte: u8) -> u8 {

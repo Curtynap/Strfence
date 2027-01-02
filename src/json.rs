@@ -21,7 +21,7 @@
 use core::fmt;
 use core::str::Utf8Error;
 
-use crate::encode::{self, Format, Table};
+use crate::encode::{self, Format, Units};
 
 /// The contents of a JSON string.
 pub(crate) struct Json;
@@ -33,24 +33,28 @@ const LONG: &str = "\
     \\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\
     \\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f";
 
+static UNITS: Units = {
+    let mut units = Units::PLAIN;
+    let mut byte = 0_u8;
+    while byte < 0x20 {
+        let (_, escape) = LONG.as_bytes().split_at(byte as usize * 6);
+        units = units.escape(byte, escape.split_at(6).0);
+        byte += 1;
+    }
+    units
+        .escape(b'"', b"\\\"")
+        .escape(b'\\', b"\\\\")
+        .escape(0x08, b"\\b")
+        .escape(b'\t', b"\\t")
+        .escape(b'\n', b"\\n")
+        .escape(0x0C, b"\\f")
+        .escape(b'\r', b"\\r")
+};
+static LENS: [u8; 256] = UNITS.lens();
+
 impl Format for Json {
-    const TABLE: Table = {
-        let mut table = Table::PLAIN;
-        let mut byte = 0_u8;
-        while byte < 0x20 {
-            let (_, escape) = LONG.as_bytes().split_at(byte as usize * 6);
-            table = table.escape(byte, escape.split_at(6).0);
-            byte += 1;
-        }
-        table
-            .escape(b'"', b"\\\"")
-            .escape(b'\\', b"\\\\")
-            .escape(0x08, b"\\b")
-            .escape(b'\t', b"\\t")
-            .escape(b'\n', b"\\n")
-            .escape(0x0C, b"\\f")
-            .escape(b'\r', b"\\r")
-    };
+    const UNITS: &'static Units = &UNITS;
+    const LENS: &'static [u8; 256] = &LENS;
 
     #[inline]
     fn extra(byte: u8) -> u8 {

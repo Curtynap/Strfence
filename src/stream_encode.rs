@@ -85,7 +85,7 @@
 
 use core::fmt;
 
-use crate::encode::{self, Format, SHORT, Table};
+use crate::encode::{self, Format, SHORT, Units};
 use crate::json::Json;
 use crate::url::Url;
 use crate::xml::Xml;
@@ -93,8 +93,12 @@ use crate::xml::Xml;
 /// The text of a C string, with U+FFFD in place of each `\0`.
 pub(crate) struct NulSanitized;
 
+static NUL_UNITS: Units = Units::PLAIN.escape(0, "\u{FFFD}".as_bytes());
+static NUL_LENS: [u8; 256] = NUL_UNITS.lens();
+
 impl Format for NulSanitized {
-    const TABLE: Table = Table::PLAIN.escape(0, "\u{FFFD}".as_bytes());
+    const UNITS: &'static Units = &NUL_UNITS;
+    const LENS: &'static [u8; 256] = &NUL_LENS;
 
     #[inline]
     fn extra(byte: u8) -> u8 {
