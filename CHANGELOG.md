@@ -16,6 +16,11 @@
   next, with its info string and inside the same list item or quote. The bodies
   of all chunks joined are the input. Every error comes before the first chunk,
   and `MarkdownChunkError::LimitTooSmall` names the smallest limit that works.
+- **Command line, MCP server and plugins (`cli/`):** the `strfence` program offers
+  `clamp`, `chunk`, `code-blocks`, `measure` and `inspect` in a terminal, to other
+  programs as JSON lines (`batch`) and to AI assistants (`mcp`). Plugins in Rust or
+  any other language add commands through one interface that checks their
+  description, arguments and results.
 - **Code blocks by language:** `markdown_segments` separates prose from fenced
   code. Each `CodeBlock` gives its language tag as written, looks it up in a
   table that the caller owns, and writes its exact code without list or quote

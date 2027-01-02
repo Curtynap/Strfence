@@ -1,0 +1,21 @@
+[package]
+name = "strfence-cli"
+version = "0.0.401"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "The strfence command-line tool, MCP server and plugin interface."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "strfence_cli"
+
+[[bin]]
+name = "strfence"
+path = "src/main.rs"
+
+[dependencies]
+strfence = { path = ".." }
+serde_json = "1.0.158"
+
+[workspace]

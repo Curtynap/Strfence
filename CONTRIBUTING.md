@@ -67,6 +67,7 @@ are responsible for every line you submit. Read
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
 | [`bindings/c/`](bindings/c/README.md) | Standalone zero-dependency C99/C11 FFI crate (`strfence-ffi`), header [`bindings/c/include/strfence.h`](bindings/c/include/strfence.h), Rust FFI tests, and C smoke suite |
 | [`bindings/python/`](bindings/python/README.md) | Standalone PyO3 Python bindings (`strfence-py` / `strfence`), `.pyi` type stubs, and `unittest` suite |
+| [`cli/`](cli/README.md) | Standalone `strfence` program: a small kernel with one module per command, terminal, `batch` and MCP modes, and the strict plugin interface. Its only dependency besides the core is `serde_json` |
 | `dev/` | Offline showcase, Cargo/Clippy capture helpers, `path-consumer` zero-alloc fixture, and privacy scanner |
 
 ## Design constraints

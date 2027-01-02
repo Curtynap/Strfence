@@ -1,0 +1,161 @@
+mod support;
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::{PROGRAM, example, fails, start, stdout};
+
+fn run(mode: &str, args: &[&str], input: &str) -> std::process::Output {
+    let mut command = Command::new(PROGRAM);
+    command.env("MISBEHAVE", mode);
+    command.arg("--plugin").arg(example("misbehave")).args(args);
+    start(&mut command, input.as_bytes())
+}
+
+#[test]
+fn a_good_program_is_an_equal_command() {
+    assert_eq!(stdout(&run("", &["obey", "--size=7"], "x")), "1\nsize: 7\n");
+    assert!(stdout(&run("", &["help", "obey"], "")).contains("--size NUMBER  (default 3)"));
+    fails(&run("", &["obey", "--size=10"], "x"), 2, "from 0 to 9");
+    fails(&run("", &["obey"], "error"), 2, "try again");
+}
+
+#[test]
+fn a_bad_description_is_refused_at_the_start() {
+    for (mode, message) in [
+        ("unknown-key", "unknown key \"color\""),
+        ("bad-name", "lowercase"),
+        ("taken-name", "registered twice"),
+        ("reserved-name", "reserved"),
+        ("no-examples", "at least one example"),
+        ("interface", "does not support interface 1"),
+        ("exit", "the plugin stopped"),
+        ("no-commands", "lists no commands"),
+        ("text-for-count", "argument \"size\" is wrong"),
+        ("early", "exactly one line"),
+    ] {
+        fails(&run(mode, &["list"], ""), 1, message);
+    }
+    let mut missing = Command::new(PROGRAM);
+    missing.args(["--plugin", "no-such-program", "list"]);
+    fails(&start(&mut missing, b""), 1, "cannot start plugin");
+}
+
+#[test]
+fn a_bad_answer_is_an_error_and_later_calls_still_work() {
+    let texts = [
+        "extra field",
+        "missing field",
+        "wrong type",
+        "null",
+        "both",
+        "long error",
+        "control error",
+        "empty error",
+        "fine",
+    ];
+    let requests = texts.map(|text| json!({"command": "obey", "text": text}).to_string());
+    let requests = requests.join("\n");
+    let output = run("", &["batch"], &requests);
+    let answers: Vec<Value> = stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers.len(), texts.len());
+    for (text, answer) in texts.iter().zip(&answers) {
+        if *text == "fine" {
+            assert_eq!(answer["result"], json!({"items": [{"n": 1}], "size": 3}));
+        } else {
+            assert_eq!(answer["error"]["kind"], "contract", "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_program_that_stops_or_loses_its_place_is_not_used_again() {
+    for bad in ["exit", "wrong id"] {
+        let requests = format!(
+            "{}\n{}\n{}\n",
+            json!({"command": "obey", "text": bad}),
+            json!({"command": "obey", "text": "fine"}),
+            json!({"command": "clamp", "text": "ab", "args": {"max_bytes": 1}}),
+        );
+        let output = run("", &["batch"], &requests);
+        let ok: Vec<_> = stdout(&output)
+            .lines()
+            .map(|line| line.contains("\"ok\":true"))
+            .collect();
+        assert_eq!(ok, [false, false, true], "{bad}");
+    }
+}
+
+#[test]
+fn a_program_that_hangs_is_stopped() {
+    let started = Instant::now();
+    fails(&run("", &["obey"], "hang"), 1, "took longer");
+    assert!(started.elapsed() < Duration::from_secs(25));
+}
+
+/// Sends all requests at once and checks that the first two answers come before the third
+/// call, which hangs. Then waits for the end, so that no process is left running.
+fn two_answers_come_early(mode: &str, requests: [Value; 3]) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut child = Command::new(PROGRAM)
+        .arg("--plugin")
+        .arg(example("misbehave"))
+        .arg(mode)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let requests = requests.map(|request| request.to_string()).join("\n") + "\n";
+    let begin = Instant::now();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(requests.as_bytes()).unwrap();
+    drop(stdin);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.by_ref().take(2).count(), 2);
+    let early = begin.elapsed();
+    assert_eq!(lines.count(), 1);
+    assert!(child.wait().unwrap().success());
+    assert!(early < Duration::from_secs(5), "{mode}: {early:?}");
+}
+
+#[test]
+fn a_finished_answer_does_not_wait_for_a_slow_program_in_mcp() {
+    let call = |id, name, text| {
+        let params = json!({"name": name, "arguments": {"text": text}});
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+    };
+    let hello = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let (fast, slow) = (
+        call(1, "strfence_measure", "a"),
+        call(2, "strfence_obey", "hang"),
+    );
+    two_answers_come_early("mcp", [hello, fast, slow]);
+}
+
+#[test]
+fn a_finished_answer_does_not_wait_for_a_slow_program_in_batch() {
+    let fast = json!({"command": "measure", "text": "a"});
+    let slow = json!({"command": "obey", "text": "hang"});
+    two_answers_come_early("batch", [fast.clone(), fast, slow]);
+}
+
+#[test]
+fn listed_examples_are_valid_calls() {
+    let listed = run("", &["list", "--json"], "");
+    let listed: Value = serde_json::from_str(stdout(&listed)).unwrap();
+    for command in listed["commands"].as_array().unwrap() {
+        for example in command["examples"].as_array().unwrap() {
+            let request = json!({
+                "command": command["name"], "text": example["text"], "args": example["args"],
+            });
+            let output = run("", &["batch"], &request.to_string());
+            let answer: Value = serde_json::from_str(stdout(&output)).unwrap();
+            assert_eq!(answer["result"], example["result"], "{request}");
+        }
+    }
+}
