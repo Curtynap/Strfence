@@ -1,6 +1,6 @@
 [package]
 name = "strfence"
-version = "0.0.401"
+version = "0.0.402"
 publish = false
 edition = "2024"
 rust-version = "1.85"

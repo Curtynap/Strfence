@@ -656,7 +656,7 @@ typedef void (*StrfenceChunkCallback)(const uint8_t *chunk, size_t chunk_len, vo
  */
 #define STRFENCE_VERSION_MAJOR 0
 #define STRFENCE_VERSION_MINOR 0
-#define STRFENCE_VERSION_PATCH 401
+#define STRFENCE_VERSION_PATCH 402
 #define STRFENCE_STR_(x) #x
 #define STRFENCE_VERSION_STR_(major, minor, patch) \
     STRFENCE_STR_(major) "." STRFENCE_STR_(minor) "." STRFENCE_STR_(patch)

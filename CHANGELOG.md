@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## V0.0.00402 · 2027-01-02
+
+Sixth official GitHub release. It adds Markdown previews and chunks to the crate
+and to both bindings. The Cargo package version is `0.0.402`, and registry
+publishing remains disabled.
 
 ### Markdown
 
