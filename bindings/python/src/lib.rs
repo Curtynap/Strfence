@@ -137,17 +137,20 @@ fn markdown_parts(piece: &MarkdownPiece<'_>) -> (usize, usize, Result<Option<Str
 }
 
 fn build_markdown_clamp_result(
+    py: Python<'_>,
     retained: RetainedText,
     end: usize,
     original_len: usize,
     closed: Result<Option<String>, ReadError>,
-) -> Result<MarkdownClampResult, ReadError> {
-    let closed = closed?;
+) -> PyResult<MarkdownClampResult> {
+    let closed = closed.map_err(|err| err.into_py(py))?;
     Ok(MarkdownClampResult {
         retained,
         end,
         rendered_len: closed.as_ref().map_or(end, String::len),
-        closed: closed.map(RetainedText::from_owned_string),
+        closed: closed
+            .map(|text| RetainedText::copy(py, &text))
+            .transpose()?,
         original_len,
     })
 }
@@ -931,9 +934,10 @@ mod markdown {
                 )?;
                 Ok(markdown_parts(&piece))
             },
-            build_markdown_clamp_result,
+            |retained, end, original_len, closed| {
+                build_markdown_clamp_result(py, retained, end, original_len, closed)
+            },
         )?
-        .map_err(|err| err.into_py(py))
     }
 
     /// Splits Markdown into chunks whose text each fits within `max_bytes`, closing and

@@ -3,6 +3,7 @@
 import array
 import ast
 import codecs
+import collections
 import contextlib
 import ctypes
 import enum
@@ -14,6 +15,7 @@ from pathlib import Path
 import pickle
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import unittest
@@ -1278,13 +1280,17 @@ class TestFailedAllocations(unittest.TestCase):
             def prepare():
                 handle = kind()
                 with contextlib.suppress(strfence.StrfenceUtf8Error):
-                    getattr(handle, "push" if kind is chunker else "write")(data)
+                    getattr(handle, "write" if kind is writer else "push")(data)
                 return handle
 
             return prepare
 
         chunker, writer = lambda: strfence.StreamChunker(8), lambda: strfence.ChunkWriter(io.BytesIO(), 8)
+        clamper = lambda: strfence.StreamClamper(4)
+        cut = clamper()
+        cut.push(b"abcdef")
         for kind, data, call, rest, left in (
+            (clamper, b"abcdef", lambda c: c.finish(), "finish", cut.finish()),
             (chunker, b"abcdef", lambda c: c.push(b"ghijkl"), "finish", ["abcdef"]),
             (chunker, b"abcdef", lambda c: c.flush(), "finish", ["abcdef"]),
             (chunker, b"abcdef\xff", lambda c: c.recover(), "recover", "abcdef"),
@@ -1389,55 +1395,6 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             r = repr(obj)
             self.assertNotIn(CANARY, r)
             self.assertNotIn("CONFIDENTIAL", r)
-
-    def test_gil_released_during_large_buffer_validation(self):
-        payload = b"a" * 2_000_000
-        ticks = 0
-        stop = threading.Event()
-
-        def spinner():
-            nonlocal ticks
-            while not stop.is_set():
-                ticks += 1
-
-        t = threading.Thread(target=spinner)
-        t.start()
-        try:
-            for _ in range(10):
-                res = strfence.truncate(payload, 16)
-                self.assertEqual(res.end, 16)
-        finally:
-            stop.set()
-            t.join()
-        self.assertGreater(ticks, 0)
-
-    def test_gil_released_while_chunk_markdown_scans(self):
-        text = "a line of text\n" * 2_000_000
-        ticks = []
-        stop = threading.Event()
-
-        def ticker():
-            while not stop.is_set():
-                ticks.append(time.perf_counter())
-                time.sleep(0.001)
-
-        t = threading.Thread(target=ticker)
-        t.start()
-        calls, pauses = [], []
-        try:
-            for _ in range(10):
-                ticks.clear()
-                start = time.perf_counter()
-                strfence.markdown.chunk_markdown(text, 4096)
-                end = time.perf_counter()
-                seen = [start, *ticks, end]
-                calls.append(end - start)
-                pauses.append(max(after - before for before, after in zip(seen, seen[1:])))
-        finally:
-            stop.set()
-            t.join()
-        # The shortest of each, because a busy machine makes both longer.
-        self.assertLess(min(pauses), min(calls) / 2)
 
     def test_pyi_stub_parity(self):
         pyi_path = Path(strfence.__file__).with_suffix(".pyi")
@@ -2937,27 +2894,6 @@ class TestIoAdapters(unittest.TestCase):
         with self.assertRaises(TypeError):
             read(Unread(), 64, errors=1)
 
-    def test_gil_released_during_large_chunk_validation(self):
-        ticks = 0
-        stop = threading.Event()
-
-        def spinner():
-            nonlocal ticks
-            while not stop.is_set():
-                ticks += 1
-
-        t = threading.Thread(target=spinner)
-        t.start()
-        try:
-            w = strfence.json.JsonWriter(64)
-            for _ in range(10):
-                w.write(b"a" * 2_000_000)
-            w.finish()
-        finally:
-            stop.set()
-            t.join()
-        self.assertGreater(ticks, 0)
-
 
 def _writer_subject(make, readers):
     """Uniform surface over an incremental writer: ``(obj, write, probe, finish)``.
@@ -3143,7 +3079,7 @@ class TestThreadSafety(unittest.TestCase):
 
                 def worker(index):
                     try:
-                        barrier.wait(30)
+                        barrier.wait(120)
                     except Exception as exc:
                         with lock:
                             outcomes.append(("barrier", type(exc).__name__, str(exc)))
@@ -3641,6 +3577,10 @@ class TestMutableInputs(unittest.TestCase):
                 pass
             except BaseException as exc:  # a `PanicException` is not an `Exception`
                 self.fail(f"{type(exc).__name__}: {exc}")
+            else:
+                # Whatever the scratch turned into, a stream that ends well has lost no byte.
+                emitted = sum(len(chunk.encode("utf-8") if output == "str" else chunk) for chunk in chunks)
+                self.assertEqual(emitted, sum(map(len, pushes)))
             for chunk in chunks:
                 try:
                     chunk.encode("utf-8") if output == "str" else chunk.decode("utf-8")
@@ -3661,9 +3601,10 @@ class TestMutableInputs(unittest.TestCase):
                     for output in ("str", "bytes"):
                         drive(loan, pushes, output)  # returning drops the chunker and its loan
 
-    def test_every_exporter_gives_the_same_result_as_bytes(self):
+    def test_every_input_type_gives_the_same_result_as_bytes(self):
         # A mutable input is validated from a private copy that can stop shortly after the cap,
-        # so sweep the caps around where the copy, its blocks and the input end.
+        # and only the start of a long `str` is encoded. So sweep the caps around where the
+        # copy, its blocks and the input end.
         block = 16 * 1024
         cstr = strfence.cstr
         clamps = (
@@ -3729,21 +3670,443 @@ class TestMutableInputs(unittest.TestCase):
         inputs.append(b"```\n" + b"code\n" * (size // 5))
         inputs.append(b"a" * block + b"\x00" + b"b" * (size - block))
         inputs += [b"a" * at + b"\xe2\x82" + b"b" * (size - at) for at in (block - 1, 2 * block - 1)]
+        inputs += [b"a" * size + last.encode("utf-8") for last in ("é", "€", "🦀")]
         inputs.append(b"a" * size + b"\xf0\x9f")
+        inputs.append(b"a" * (block + 100))  # less than a block is left after the first copy
         caps = [0, 1, 7, 100, block - 9, block - 8, block - 7, block - 1, block, block + 1, size, 2 * size]
         for index, raw in enumerate(inputs):
-            exporters = (bytearray(raw), memoryview(raw), memoryview(bytearray(raw)).toreadonly())
+            others = [bytearray(raw), memoryview(raw), memoryview(bytearray(raw)).toreadonly()]
+            with contextlib.suppress(UnicodeDecodeError):
+                others.append(raw.decode("utf-8"))
             for cap in caps:
                 for name, clamp in clamps:
                     expected = outcome(clamp, raw, cap)
-                    for data in exporters:
+                    for data in others:
                         if outcome(clamp, data, cap) != expected:  # one assertion per pair is slow
                             self.fail(f"{name} differs: input {index}, cap {cap}, {type(data).__name__}")
                 for name, write in writes:
                     expected = written(write, cap, raw)
-                    for data in exporters:
+                    for data in others:
                         if written(write, cap, data) != expected:
                             self.fail(f"{name} differs: input {index}, dst {cap}, {type(data).__name__}")
+
+
+class _ShortReads:
+    """Returns at most `size` bytes per call, like a pipe, and records what it was asked for."""
+
+    def __init__(self, payload, size):
+        self.payload, self.size, self.asked = payload, size, []
+
+    def read(self, n):
+        self.asked.append(n)
+        take = min(n, self.size)
+        out, self.payload = self.payload[:take], self.payload[take:]
+        return out
+
+
+class TestReaders(unittest.TestCase):
+    ENTRY_POINTS = (
+        ("clamp_reader", lambda reader, limit: strfence.io.clamp_reader(reader, 64, limit).text),
+        ("read_utf8_stream", lambda reader, limit: strfence.io.read_utf8_stream(reader, limit)),
+        ("lossy", lambda reader, limit: strfence.io.read_utf8_stream(reader, limit, errors="replace")),
+    )
+
+    def test_ceiling_and_cap_hold_across_short_reads(self):
+        text = "日本語 abc é\U0001f980"
+        payload = text.encode("utf-8")
+        for size, limit in itertools.product((1, 2, 3, 5, len(payload)), range(len(payload) + 2)):
+            for name, read in self.ENTRY_POINTS:
+                reader = _ShortReads(payload, size)
+                with self.subTest(entry=name, size=size, limit=limit):
+                    if limit >= len(payload):
+                        self.assertEqual(read(reader, limit), text)
+                        continue
+                    with self.assertRaises(strfence.InputLimitExceededError):
+                        read(reader, limit)
+                    # The stream is given up one byte past the ceiling, which is all it was asked for.
+                    self.assertEqual(len(payload) - len(reader.payload), limit + 1)
+                    self.assertEqual(reader.asked[0], limit + 1)
+            with self.subTest(size=size, cap=limit):
+                result = strfence.io.clamp_reader(_ShortReads(payload, size), limit)
+                self.assertEqual(result.text, strfence.truncate(payload, limit).text)
+                self.assertEqual(result.original_len, len(payload))
+
+    def test_ceiling_is_checked_before_validation(self):
+        for name, read in self.ENTRY_POINTS[:2]:
+            with self.subTest(name):
+                with self.assertRaises(strfence.InputLimitExceededError):
+                    read(_ShortReads(b"a\xffb", 3), 2)  # one read holds the bad byte and the excess
+                with self.assertRaises(strfence.StrfenceUtf8Error):
+                    read(_ShortReads(b"a\xffb", 1), 2)  # the bad byte arrives within the ceiling
+
+    def test_reader_exceptions_propagate(self):
+        class Failing:
+            def __init__(self, *steps):
+                self.steps = [*steps, b""]
+
+            def read(self, n):
+                step = self.steps.pop(0)
+                if isinstance(step, Exception):
+                    raise step
+                return step
+
+        released = memoryview(b"abc")
+        released.release()
+        for name, read in self.ENTRY_POINTS:
+            with self.subTest(name):
+                with self.assertRaisesRegex(OSError, "^disk failure$"):
+                    read(Failing(OSError("disk failure")), 8)
+                with self.assertRaisesRegex(ValueError, "released memoryview"):
+                    read(Failing(released), 8)
+                with self.assertRaisesRegex(TypeError, r"^reader must have a read\(\) method$"):
+                    read(object(), 8)
+
+
+class TestGil(unittest.TestCase):
+    def test_every_scan_releases_the_gil(self):
+        # A waiting thread may ask for the GIL only after the switch interval. With a very long
+        # one it runs only if strfence gives the GIL up by itself. Every call here spends nearly
+        # all its time scanning, so the waiter gets in as soon as the system schedules it.
+        text = "é" * 1_000_000
+        raw = text.encode("utf-8")
+        dst = bytearray(len(raw))
+
+        class Reader:
+            def __init__(self):
+                self.chunks = [raw, b""]
+
+            def read(self, n):
+                return self.chunks.pop(0)
+
+        calls = {
+            "clamp_reader": lambda: strfence.io.clamp_reader(Reader(), 8),
+            "Utf8StreamValidator.push": lambda: strfence.Utf8StreamValidator().push(raw),
+        }
+        for data in (text, raw, bytearray(raw)):
+            for name, call in (
+                ("truncate_chars", lambda data=data: strfence.truncate_chars(data, len(text) - 1)),
+                ("utf16_len", lambda data=data: strfence.utf16.utf16_len(data)),
+                ("chunk", lambda data=data: strfence.chunk(data, 3)),
+                ("truncate", lambda data=data: strfence.truncate(data, 8)),
+                ("chunk_markdown", lambda data=data: strfence.markdown.chunk_markdown(data, 64)),
+                ("write_json_into", lambda data=data: strfence.json.write_json_into(dst, data)),
+                ("JsonWriter.write", lambda data=data: strfence.json.JsonWriter(len(raw)).write(data)),
+            ):
+                calls[f"{name}({type(data).__name__})"] = call
+        interval = sys.getswitchinterval()
+        for name, call in calls.items():
+            gate, ran = threading.Lock(), threading.Event()
+            gate.acquire()
+            waiter = threading.Thread(target=lambda: (gate.acquire(), ran.set()))
+            waiter.start()
+            sys.setswitchinterval(600)
+            try:
+                gate.release()
+                deadline = time.monotonic() + 30
+                while not ran.is_set() and time.monotonic() < deadline:
+                    call()
+                released = ran.is_set()
+            finally:
+                sys.setswitchinterval(interval)
+                waiter.join()
+            self.assertTrue(released, f"no other thread ran during {name}")
+
+    @unittest.skipUnless(sysconfig.get_config_var("Py_GIL_DISABLED"), "needs a free-threaded build")
+    def test_importing_strfence_leaves_the_gil_disabled(self):
+        self.assertFalse(sys._is_gil_enabled())
+
+
+def _attributes(obj):
+    return {n: getattr(obj, n) for n in dir(obj) if not n.startswith("_") and not callable(getattr(obj, n))}
+
+
+def _sample_results():
+    """Results of all 18 types for inputs that differ in one attribute here and another there."""
+    cstr, json, csv, url, xml = strfence.cstr, strfence.json, strfence.csv, strfence.url, strfence.xml
+
+    def into(write, *args):
+        return lambda text, cap: write(bytearray(cap), text, *args)
+
+    def finished(make, suffix):
+        def call(text, cap):
+            handle = make(cap, suffix=suffix)
+            if make is strfence.StreamClamper:
+                handle.push(text.encode("utf-8"))
+            else:
+                handle.write(text)
+            return handle.finish()
+
+        return call
+
+    calls = [
+        strfence.truncate, json.clamp_json, xml.clamp_xml, csv.clamp_csv, url.clamp_url, strfence.utf16.clamp_utf16,
+        cstr.clamp_until_nul_plan, cstr.clamp_nul_sanitized, strfence.markdown.clamp_markdown,
+        into(json.write_json_into), into(csv.write_csv_into), into(url.write_url_into), into(cstr.write_cstr_prefix),
+        into(cstr.write_nul_sanitized, True), into(cstr.write_nul_sanitized, False),
+        lambda text, cap: strfence.io.clamp_reader(io.BytesIO(text.encode("utf-8")), cap),
+    ]
+    for suffix in ("", "..", "..."):
+        calls.append(into(cstr.write_cstr_prefix_for_suffix, suffix))
+        for make in (json.JsonWriter, strfence.writer.BoundedWriter, cstr.CStrWriter, strfence.StreamClamper):
+            calls.append(finished(make, suffix))
+    results = collections.defaultdict(list)
+    texts = ("ab", "abcd", "xbcd", "ab,d", 'ab"d', "ab d", "ab\0d", "a\0\0d", "\0\0abcd", "\0abcde", "a.xyz", "é€\U0001f980")
+    for call, cap in itertools.product(calls, range(10)):
+        for text in texts:
+            result = call(text, cap)
+            results[type(result)].append((result, _attributes(result)))
+    for text, limit in itertools.product(("ab\nab\n", "xy\nab\n", "```\nab\ncd\nef\n```\n"), range(12, 18)):
+        for chunk in strfence.markdown.chunk_markdown(text, limit):
+            results[type(chunk)].append((chunk, _attributes(chunk)))
+    return results
+
+
+class TestResults(unittest.TestCase):
+    def test_equal_exactly_when_every_attribute_is(self):
+        results = _sample_results()
+        self.assertEqual(len(results), 18)
+        for kind, rows in results.items():
+            for (a, left), (b, right) in itertools.combinations(rows, 2):
+                if (a == b) != (left == right):  # one assertion per pair is slow
+                    self.fail(f"{kind.__name__}: {a!r} == {b!r} is {a == b}: {left} {right}")
+
+    def check_repr(self, obj, **unnamed):
+        """Every `name=value` in the repr is what that attribute holds."""
+        text = repr(obj)
+        name, _, pairs = text.rstrip(")").partition("(")
+        self.assertEqual(name, type(obj).__name__)
+        for key, _, value in (pair.partition("=") for pair in pairs.split(", ")):
+            self.assertEqual(value, repr(unnamed[key] if key in unnamed else getattr(obj, key)), text)
+
+    def test_repr_reports_the_attributes(self):
+        for rows in _sample_results().values():
+            for result, attributes in rows:
+                self.check_repr(result, retained_bytes=len(attributes.get("text", "").encode("utf-8")))
+        cstr = strfence.cstr
+        for writer in (
+            strfence.json.JsonWriter(11), strfence.url.UrlWriter(9), strfence.xml.XmlWriter(11),
+            strfence.writer.BoundedWriter(5), cstr.CStrWriter(9, True), cstr.CStrWriter(64, True), cstr.CStrWriter(9),
+        ):
+            self.check_repr(writer)
+            writer.write('a"\0bcdefgh')
+            self.check_repr(writer)
+            writer.finish()
+            self.check_repr(writer)
+
+    def test_repr_of_stream_handles_follows_their_state(self):
+        for data in ("abcdef", b"abcdef", bytearray(b"abcdef")):
+            for output, name in (("str", "ChunkIterator"), ("bytes", "BytesChunkIterator")):
+                chunks = strfence.chunk(data, 4, output=output)
+                next(chunks)
+                self.assertEqual(repr(chunks), name + "(remaining_bytes=2, limit=4)")
+        clamper = strfence.StreamClamper(5)
+        clamper.push(b"abc")
+        self.check_repr(clamper, state="open", buffered_bytes=3)
+        for make, unnamed in (
+            (strfence.Utf8StreamValidator, {}),
+            (lambda: strfence.StreamClamper(2), {"buffered_bytes": 2}),
+            (lambda: strfence.StreamChunker(4), {"buffer": "owned"}),
+        ):
+            handles = {state: make() for state in ("open", "finished", "failed", "cut")}
+            for handle in handles.values():
+                handle.push(b"abc")
+            handles["finished"].finish()
+            with self.assertRaises(strfence.StrfenceUtf8Error):
+                handles["failed"].push(b"\xff")
+            handles["cut"].push(b"\xe2")
+            with self.assertRaises(strfence.StrfenceUtf8Error):
+                handles["cut"].finish()
+            for state, handle in handles.items():
+                with self.subTest(type(handle).__name__, state=state):
+                    self.check_repr(handle, state="failed" if state == "cut" else state, **unnamed)
+
+
+class TestEndedStreams(unittest.TestCase):
+    def test_closed_writer_refuses_every_call(self):
+        for end in ("finish", "close"):
+            sink = io.BytesIO()
+            writer = strfence.ChunkWriter(sink, 4)
+            writer.write(b"abcdef")
+            getattr(writer, end)()
+            for call, args in ((writer.write, (b"x",)), (writer.flush, ()), (writer.finish, ())):
+                with self.subTest(end=end, call=call.__name__):
+                    with self.assertRaisesRegex(ValueError, r"^I/O operation on closed file\.$") as ctx:
+                        call(*args)
+                    self.assertIs(type(ctx.exception), ValueError)
+            self.assertEqual((sink.getvalue(), writer.total_bytes), (b"abcdef", 6))
+
+    def test_sink_error_outlives_close_and_leaves_nothing_to_recover(self):
+        class Full:
+            def __init__(self):
+                self.offered = []
+
+            def write(self, data):
+                self.offered.append(data)
+                raise OSError("disk full")
+
+        # The second input also ends in a malformed byte, so the chunker holds text that follows
+        # the chunk the sink refused: recovering only that would hide the loss.
+        for data in (b"abcdefghij", b"abcdefghij\xff"):
+            sink = Full()
+            writer = strfence.ChunkWriter(sink, 8)
+            for call, args in (
+                (writer.write, (data,)), (writer.close, ()), (writer.write, (b"x",)), (writer.flush, ()), (writer.finish, ()),
+            ):
+                with self.subTest(data=data, call=call.__name__), self.assertRaisesRegex(OSError, "^disk full$"):
+                    call(*args)
+            self.assertTrue(writer.closed)
+            self.assertIsNone(writer.recover())
+            self.assertEqual([(type(chunk), chunk) for chunk in sink.offered], [(bytes, b"abcdefgh")])
+
+    def test_bookkeeping_after_a_utf8_failure(self):
+        sink = io.BytesIO()
+        writer, chunker = strfence.ChunkWriter(sink, 8), strfence.StreamChunker(8)
+        for stream, feed in ((writer, writer.write), (chunker, chunker.push)):
+            for data in (b"abcdefghij\xff", b"x"):
+                with self.subTest(type(stream).__name__, data=data):
+                    with self.assertRaises(strfence.StrfenceUtf8Error):
+                        feed(data)
+                    self.assertEqual(stream.total_bytes, 10)  # the valid bytes before the failure
+                    self.assertIn("state='failed'", repr(stream))
+        self.assertEqual((sink.getvalue(), writer.recover(), writer.recover()), (b"abcdefgh", "ij", None))
+
+    def test_finish_is_final(self):
+        for make in (strfence.Utf8StreamValidator, lambda: strfence.StreamClamper(8), lambda: strfence.StreamChunker(8)):
+            for tail, state, error in ((b"", "finished", strfence.StreamFinishedError), (b"\xe2\x82", "failed", strfence.StrfenceUtf8Error)):
+                handle = make()
+                handle.push(b"ab" + tail)
+                with contextlib.suppress(strfence.StrfenceUtf8Error):
+                    handle.finish()
+                # Not even the byte that was missing is taken any more.
+                for call in (lambda: handle.push(b"\xac"), handle.finish):
+                    with self.subTest(type(handle).__name__, state=state):
+                        with self.assertRaises(error):
+                            call()
+                        self.assertEqual(handle.total_bytes, 2 + len(tail))
+                        self.assertIn(f"state='{state}'", repr(handle))
+
+    def test_empty_pushes_into_a_full_clamper(self):
+        for cap, text in ((0, ""), (2, "ab")):
+            clamper = strfence.StreamClamper(cap)
+            for data in (b"", b"ab", b"", b"c", b""):
+                clamper.push(data)
+            result = clamper.finish()
+            with self.subTest(cap=cap):
+                self.assertEqual((result.text, result.original_len, result.was_truncated), (text, 3, True))
+
+
+class TestLongStrings(unittest.TestCase):
+    """Only the start of a long non-ASCII `str` is encoded. The rest is measured and checked."""
+
+    # CPython stores their characters in one, two and four bytes each. They include the first and
+    # the last character of each UTF-8 length.
+    TEXTS = ("a\x7f\x80é" * 1000, "a\x7f\x80\u07ff\u0800\uffff" * 1000, "a\u07ff\uffff\U00010000\U0010ffff" * 1000)
+    CALLS = (lambda text: strfence.truncate(text, 256), lambda text: strfence.json.write_json_into(bytearray(256), text))
+
+    def test_the_whole_length_is_reported(self):
+        for text, cap in itertools.product(self.TEXTS, (0, 1, 7, 256, 3999, 4000)):
+            raw = text.encode("utf-8")
+            self.assertEqual(strfence.truncate(text, cap), strfence.truncate(raw, cap))
+        # More extra bytes than a 16-bit sum can hold.
+        self.assertEqual(strfence.truncate("\U0010ffff" * 30_000, 8).original_len, 120_000)
+
+    def test_the_string_does_not_grow(self):
+        for text in self.TEXTS:
+            text += "x"  # a new object, without the UTF-8 that other calls leave behind
+            size = sys.getsizeof(text)
+            for call in self.CALLS:
+                call(text)
+            self.assertEqual(sys.getsizeof(text), size)
+
+    def test_an_ascii_string_is_not_scanned(self):
+        def fastest(text):
+            times = []
+            for _ in range(200):
+                start = time.perf_counter()
+                strfence.truncate(text, 16)
+                times.append(time.perf_counter() - start)
+            return min(times)
+
+        # Scanning the longer one would take a thousand times as long.
+        self.assertLess(fastest("a" * 10_000_000), 50 * fastest("a" * 10_000))
+
+    def test_surrogates_are_found_anywhere(self):
+        for text, at in itertools.product(self.TEXTS, (0, 90, 255, 256, 264, 265, 300, 3999)):
+            broken = text[:at] + "\ud800" + text[at + 1 :]
+            with self.assertRaises(UnicodeEncodeError) as expected:
+                broken.encode("utf-8")
+            for call in self.CALLS:
+                with self.assertRaises(UnicodeEncodeError) as ctx:
+                    call(broken)
+                self.assertEqual((ctx.exception.start, ctx.exception.end), (at, expected.exception.end))
+
+    def test_a_subclass_cannot_misreport_its_length(self):
+        class Text(str):
+            def __len__(self):
+                return len(str.encode(self))
+
+            def isascii(self):
+                return True
+
+        for text in self.TEXTS:
+            for call in (*self.CALLS, strfence.utf16.utf16_len):
+                self.assertEqual(call(Text(text)), call(text))
+
+
+class TestEdges(unittest.TestCase):
+    def test_slice_refuses_a_short_buffer_of_any_type(self):
+        result = strfence.truncate(b"abcdef", 4)
+        for buf in (b"abc", bytearray(b"abc"), memoryview(b"abcdef")[:3]):
+            with self.subTest(type(buf).__name__):
+                with self.assertRaisesRegex(ValueError, "^buffer length 3 is smaller than slice end 4$"):
+                    result.slice(buf)
+        self.assertEqual(result.slice(bytearray(b"abcd")), b"abcd")
+
+    def test_surrogate_error_spans_what_cpython_reports(self):
+        text = "ab\ud800\udfffc"
+        with self.assertRaises(UnicodeEncodeError) as expected:
+            text.encode("utf-8")
+        with self.assertRaises(UnicodeEncodeError) as ctx:
+            strfence.truncate(text, 4)
+        self.assertEqual((ctx.exception.start, ctx.exception.end), (expected.exception.start, expected.exception.end))
+        self.assertEqual((ctx.exception.start, ctx.exception.end), (2, 4))
+
+    def test_empty_views_of_lent_scratch_are_ordinary(self):
+        loan = bytearray(8)
+        chunker = strfence.StreamChunker(8, buffer=loan)
+        self.assertEqual(chunker.push(b"hello"), [])
+        for at in (0, 3, 8):  # an empty view shares no byte with the scratch, wherever it points
+            empty = memoryview(loan)[at:at]
+            with self.subTest(at=at):
+                self.assertEqual(chunker.push(empty), [])
+                self.assertEqual(strfence.json.write_json_into(empty, "abc").written_bytes, 0)
+        self.assertEqual(chunker.finish(), ["hello"])
+
+    def test_capacities_no_allocator_can_serve(self):
+        writers = (
+            strfence.json.JsonWriter, strfence.url.UrlWriter, strfence.xml.XmlWriter, strfence.writer.BoundedWriter,
+            strfence.cstr.CStrWriter,
+        )
+        for make in (*writers, strfence.StreamChunker, lambda size: strfence.ChunkWriter(io.BytesIO(), size)):
+            with self.assertRaises(MemoryError):
+                make(sys.maxsize)
+        for make in writers:
+            with self.assertRaises(OverflowError):
+                make(sys.maxsize + 1)
+
+    def test_modified_scratch_writes_nothing_to_stderr(self):
+        # The core panics when lent scratch is no longer UTF-8. That becomes a `BufferError`; the
+        # panic message must not reach the program's stderr. Nor may the import warn on 3.14t.
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import strfence\n"
+            "loan = bytearray(8); chunker = strfence.StreamChunker(8, buffer=loan)\n"
+            "chunker.push(b'hello'); loan[0] = 0xFF\n"
+            "try: chunker.flush()\n"
+            "except BufferError: print('refused')\n"
+        )
+        package = str(Path(strfence.__file__).parents[1])
+        out = subprocess.run([sys.executable, "-B", "-c", code, package], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        self.assertEqual((out.returncode, out.stdout.split(), out.stderr), (0, [b"refused"], b""))
 
 
 if __name__ == "__main__":
