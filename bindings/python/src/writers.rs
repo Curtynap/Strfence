@@ -197,21 +197,21 @@ macro_rules! encoded_writer {
 
 encoded_writer!(
     JsonWriter,
-    BoundedJsonWriter<'static>,
+    BoundedJsonWriter<'static, 'static>,
     "strfence._strfence",
     "JSON writer",
     "Incremental RFC 8259 JSON-escaping bounded writer over an owned buffer."
 );
 encoded_writer!(
     UrlWriter,
-    BoundedUrlWriter<'static>,
+    BoundedUrlWriter<'static, 'static>,
     "strfence._strfence",
     "URL writer",
     "Incremental RFC 3986 percent-encoding bounded writer over an owned buffer."
 );
 encoded_writer!(
     XmlWriter,
-    BoundedXmlWriter<'static>,
+    BoundedXmlWriter<'static, 'static>,
     "strfence._strfence",
     "XML writer",
     "Incremental XML/HTML-escaping bounded writer over an owned buffer."

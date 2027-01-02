@@ -1424,17 +1424,17 @@ pub struct StrfenceBoundedCStrResult {
 
 /// In-place bounded JSON-escaping writer (`core::fmt::Write`) over a caller buffer.
 pub struct StrfenceJsonWriter {
-    inner: BoundedJsonWriter<'static>,
+    inner: BoundedJsonWriter<'static, 'static>,
 }
 
 /// In-place bounded RFC 3986 percent-encoding writer over a caller buffer.
 pub struct StrfenceUrlWriter {
-    inner: BoundedUrlWriter<'static>,
+    inner: BoundedUrlWriter<'static, 'static>,
 }
 
 /// In-place bounded XML/HTML-escaping writer over a caller buffer.
 pub struct StrfenceXmlWriter {
-    inner: BoundedXmlWriter<'static>,
+    inner: BoundedXmlWriter<'static, 'static>,
 }
 
 /// In-place bounded NUL-terminated C-FFI writer over a caller buffer, with an optional
@@ -1688,7 +1688,7 @@ struct ClamperInner {
     /// `true` when `raw_slice` was allocated by the library and must be freed on drop;
     /// `false` when the caller supplied the prefix buffer (in-place constructors).
     owns_buffer: bool,
-    clamper: Option<StreamClamper<'static>>,
+    clamper: Option<StreamClamper<'static, 'static>>,
     max_bytes: usize,
     total_bytes: u64,
     finished: Option<Result<StrfenceStreamClampResult, StreamUtf8Error>>,
@@ -1696,7 +1696,7 @@ struct ClamperInner {
 
 impl Drop for ClamperInner {
     fn drop(&mut self) {
-        // Drop `StreamClamper<'static>` before touching `raw_slice`.
+        // Drop `StreamClamper<'static, 'static>` before touching `raw_slice`.
         self.clamper = None;
         if self.owns_buffer && !self.raw_slice.is_null() {
             // SAFETY: `raw_slice` came from `Box::into_raw` and is no longer borrowed.
@@ -4104,7 +4104,7 @@ macro_rules! encoded_writer {
 }
 
 encoded_writer!(
-    StrfenceJsonWriter, BoundedJsonWriter<'static>,
+    StrfenceJsonWriter, BoundedJsonWriter<'static, 'static>,
     sizeof: strfence_json_writer_sizeof, alignof: strfence_json_writer_alignof, init: strfence_json_writer_init,
     capacity: strfence_json_writer_capacity, written: strfence_json_writer_written_bytes,
     retained: strfence_json_writer_retained_raw_bytes, original: strfence_json_writer_original_len,
@@ -4112,7 +4112,7 @@ encoded_writer!(
     "RFC 8259 JSON-escaping writer"
 );
 encoded_writer!(
-    StrfenceUrlWriter, BoundedUrlWriter<'static>,
+    StrfenceUrlWriter, BoundedUrlWriter<'static, 'static>,
     sizeof: strfence_url_writer_sizeof, alignof: strfence_url_writer_alignof, init: strfence_url_writer_init,
     capacity: strfence_url_writer_capacity, written: strfence_url_writer_written_bytes,
     retained: strfence_url_writer_retained_raw_bytes, original: strfence_url_writer_original_len,
@@ -4120,7 +4120,7 @@ encoded_writer!(
     "RFC 3986 percent-encoding writer"
 );
 encoded_writer!(
-    StrfenceXmlWriter, BoundedXmlWriter<'static>,
+    StrfenceXmlWriter, BoundedXmlWriter<'static, 'static>,
     sizeof: strfence_xml_writer_sizeof, alignof: strfence_xml_writer_alignof, init: strfence_xml_writer_init,
     capacity: strfence_xml_writer_capacity, written: strfence_xml_writer_written_bytes,
     retained: strfence_xml_writer_retained_raw_bytes, original: strfence_xml_writer_original_len,

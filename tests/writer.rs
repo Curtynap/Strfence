@@ -402,6 +402,8 @@ fn exhaustive_equivalence_with_clamp_str_for_suffix_across_chunk_splits() {
                     for &chunk in chunks {
                         writer.write_str(chunk).unwrap();
                     }
+                    // Before `finish` the writer holds the retained prefix alone.
+                    assert_eq!(writer.raw_prefix_len(), oracle.text().len());
                     let res = writer.finish();
 
                     assert_eq!(
@@ -412,6 +414,7 @@ fn exhaustive_equivalence_with_clamp_str_for_suffix_across_chunk_splits() {
                     assert_eq!(res.written_bytes(), expected_text.len());
                     assert!(res.written_bytes() <= cap);
                     assert_eq!(res.retained_prefix_bytes(), oracle.text().len());
+                    assert_eq!(res.raw_prefix_len(), oracle.text().len());
                     assert_eq!(res.original_len(), sample.len());
                     assert_eq!(res.was_truncated(), oracle.was_truncated());
                     assert_eq!(res.dropped_bytes(), oracle.dropped_bytes());

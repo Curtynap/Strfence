@@ -1,5 +1,9 @@
-use strfence::clamp_utf8;
-use strfence::stream::{StreamClamper, StreamUtf8Error, Utf8StreamValidator};
+use strfence::stream::{
+    StreamClampResult, StreamClamper, StreamUtf8Error, Utf8StreamValidator, clamp_prefix_end,
+};
+use strfence::{clamp_str_for_suffix, clamp_utf8};
+
+const CONST_PREFIX_END: usize = clamp_prefix_end(b"caf\xc3", 4, Some(0xa9));
 
 #[test]
 fn counters_follow_accepted_reads_while_error_offsets_follow_the_input() {
@@ -127,6 +131,9 @@ fn assert_stream_matches_std(input: &[u8], chunks: &[&[u8]], caps: &[usize]) {
                 assert_eq!(actual.original_len(), expected.original_len() as u64);
                 assert_eq!(actual.was_truncated(), expected.was_truncated());
                 assert_eq!(actual.dropped_bytes(), expected.dropped_bytes() as u64);
+                assert_eq!(actual.retained_prefix_bytes(), expected.text().len());
+                assert_eq!(actual.raw_prefix_len(), expected.text().len());
+                assert!(!actual.suffix_applied());
                 assert_eq!(actual.as_ref() as &str, actual.text());
                 assert_eq!(actual.as_ref() as &[u8], actual.text().as_bytes());
                 assert_eq!(format!("{actual}"), actual.text());
@@ -399,6 +406,199 @@ fn deterministic_fuzz_random_chunk_splits_match_std() {
     }
 }
 
+/// Streams `chunks` into a clamper with `suffix` and checks the result against
+/// `clamp_str_for_suffix` on the whole input.
+fn assert_suffix_stream_matches_planner(sample: &str, chunks: &[&[u8]], cap: usize, suffix: &str) {
+    let ctx = format!("sample={sample:?} cap={cap} suffix={suffix:?} chunks={chunks:?}");
+    let plan = clamp_str_for_suffix(sample, cap, suffix.len());
+    let applied = plan.was_truncated() && !suffix.is_empty() && suffix.len() <= cap;
+    let expected = format!("{}{}", plan.text(), if applied { suffix } else { "" });
+
+    let mut storage = vec![0xAA_u8; cap];
+    let mut clamper = StreamClamper::with_suffix(&mut storage, suffix);
+    assert_eq!(clamper.max_bytes(), cap, "{ctx}");
+    for &chunk in chunks {
+        clamper.push(chunk).unwrap();
+    }
+    let result = clamper.finish().unwrap();
+    assert_eq!(result.text(), expected, "{ctx}");
+    assert_eq!(result.retained_prefix_bytes(), plan.text().len(), "{ctx}");
+    assert_eq!(result.raw_prefix_len(), plan.text().len(), "{ctx}");
+    assert_eq!(result.original_len(), sample.len() as u64, "{ctx}");
+    assert_eq!(result.was_truncated(), plan.was_truncated(), "{ctx}");
+    assert_eq!(result.dropped_bytes(), plan.dropped_bytes() as u64, "{ctx}");
+    assert_eq!(result.suffix_applied(), applied, "{ctx}");
+    assert_eq!(result.as_ref() as &str, result.text(), "{ctx}");
+
+    if suffix.is_empty() {
+        let mut new_storage = vec![0xAA_u8; cap];
+        let mut clamper = StreamClamper::new(&mut new_storage);
+        for &chunk in chunks {
+            clamper.push(chunk).unwrap();
+        }
+        assert_eq!(result, clamper.finish().unwrap(), "{ctx}");
+        assert_eq!(storage, new_storage, "{ctx}");
+    }
+}
+
+#[test]
+fn suffix_clamper_matches_clamp_str_for_suffix_across_every_split_and_cap() {
+    for sample in [
+        "",
+        "a",
+        "hello",
+        "caf\u{e9}",
+        "a\u{e9}\u{20ac}\u{1f980}z",
+        "\u{1f980}\u{1f980}",
+        "\u{65e5}\u{672c}\u{8a9e} text",
+        "ab\0\u{e9}\ncd",
+    ] {
+        let bytes = sample.as_bytes();
+        let single_bytes: Vec<&[u8]> = bytes.chunks(1).collect();
+        for suffix in ["", ".", "...", "\u{2026}", ".........."] {
+            for cap in 0..=bytes.len() + 2 {
+                assert_suffix_stream_matches_planner(sample, &[bytes], cap, suffix);
+                assert_suffix_stream_matches_planner(sample, &single_bytes, cap, suffix);
+                // Byte splits, so scalars and the back-off point fall in different pushes.
+                for first in 0..=bytes.len() {
+                    for second in first..=bytes.len() {
+                        let chunks = [&bytes[..first], &bytes[first..second], &bytes[second..]];
+                        assert_suffix_stream_matches_planner(sample, &chunks, cap, suffix);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn inspect_stream_result_const(
+    r: &StreamClampResult<'_>,
+) -> (usize, usize, u64, u64, bool, bool) {
+    (
+        r.retained_prefix_bytes(),
+        r.raw_prefix_len(),
+        r.original_len(),
+        r.dropped_bytes(),
+        r.was_truncated(),
+        r.suffix_applied(),
+    )
+}
+
+#[test]
+fn suffix_clamper_reserves_room_only_when_the_stream_overflows() {
+    // Eight bytes fit eight, although eight minus the suffix would not hold them.
+    let mut buf = [0_u8; 8];
+    let mut clamper = StreamClamper::with_suffix(&mut buf, "...");
+    clamper.push(b"abcdefgh").unwrap();
+    let result = clamper.finish().unwrap();
+    assert_eq!(result.text(), "abcdefgh");
+    assert_eq!(
+        inspect_stream_result_const(&result),
+        (8, 8, 8, 0, false, false)
+    );
+
+    // A ninth byte overflows; "é" straddles the back-off point and is left out whole.
+    let mut buf = [0_u8; 8];
+    let result = {
+        let suffix = String::from("...");
+        let mut clamper = StreamClamper::with_suffix(&mut buf, &suffix);
+        clamper.push("abcd\u{e9}gh".as_bytes()).unwrap();
+        clamper.push(b"i").unwrap();
+        clamper.finish().unwrap()
+    };
+    // `suffix` has already been dropped, while `result` borrows only `buf`.
+    assert_eq!(result.text(), "abcd...");
+    assert_eq!(
+        inspect_stream_result_const(&result),
+        (4, 4, 9, 5, true, true)
+    );
+
+    // A suffix longer than the buffer is left out together with the prefix.
+    let mut buf = [0_u8; 2];
+    let mut clamper = StreamClamper::with_suffix(&mut buf, "...");
+    clamper.push(b"abcd").unwrap();
+    let result = clamper.finish().unwrap();
+    assert_eq!(result.text(), "");
+    assert_eq!(
+        inspect_stream_result_const(&result),
+        (0, 0, 4, 4, true, false)
+    );
+}
+
+#[test]
+fn suffix_clamper_rejects_malformed_streams_and_redacts_the_suffix() {
+    let mut buf = [0_u8; 4];
+    let mut clamper = StreamClamper::with_suffix(&mut buf, "SECRET");
+    clamper.push(b"opaque-payload").unwrap();
+    let rendered = format!("{clamper:?} {clamper:#?}");
+    assert!(rendered.contains("suffix_len: 6"));
+    let error = clamper.push(b"\xff").unwrap_err();
+    assert_eq!(error.valid_up_to(), 14);
+    assert_eq!(clamper.finish(), Err(error));
+
+    let mut buf = [0_u8; 8];
+    let mut clamper = StreamClamper::with_suffix(&mut buf, "SECRET");
+    clamper.push(b"opaque-payload").unwrap();
+    let result = clamper.finish().unwrap();
+    assert_eq!(result.text(), "opSECRET");
+    let rendered = format!("{rendered} {result:?} {result:#?}");
+    assert!(rendered.contains("suffix_applied: true"));
+    assert!(rendered.contains("retained_bytes: 2"));
+    assert!(!rendered.contains("SECRET"), "leaked in: {rendered}");
+    assert!(!rendered.contains("opaque"), "leaked in: {rendered}");
+}
+
+#[test]
+fn clamp_prefix_end_finds_the_last_whole_scalar_of_a_capture() {
+    assert_eq!(CONST_PREFIX_END, 3);
+
+    let sample = "a\u{e9}\u{20ac}\u{1f980}z\u{1f980}";
+    let bytes = sample.as_bytes();
+    for filled in 0..=bytes.len() {
+        let expected = clamp_utf8(bytes, filled).unwrap().text().len();
+        let dropped = bytes.get(filled).copied();
+        assert_eq!(
+            clamp_prefix_end(bytes, filled, dropped),
+            expected,
+            "filled={filled}"
+        );
+        // Only the captured bytes matter, whether or not the buffer goes on.
+        assert_eq!(
+            clamp_prefix_end(&bytes[..filled], filled, dropped),
+            expected
+        );
+    }
+    assert_eq!(clamp_prefix_end(b"caf\xc3", 4, None), 4);
+    assert_eq!(clamp_prefix_end(b"", 0, Some(0x80)), 0);
+}
+
+#[test]
+fn clamp_prefix_end_is_total_on_malformed_and_out_of_range_input() {
+    for buf in [
+        &b""[..],
+        b"\x80",
+        b"\x80\x80\x80\x80\x80\x80",
+        b"a\x80\x80\x80\x80\x80",
+        b"\xff\xfe",
+        b"caf\xc3",
+    ] {
+        for filled in (0..=buf.len() + 2).chain([usize::MAX]) {
+            for dropped in [
+                None,
+                Some(0),
+                Some(b'a'),
+                Some(0x80),
+                Some(0xbf),
+                Some(0xff),
+            ] {
+                let end = clamp_prefix_end(buf, filled, dropped);
+                assert!(end <= filled.min(buf.len()), "buf={buf:?} filled={filled}");
+                assert_eq!(end, clamp_prefix_end(buf, filled.min(buf.len()), dropped));
+            }
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 mod std_reader_tests {
     use std::error::Error as _;
@@ -409,6 +609,7 @@ mod std_reader_tests {
     #[test]
     fn debug_hides_owned_text_and_reader_messages() {
         let result = clamp_reader("example".as_bytes(), 16, None).unwrap();
+        assert_eq!(result.raw_prefix_len(), result.text().len());
         let err = StreamReadError::Io(io::Error::other("example"));
         assert!(!format!("{result:?} {result:#?} {err:?} {err:#?}").contains("example"));
         assert_eq!(result.to_string(), "example");

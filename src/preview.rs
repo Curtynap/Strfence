@@ -10,10 +10,11 @@
 //!
 //! - **Line-boundary previews:** [`clamp_str_lines`],
 //!   [`clamp_str_lines_for_suffix`], [`clamp_utf8_lines`],
-//!   [`clamp_utf8_lines_for_suffix`], [`clamp_str_max_lines`], and
-//!   [`clamp_utf8_max_lines`] recognize both LF (`\n`) and CRLF (`\r\n`)
-//!   endings without ever leaving an orphan `\r` when a byte budget lands
-//!   between `\r` and `\n`.
+//!   [`clamp_utf8_lines_for_suffix`], [`clamp_str_max_lines`],
+//!   [`clamp_str_max_lines_for_suffix`], [`clamp_utf8_max_lines`], and
+//!   [`clamp_utf8_max_lines_for_suffix`] recognize both LF (`\n`) and CRLF
+//!   (`\r\n`) endings without ever leaving an orphan `\r` when a byte budget
+//!   lands between `\r` and `\n`.
 //! - **Word-boundary previews:** [`clamp_str_words`],
 //!   [`clamp_str_words_for_suffix`], [`clamp_utf8_words`], and
 //!   [`clamp_utf8_words_for_suffix`] break cleanly on Unicode whitespace
@@ -23,6 +24,24 @@
 //! All `clamp_utf8_*` functions validate the entire input slice via
 //! [`crate::clamp_utf8`], matching [`core::str::from_utf8`] errors even beyond
 //! the byte cap.
+//!
+//! # Line separators
+//!
+//! The line family ends a line only at LF or CRLF, exactly like
+//! [`str::lines`]. `U+2028`, `U+2029`, NEL (`U+0085`), and a bare `\r` are
+//! ordinary characters to it: they stay inside a kept line and do not count
+//! towards `max_lines`, although some terminals, editors, and JavaScript
+//! parsers break or overwrite the line there. Before untrusted text goes to a
+//! single-line log, check the preview with [`crate::hygiene`]:
+//! [`contains_line_separator_control`](crate::hygiene::contains_line_separator_control)
+//! finds `U+2028` and `U+2029`, [`contains_bare_cr`](crate::hygiene::contains_bare_cr)
+//! a bare `\r`, and
+//! [`contains_unsafe_display_control`](crate::hygiene::contains_unsafe_display_control)
+//! NEL among other terminal controls.
+//!
+//! The word family does break on all four, because they are Unicode whitespace.
+//!
+//! # Examples
 //!
 //! ```
 //! use strfence::preview::{clamp_str_lines, clamp_str_words};
@@ -72,6 +91,18 @@ fn finish_line_clamp(bytes: &[u8], limit: usize, last_nl: Option<usize>) -> usiz
     line_end_or_limit(bytes, limit, last_nl)
 }
 
+/// Returns the byte cap that validates a line-capped input while keeping every
+/// byte its clamp can look at: one scalar past `max_bytes` decides both whether
+/// the input is longer and whether a line terminator follows the cut.
+#[inline]
+const fn max_lines_raw_cap(max_lines: usize, max_bytes: usize) -> usize {
+    if max_lines == 0 || max_bytes == 0 {
+        0
+    } else {
+        max_bytes.saturating_add(4)
+    }
+}
+
 /// Borrows the longest whole-line UTF-8 prefix of `input` fitting within
 /// `max_bytes`.
 ///
@@ -91,6 +122,9 @@ fn finish_line_clamp(bytes: &[u8], limit: usize, last_nl: Option<usize>) -> usiz
 ///   non-empty prefix, returns it; otherwise (when the first line alone exceeds
 ///   `max_bytes`, or when the only newline within the cap is a leading empty
 ///   line) falls back cleanly to [`floor_char_boundary`].
+///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
 ///
 /// # Examples
 ///
@@ -166,6 +200,9 @@ pub fn clamp_str_lines(input: &str, max_bytes: usize) -> ClampResult<'_> {
 /// If `suffix_bytes > max_bytes` and truncation occurs, returns an empty slice
 /// (`""`) without panicking.
 ///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
+///
 /// # Examples
 ///
 /// ```
@@ -206,6 +243,9 @@ pub fn clamp_str_lines_for_suffix(
 /// Produces the exact same result as [`clamp_str_lines`] after validating the
 /// full byte slice via [`crate::clamp_utf8`].
 ///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
+///
 /// # Errors
 ///
 /// Returns the exact [`core::str::Utf8Error`] for the entire `input` slice,
@@ -244,6 +284,9 @@ pub fn clamp_utf8_lines(input: &[u8], max_bytes: usize) -> Result<ClampResult<'_
 /// Validates `input` as full-slice strict UTF-8 and borrows a line-boundary
 /// prefix fitting within `max_bytes`, reserving `suffix_bytes` only when
 /// truncation occurs.
+///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
 ///
 /// # Errors
 ///
@@ -292,6 +335,9 @@ pub fn clamp_utf8_lines_for_suffix(
 /// - When `max_bytes` is exceeded before `max_lines` lines complete, applies
 ///   the same whole-line boundary and scalar fallback rules as
 ///   [`clamp_str_lines`].
+///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
 ///
 /// # Examples
 ///
@@ -369,6 +415,9 @@ pub fn clamp_str_max_lines(input: &str, max_lines: usize, max_bytes: usize) -> C
 /// Produces the exact same result as [`clamp_str_max_lines`] after validating
 /// the entire byte slice via [`crate::clamp_utf8`].
 ///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
+///
 /// # Errors
 ///
 /// Returns the exact [`core::str::Utf8Error`] for the entire `input` slice,
@@ -393,13 +442,111 @@ pub fn clamp_utf8_max_lines(
     max_lines: usize,
     max_bytes: usize,
 ) -> Result<ClampResult<'_>, Utf8Error> {
-    let raw_cap = if max_lines == 0 || max_bytes == 0 {
-        0
-    } else {
-        max_bytes.saturating_add(4)
-    };
-    let validated = clamp_utf8(input, raw_cap)?;
+    let validated = clamp_utf8(input, max_lines_raw_cap(max_lines, max_bytes))?;
     let res = clamp_str_max_lines(validated.text(), max_lines, max_bytes);
+    Ok(ClampResult {
+        text: res.text(),
+        original_len: input.len(),
+    })
+}
+
+/// Borrows a UTF-8 prefix of `input` bounded by both line count (`<= max_lines`)
+/// and byte count (`<= max_bytes`), reserving `suffix_bytes` only when
+/// truncation is required.
+///
+/// Whether `input` fits is decided by the line cap as well as the byte cap:
+///
+/// - When `input` is empty, or has at most `max_lines` lines and at most
+///   `max_bytes` bytes, returns all of `input` verbatim with
+///   [`ClampResult::was_truncated`] equal to `false` so the caller omits the
+///   suffix.
+/// - Otherwise delegates to [`clamp_str_max_lines`] with the same `max_lines`
+///   and budget `max_bytes.saturating_sub(suffix_bytes)`, so
+///   `text().len() + suffix_bytes <= max_bytes` whenever
+///   `suffix_bytes <= max_bytes`. This includes input that fits the byte cap but
+///   has too many lines.
+///
+/// If `suffix_bytes > max_bytes` and truncation occurs, returns an empty slice
+/// (`""`) without panicking. The suffix is not counted against `max_lines`: a
+/// suffix such as `"\n..."` adds a line of its own.
+///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
+///
+/// # Examples
+///
+/// ```
+/// use strfence::preview::clamp_str_max_lines_for_suffix;
+///
+/// let suffix = "...";
+/// // Two lines and 7 bytes both fit: keep input verbatim and omit "...".
+/// let fit = clamp_str_max_lines_for_suffix("one\ntwo", 2, 7, suffix.len());
+/// assert_eq!(fit.text(), "one\ntwo");
+/// assert!(!fit.was_truncated());
+///
+/// // The third line exceeds the line cap although all 13 bytes fit the byte cap.
+/// let by_lines = clamp_str_max_lines_for_suffix("one\ntwo\nthree", 2, 13, suffix.len());
+/// assert_eq!(by_lines.text(), "one\ntwo");
+/// assert!(by_lines.was_truncated());
+///
+/// // Reserving 3 of 8 bytes leaves 5, which only the first line fits whole.
+/// let by_bytes = clamp_str_max_lines_for_suffix("one\ntwo\nthree", 2, 8, suffix.len());
+/// assert_eq!(by_bytes.text(), "one");
+/// assert!(by_bytes.text().len() + suffix.len() <= 8);
+/// ```
+#[must_use]
+#[inline]
+pub fn clamp_str_max_lines_for_suffix(
+    input: &str,
+    max_lines: usize,
+    max_bytes: usize,
+    suffix_bytes: usize,
+) -> ClampResult<'_> {
+    let plain = clamp_str_max_lines(input, max_lines, max_bytes);
+    if plain.was_truncated() {
+        clamp_str_max_lines(input, max_lines, max_bytes.saturating_sub(suffix_bytes))
+    } else {
+        plain
+    }
+}
+
+/// Validates `input` as full-slice strict UTF-8 and borrows a prefix bounded by
+/// both line count (`<= max_lines`) and byte count (`<= max_bytes`), reserving
+/// `suffix_bytes` only when truncation occurs.
+///
+/// Produces the exact same result as [`clamp_str_max_lines_for_suffix`] after
+/// validating the entire byte slice once via [`crate::clamp_utf8`].
+///
+/// Only LF and CRLF end a line: other separators such as `U+2028` are kept
+/// verbatim (see [`crate::preview`](self#line-separators)).
+///
+/// # Errors
+///
+/// Returns the exact [`core::str::Utf8Error`] for the entire `input` slice,
+/// matching [`core::str::from_utf8`], even when malformed bytes appear beyond
+/// `max_lines` or `max_bytes`, or when either limit is zero.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::preview::clamp_utf8_max_lines_for_suffix;
+///
+/// let cut = clamp_utf8_max_lines_for_suffix(b"one\ntwo\nthree", 2, 64, 3).unwrap();
+/// assert_eq!(cut.text(), "one\ntwo");
+/// assert_eq!(cut.original_len(), 13);
+/// assert!(cut.was_truncated());
+///
+/// let err = clamp_utf8_max_lines_for_suffix(b"one\ntwo\xff", 1, 2, 3).unwrap_err();
+/// assert_eq!(err.valid_up_to(), 7);
+/// ```
+pub fn clamp_utf8_max_lines_for_suffix(
+    input: &[u8],
+    max_lines: usize,
+    max_bytes: usize,
+    suffix_bytes: usize,
+) -> Result<ClampResult<'_>, Utf8Error> {
+    let validated = clamp_utf8(input, max_lines_raw_cap(max_lines, max_bytes))?;
+    let res = clamp_str_max_lines_for_suffix(validated.text(), max_lines, max_bytes, suffix_bytes);
     Ok(ClampResult {
         text: res.text(),
         original_len: input.len(),

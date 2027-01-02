@@ -85,6 +85,13 @@ impl CStrWriteResult {
         self.retained_prefix_bytes
     }
 
+    /// Returns the same count as [`Self::retained_prefix_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
+        self.retained_prefix_bytes
+    }
+
     /// Returns the original input length in bytes.
     #[must_use]
     pub const fn original_len(&self) -> usize {
@@ -126,6 +133,10 @@ impl CStrWriteResult {
 
 /// Plan describing the longest UTF-8 prefix whose `\0`-to-U+FFFD sanitized output
 /// fits within a byte budget.
+///
+/// `AsRef<str>`, `AsRef<[u8]>`, and [`core::fmt::Display`] view [`Self::text`]
+/// (the raw, **unsanitized** prefix, embedded `\0` included); use
+/// [`write_nul_sanitized`] or [`write_nul_sanitized_fmt`] to emit sanitized output.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NulSanitizedPlan<'a> {
     raw_prefix: &'a str,
@@ -181,6 +192,27 @@ impl<'a> NulSanitizedPlan<'a> {
     #[must_use]
     pub const fn dropped_bytes(&self) -> usize {
         self.original_len - self.raw_prefix.len()
+    }
+}
+
+impl AsRef<str> for NulSanitizedPlan<'_> {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.raw_prefix
+    }
+}
+
+impl AsRef<[u8]> for NulSanitizedPlan<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.raw_prefix.as_bytes()
+    }
+}
+
+impl fmt::Display for NulSanitizedPlan<'_> {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.raw_prefix)
     }
 }
 
