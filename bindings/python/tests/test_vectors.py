@@ -24,6 +24,7 @@ import strfence.csv
 import strfence.cstr
 import strfence.hygiene
 import strfence.json
+import strfence.markdown
 import strfence.preview
 import strfence.url
 import strfence.utf16
@@ -40,6 +41,7 @@ STATUS = {
     strfence.CharacterTooWideError: "CHARACTER_TOO_WIDE",
     strfence.BufferTooSmallError: "BUFFER_TOO_SMALL",
     strfence.StreamFinishedError: "STREAM_FINISHED",
+    strfence.LimitTooSmallError: "LIMIT_TOO_SMALL",
 }
 
 # The byte every destination is prefilled with, so a zero can only be a terminator.
@@ -92,10 +94,13 @@ def parse(text):
         for item in expected.split(";") if expected not in ("", "-") else []:
             key, _, value = item.partition("=")
             assert key not in fields, "listed twice: %s" % item
-            if key in ("text", "char"):
+            items = [] if value == "-" else value.split("|")
+            if key in ("text", "body", "char"):
                 fields[key] = unhex(value)
-            elif key == "chunks":
-                fields[key] = [] if value == "-" else [unhex(chunk) for chunk in value.split("|")]
+            elif key in ("chunks", "bodies"):
+                fields[key] = [unhex(item) for item in items]
+            elif key in ("reopens", "closes"):
+                fields[key] = [{"true": True, "false": False}[item] for item in items]
             elif value in ("true", "false"):
                 fields[key] = value == "true"
             else:
@@ -158,7 +163,7 @@ def failure(exc):
     if status == "INVALID_UTF8":
         incomplete = "true" if exc.error_len is None else "false"
         return status, "%d,%d,%s" % (exc.valid_up_to, exc.error_len or 0, incomplete)
-    if status == "CHARACTER_TOO_WIDE":
+    if status in ("CHARACTER_TOO_WIDE", "LIMIT_TOO_SMALL"):
         return status, "%d,%d,%d" % (exc.offset, exc.required, exc.limit)
     if status == "BUFFER_TOO_SMALL":
         return status, "%d" % exc.provided
@@ -198,6 +203,10 @@ RESULT_CALLS = {
     "clamp_utf8_until_nul_for_suffix": lambda d, p: strfence.cstr.clamp_until_nul_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
     "clamp_utf8_nul_sanitized": lambda d, p: strfence.cstr.clamp_nul_sanitized(d, p("max_bytes")),
     "clamp_utf8_nul_sanitized_for_suffix": lambda d, p: strfence.cstr.clamp_nul_sanitized_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
+    "clamp_str_markdown": lambda d, p: strfence.markdown.clamp_markdown(d, p("max_bytes")),
+    "clamp_str_markdown_for_suffix": lambda d, p: strfence.markdown.clamp_markdown_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
+    "clamp_utf8_markdown": lambda d, p: strfence.markdown.clamp_markdown(d, p("max_bytes")),
+    "clamp_utf8_markdown_for_suffix": lambda d, p: strfence.markdown.clamp_markdown_for_suffix(d, p("max_bytes"), p("suffix_bytes")),
 }
 
 # Single-call ops that return a plain value: op -> (callable, field).
@@ -211,6 +220,8 @@ VALUE_CALLS = {
     "percent_encoded_len": (lambda d, p: strfence.url.percent_encoded_len(d), "encoded_len"),
     "needs_csv_quoting": (lambda d, p: strfence.csv.needs_csv_quoting(d), "needs_quoting"),
 }
+
+MARKDOWN_CHUNKS = ("chunk_str_markdown", "chunk_utf8_markdown")
 
 # Writers into a caller buffer: op -> callable(dst, data, params).
 INTO_CALLS = {
@@ -306,12 +317,17 @@ class TestSharedVectors(unittest.TestCase):
     REFUSED = "truncate_utf8\tff\tmax_bytes=1\t-\t-\tINVALID_UTF8\t0,1,false"
     SCRIPT = "Utf8StreamValidator\t61\t-\tpush:61,finish\t[ok]>[ok];total_bytes=1\tOK\t-"
 
+    CHUNKS = (
+        "chunk_utf8_markdown\t6162\tmax_bytes=1\t-\t"
+        "chunks=61|62;bodies=61|62;reopens=false|false;closes=false|false\tOK\t-"
+    )
+
     def check_line(self, line):
         (record,) = parse("# records: 1\n%s\n" % line)
         self.check_record(record)
 
     def test_a_record_this_consumer_cannot_check_fails(self):
-        for intact in (self.CLAMP, self.REFUSED, self.SCRIPT):
+        for intact in (self.CLAMP, self.REFUSED, self.SCRIPT, self.CHUNKS):
             self.check_line(intact)
         for intact, old, new, complaint in [
             (self.CLAMP, "truncate_utf8", "truncate", "no Python mapping for op truncate"),
@@ -328,6 +344,7 @@ class TestSharedVectors(unittest.TestCase):
             (self.SCRIPT, "=1\t", "=1;padding=1\t", "padding"),
             (self.SCRIPT, "[ok]>", "[err]>", "'err'"),
             (self.SCRIPT, "OK\t-", "STREAM_FINISHED\t-", "STREAM_FINISHED"),
+            (self.CHUNKS, "closes=false", "closes=true", "closes"),
         ]:
             doctored = intact.replace(old, new)
             self.assertNotEqual(doctored, intact)
@@ -401,6 +418,8 @@ class TestSharedVectors(unittest.TestCase):
         if op in VALUE_CALLS:
             call, field = VALUE_CALLS[op]
             return {field: call(data, params.size)}
+        if op in MARKDOWN_CHUNKS:
+            return self.markdown_chunks(record, strfence.markdown.chunk_markdown(data, params.size("max_bytes")))
         if op in INTO_CALLS:
             dst = bytearray([FILL]) * params.size("dst_len")
             result = INTO_CALLS[op](dst, data, params)
@@ -423,6 +442,31 @@ class TestSharedVectors(unittest.TestCase):
         if op in PREDICATE_CALLS:
             return {"result": PREDICATE_CALLS[op](data)}
         self.fail("no Python mapping for op %s" % op)
+
+    def markdown_chunks(self, record, chunks):
+        """The four lists of the chunks, whose remaining attributes follow from them."""
+        fields, start = {"chunks": [], "bodies": [], "reopens": [], "closes": []}, 0
+        for chunk in chunks:
+            text, body = chunk.text.encode("utf-8"), chunk.body.encode("utf-8")
+            fields["chunks"].append(text)
+            fields["bodies"].append(body)
+            fields["reopens"].append(chunk.reopens_fence)
+            fields["closes"].append(chunk.closes_fence)
+            self.assertEqual(
+                attributes(chunk),
+                {
+                    "text": chunk.text,
+                    "body": chunk.body,
+                    "start": start,
+                    "end": start + len(body),
+                    "rendered_len": len(text),
+                    "reopens_fence": chunk.reopens_fence,
+                    "closes_fence": chunk.closes_fence,
+                },
+            )
+            self.assertEqual(bytes(chunk.slice(record["input"])), body)
+            start += len(body)
+        return fields
 
     def run_script(self, record, params, kind):
         """Calls one method per step; every error after the first has to repeat it."""
@@ -465,8 +509,9 @@ class TestSharedVectors(unittest.TestCase):
         in and fails the comparison.
         """
         observed = dict(attributes(result), **extra)
-        if isinstance(observed["text"], str):
-            observed["text"] = observed["text"].encode("utf-8")
+        for name in ("text", "body"):
+            if isinstance(observed.get(name), str):
+                observed[name] = observed[name].encode("utf-8")
         retained = observed["original_len"] - observed["dropped_bytes"]
         follows = {
             "end": retained,

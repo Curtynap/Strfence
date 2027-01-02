@@ -38,6 +38,7 @@ enum Observed {
     Bool(bool),
     Bytes(Vec<u8>),
     List(Vec<Vec<u8>>),
+    Flags(Vec<bool>),
     Steps(Vec<Vec<Item>>),
 }
 
@@ -240,6 +241,9 @@ fn check_value(record: &Vector<'_>, key: &str, value: &Value, actual: &Observed)
         (Value::List(expected), Observed::List(actual)) => {
             assert_eq!(expected, actual, "{}: {key}", describe(record));
         }
+        (Value::Flags(expected), Observed::Flags(actual)) => {
+            assert_eq!(expected, actual, "{}: {key}", describe(record));
+        }
         (Value::Steps(expected), Observed::Steps(actual)) => {
             assert_eq!(expected, actual, "{}: {key}", describe(record));
         }
@@ -338,7 +342,7 @@ fn every_vector_matches_the_c_surface() {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .count();
     assert_eq!(statuses.len(), held, "records run against records held");
-    // The generator can only produce these six; the other five names are pinned by ffi_tests.rs.
+    // The generator can only produce these seven; ffi_tests.rs pins the other five names.
     for status in [
         "OK",
         "INVALID_UTF8",
@@ -346,6 +350,7 @@ fn every_vector_matches_the_c_surface() {
         "CHARACTER_TOO_WIDE",
         "BUFFER_TOO_SMALL",
         "STREAM_FINISHED",
+        "LIMIT_TOO_SMALL",
     ] {
         assert!(statuses.contains(&status), "no vector exercises {status}");
     }
@@ -360,7 +365,9 @@ fn a_record_this_consumer_cannot_check_fails() {
     const SCRIPT: &str =
         "Utf8StreamValidator\t61\t-\tpush:61,finish\t[ok]>[ok];total_bytes=1\tOK\t-";
     let parse = |line: &str| vectors::parse(&format!("# records: 1\n{line}\n")).remove(0);
-    for intact in [CLAMP, REFUSED, SCRIPT] {
+    const CHUNKS: &str = "chunk_utf8_markdown\t6162\tmax_bytes=1\t-\t\
+        chunks=61|62;bodies=61|62;reopens=false|false;closes=false|false\tOK\t-";
+    for intact in [CLAMP, REFUSED, SCRIPT, CHUNKS] {
         run_record(&parse(intact));
     }
     for (intact, old, new, complaint) in [
@@ -376,6 +383,7 @@ fn a_record_this_consumer_cannot_check_fails() {
         (SCRIPT, "=1\t", "=1;end=1\t", r#"[("field", "end")]"#),
         (SCRIPT, "[ok]>", "[err]>", "[[Err], [Ok]]"),
         (SCRIPT, "OK\t-", "STREAM_FINISHED\t-", "STREAM_FINISHED"),
+        (CHUNKS, "closes=false", "closes=true", "closes"),
     ] {
         let doctored = intact.replace(old, new);
         assert_ne!(doctored, intact, "{old:?} is not in the record");
@@ -455,6 +463,11 @@ fn run_op(record: &Vector<'_>) {
         | "clamp_utf8_chars_for_suffix"
         | "floor_char_boundary" => run_core(record),
         "chunk_utf8" => run_chunks(record),
+        "clamp_str_markdown"
+        | "clamp_str_markdown_for_suffix"
+        | "clamp_utf8_markdown"
+        | "clamp_utf8_markdown_for_suffix" => run_markdown(record),
+        "chunk_str_markdown" | "chunk_utf8_markdown" => run_markdown_chunks(record),
         other => panic!("no C mapping for op {other}"),
     }
 }
@@ -522,6 +535,19 @@ fn run_core(record: &Vector<'_>) {
     check_fields(record, &observed);
 }
 
+/// Checks the status of a chunking call and returns whether there are chunks to compare.
+fn chunks_ok(record: &Vector<'_>, status: StrfenceStatus, err: &StrfenceChunkError) -> bool {
+    let detail = match status {
+        StrfenceStatus::InvalidUtf8 => utf8_detail(&err.utf8),
+        StrfenceStatus::CharacterTooWide | StrfenceStatus::LimitTooSmall => {
+            format!("{},{},{}", err.offset, err.required, err.limit)
+        }
+        _ => String::from("-"),
+    };
+    check_status(record, status, &detail);
+    status == StrfenceStatus::Ok
+}
+
 /// Complete-input chunking through the cursor.
 fn run_chunks(record: &Vector<'_>) {
     let input = record.input.as_slice();
@@ -542,15 +568,7 @@ fn run_chunks(record: &Vector<'_>) {
             &mut err,
         )
     };
-    let detail = match status {
-        StrfenceStatus::InvalidUtf8 => utf8_detail(&err.utf8),
-        StrfenceStatus::CharacterTooWide => {
-            format!("{},{},{}", err.offset, err.required, err.limit)
-        }
-        _ => String::from("-"),
-    };
-    check_status(record, status, &detail);
-    if status != StrfenceStatus::Ok {
+    if !chunks_ok(record, status, &err) {
         return;
     }
     let mut chunks = Vec::new();
@@ -571,6 +589,130 @@ fn run_chunks(record: &Vector<'_>) {
         chunks.push(unsafe { borrowed(span.ptr, span.len) }.to_vec());
     }
     check_fields(record, &[("chunks", Observed::List(chunks))]);
+}
+
+/// Markdown previews: the plan, and the writer that has to follow the same plan.
+fn run_markdown(record: &Vector<'_>) {
+    let input = record.input.as_slice();
+    let (data, len) = (input.as_ptr(), input.len());
+    let max = size(record, "max_bytes");
+    let suffix = if record.op.ends_with("_for_suffix") {
+        Some(size(record, "suffix_bytes"))
+    } else {
+        None
+    };
+    let mut err = StrfenceUtf8Error::default();
+    let mut plan = StrfenceMarkdownClampResult::default();
+    let status = match suffix {
+        None => unsafe { strfence_markdown_clamp(data, len, max, &mut plan, &mut err) },
+        Some(suffix) => unsafe {
+            strfence_markdown_clamp_for_suffix(data, len, max, suffix, &mut plan, &mut err)
+        },
+    };
+    if !call_ok(record, status, &err) {
+        return;
+    }
+    // Input that fits is kept whole, so a larger budget than its length changes nothing.
+    let mut dst = vec![FILL; max.min(len)];
+    let (out, room) = (dst.as_mut_ptr(), dst.len());
+    let mut res = StrfenceMarkdownClampResult::default();
+    let status = match suffix {
+        None => unsafe { strfence_markdown_write_into(out, room, data, len, &mut res, &mut err) },
+        Some(suffix) => unsafe {
+            strfence_markdown_write_into_for_suffix(
+                out, room, data, len, suffix, &mut res, &mut err,
+            )
+        },
+    };
+    require!(
+        record,
+        status == StrfenceStatus::Ok && res == plan,
+        "the writer: {status:?}, {res:?}"
+    );
+    check_terminator(record, &dst, res.rendered_len, false);
+    check_fields(
+        record,
+        &[
+            ("text", Observed::Bytes(dst[..res.rendered_len].to_vec())),
+            ("body", Observed::Bytes(input[..res.retained_len].to_vec())),
+            ("rendered_len", Observed::Num(res.rendered_len)),
+            ("original_len", Observed::Num(res.original_len)),
+            ("dropped_bytes", Observed::Num(res.dropped_bytes)),
+            ("was_truncated", Observed::Bool(res.was_truncated)),
+            ("closes_fence", Observed::Bool(res.closes_fence)),
+        ],
+    );
+}
+
+/// Markdown chunking, with every chunk first refused for lack of room.
+fn run_markdown_chunks(record: &Vector<'_>) {
+    let input = record.input.as_slice();
+    let max = size(record, "max_bytes");
+    let mut storage = aligned_storage::<{ MARKDOWN_CHUNKER_STORAGE_SIZE / 8 }>();
+    let chunker = storage.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
+    let mut err = StrfenceChunkError::default();
+    let status = unsafe {
+        strfence_markdown_chunker_init(chunker, input.as_ptr(), input.len(), max, &mut err)
+    };
+    if !chunks_ok(record, status, &err) {
+        return;
+    }
+    let next = |dst: &mut [u8]| {
+        let (mut chunk, mut has_chunk) = (StrfenceMarkdownChunk::default(), false);
+        let (out, room) = (dst.as_mut_ptr(), dst.len());
+        let status = unsafe {
+            strfence_markdown_chunker_next(chunker, out, room, &mut chunk, &mut has_chunk)
+        };
+        (status, chunk, has_chunk)
+    };
+    let (mut chunks, mut bodies) = (Vec::new(), Vec::new());
+    let (mut reopens, mut closes) = (Vec::new(), Vec::new());
+    let mut offset = 0;
+    loop {
+        let (status, chunk, has_chunk) = next(&mut []);
+        require!(
+            record,
+            chunk.offset == offset,
+            "a body starts there: {chunk:?}"
+        );
+        if !has_chunk {
+            require!(
+                record,
+                status == StrfenceStatus::Ok,
+                "at the end: {status:?}"
+            );
+            break;
+        }
+        require!(
+            record,
+            status == StrfenceStatus::BufferTooSmall && chunk.rendered_len <= max,
+            "without room: {status:?}, {chunk:?}"
+        );
+        let mut dst = vec![FILL; chunk.rendered_len + 1];
+        let written = next(&mut dst);
+        require!(
+            record,
+            written == (StrfenceStatus::Ok, chunk, true),
+            "with room: {written:?}, sized {chunk:?}"
+        );
+        check_terminator(record, &dst, chunk.rendered_len, false);
+        dst.truncate(chunk.rendered_len);
+        chunks.push(dst);
+        bodies.push(input[offset..offset + chunk.body_len].to_vec());
+        offset += chunk.body_len;
+        reopens.push(chunk.reopens_fence);
+        closes.push(chunk.closes_fence);
+    }
+    require!(record, offset == input.len(), "the bodies are the input");
+    check_fields(
+        record,
+        &[
+            ("chunks", Observed::List(chunks)),
+            ("bodies", Observed::List(bodies)),
+            ("reopens", Observed::Flags(reopens)),
+            ("closes", Observed::Flags(closes)),
+        ],
+    );
 }
 
 /// Line and word previews plus UTF-16 budgets; all of them validate the whole buffer.

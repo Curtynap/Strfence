@@ -1081,6 +1081,66 @@ fn preview_apis_make_no_allocation_request() {
     check_preview_one_mib_tails();
 }
 
+/// Renders every chunk of `input` into `dst`, and returns how many there are.
+fn render_markdown_chunks(input: &[u8], dst: &mut [u8]) -> usize {
+    let chunks = strfence::markdown::chunk_utf8_markdown(input, dst.len()).unwrap();
+    chunks.map(|chunk| chunk.write_into(dst).unwrap()).count()
+}
+
+#[test]
+fn markdown_apis_make_no_allocation_request() {
+    use core::fmt::Write as _;
+    use strfence::markdown;
+
+    let text = "Steps:\n\n1. Run this:\n\n   ```sh\n   cargo fmt --check\n   cargo test\n   ```\n\n\
+        > ~~~\n> quoted code\n> ~~~\n\nA last paragraph.\n";
+    let mut dst = [0_u8; 64];
+    let (piece, allocated) = observe(|| {
+        let piece =
+            markdown::clamp_str_markdown_for_suffix(black_box(text), black_box(64), black_box(4));
+        assert!(piece.write_into(&mut dst).is_some());
+        piece
+    });
+    assert!(!allocated);
+    assert!(piece.closes_fence());
+
+    let (shown, allocated) = observe(|| {
+        let mut w = strfence::writer::BoundedWriter::new(&mut dst);
+        for chunk in markdown::chunk_str_markdown(black_box(text), black_box(64)).unwrap() {
+            write!(w, "{chunk}").unwrap();
+        }
+        w.finish().original_len()
+    });
+    assert!(!allocated);
+    assert!(shown > text.len(), "a split block is closed and reopened");
+
+    let (errors, allocated) = observe(|| {
+        [
+            markdown::chunk_utf8_markdown(black_box(b"a\xff"), black_box(0)).is_err(),
+            markdown::chunk_utf8_markdown(black_box(b"a\xff"), black_box(1)).is_err(),
+            markdown::chunk_str_markdown(black_box(text), black_box(8)).is_err(),
+        ]
+    });
+    assert!(!allocated);
+    assert_eq!(errors, [true; 3]);
+
+    let mut large = text.repeat(1024 * 1024 / text.len() + 1).into_bytes();
+    let (piece, allocated) =
+        observe(|| markdown::clamp_utf8_markdown(black_box(&large), black_box(4096)));
+    assert!(!allocated);
+    assert!(piece.unwrap().rendered_len() > 2048);
+    let (count, allocated) = observe(|| render_markdown_chunks(black_box(&large), &mut dst));
+    assert!(!allocated);
+    assert!(count > large.len() / 64);
+
+    let last = large.len() - 1;
+    large[last] = 0xff;
+    let (error, allocated) =
+        observe(|| markdown::clamp_utf8_markdown(black_box(&large), black_box(64)));
+    assert!(!allocated, "a bad last byte");
+    assert_eq!(error.unwrap_err().valid_up_to(), last);
+}
+
 #[test]
 fn csv_apis_make_no_allocation_request() {
     const ONE_MIB: usize = 1024 * 1024;

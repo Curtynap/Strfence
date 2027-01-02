@@ -48,7 +48,8 @@ int main(void) {
     assert(strcmp(strfence_status_name(STRFENCE_STATUS_OFFSET_OVERFLOW), "OFFSET_OVERFLOW") == 0);
     assert(strcmp(strfence_status_name(STRFENCE_STATUS_STREAM_FINISHED), "STREAM_FINISHED") == 0);
     assert(strcmp(strfence_status_name(STRFENCE_STATUS_INTERNAL_ERROR), "INTERNAL_ERROR") == 0);
-    assert(strcmp(strfence_status_name(11), "UNKNOWN") == 0);
+    assert(strcmp(strfence_status_name(STRFENCE_STATUS_LIMIT_TOO_SMALL), "LIMIT_TOO_SMALL") == 0);
+    assert(strcmp(strfence_status_name(12), "UNKNOWN") == 0);
     assert(strcmp(strfence_status_name((uint32_t)-1), "UNKNOWN") == 0);
     assert(strcmp(strfence_status_name(UINT32_MAX), "UNKNOWN") == 0);
     assert(STRFENCE_STATUS_INVALID_ARGUMENT == 3);
@@ -56,6 +57,7 @@ int main(void) {
     assert(STRFENCE_STATUS_OFFSET_OVERFLOW == 8);
     assert(STRFENCE_STATUS_STREAM_FINISHED == 9);
     assert(STRFENCE_STATUS_INTERNAL_ERROR == 10);
+    assert(STRFENCE_STATUS_LIMIT_TOO_SMALL == 11);
 
     /* Core truncate & suffix + error details */
     {
@@ -939,6 +941,63 @@ int main(void) {
         assert(strfence_bounded_writer_write(bw, (const uint8_t *)"abcdef", 6, &err) == STRFENCE_STATUS_OK);
         assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_OK);
         assert(br.written_bytes == 5 && br.suffix_applied && memcmp(bdst, "abc..", 5) == 0);
+    }
+
+    /* Markdown previews and chunks: a cut or split code block is closed and reopened */
+    {
+        const uint8_t *code = (const uint8_t *)"```\none\nthree\n```";
+        const size_t code_len = strlen((const char *)code);
+        StrfenceUtf8Error err;
+        StrfenceMarkdownClampResult md;
+        assert(strfence_markdown_clamp(code, code_len, code_len, &md, &err) == STRFENCE_STATUS_OK);
+        assert(md.retained_len == code_len && md.rendered_len == code_len && !md.was_truncated && !md.closes_fence);
+        assert(strfence_markdown_clamp_for_suffix(code, code_len, 15, 4, &md, &err) == STRFENCE_STATUS_OK);
+        assert(md.retained_len == 7 && md.rendered_len == 11 && md.original_len == code_len && md.dropped_bytes == 10);
+        assert(md.was_truncated && md.closes_fence);
+        uint8_t dst[15];
+        assert(strfence_markdown_write_into(dst, 11, code, code_len, &md, &err) == STRFENCE_STATUS_OK);
+        assert(md.rendered_len == 11 && memcmp(dst, "```\none\n```", 11) == 0);
+        /* The caller appends the suffix, which must start with a line break. */
+        assert(strfence_markdown_write_into_for_suffix(dst, sizeof(dst), code, code_len, 4, &md, &err) == STRFENCE_STATUS_OK);
+        assert(md.was_truncated && md.closes_fence && md.rendered_len + 4 == sizeof(dst));
+        memcpy(dst + md.rendered_len, "\n...", 4);
+        assert(memcmp(dst, "```\none\n```\n...", sizeof(dst)) == 0);
+
+        assert(strfence_markdown_chunker_sizeof() <= STRFENCE_MARKDOWN_CHUNKER_SIZE);
+        assert(strfence_markdown_chunker_alignof() <= STRFENCE_MARKDOWN_CHUNKER_ALIGN);
+        STRFENCE_MARKDOWN_CHUNKER_STORAGE(mstore);
+        StrfenceMarkdownChunker *mc = (StrfenceMarkdownChunker *)mstore;
+        StrfenceChunkError cerr;
+        assert(strfence_markdown_chunker_init(NULL, code, code_len, 15, &cerr) == STRFENCE_STATUS_NULL_POINTER);
+        assert(strfence_markdown_chunker_init(mc, code, code_len, 0, &cerr) == STRFENCE_STATUS_ZERO_LIMIT);
+        assert(strfence_markdown_chunker_init(mc, (const uint8_t *)"Go\xF0\x9F\xA6\x80", 6, 3, &cerr) ==
+               STRFENCE_STATUS_LIMIT_TOO_SMALL);
+        assert(cerr.offset == 2 && cerr.required == 4 && cerr.limit == 3);
+
+        const char *const rendered[] = { "```\none\n```", "```\nthree\n```" };
+        uint8_t lent[24];
+        uint8_t joined[24];
+        size_t pos = 0;
+        StrfenceMarkdownChunk chunk;
+        bool has_chunk = false;
+        memcpy(lent, code, code_len);
+        assert(strfence_markdown_chunker_init(mc, lent, code_len, sizeof(dst), &cerr) == STRFENCE_STATUS_OK);
+        for (size_t i = 0; i < 2; i++) {
+            /* Neither a `dst` inside the borrowed input nor one that is too short skips a chunk. */
+            assert(strfence_markdown_chunker_next(mc, lent + code_len - 1, 4, &chunk, &has_chunk) ==
+                   STRFENCE_STATUS_INVALID_ARGUMENT);
+            assert(strfence_markdown_chunker_next(mc, dst, 4, &chunk, &has_chunk) == STRFENCE_STATUS_BUFFER_TOO_SMALL);
+            assert(has_chunk && chunk.rendered_len == strlen(rendered[i]));
+            assert(strfence_markdown_chunker_next(mc, dst, chunk.rendered_len, &chunk, &has_chunk) == STRFENCE_STATUS_OK);
+            const bool first = i == 0;
+            assert(has_chunk && chunk.closes_fence == first && chunk.reopens_fence != first);
+            assert(memcmp(dst, rendered[i], chunk.rendered_len) == 0);
+            assert(chunk.offset == pos && pos + chunk.body_len <= sizeof(joined));
+            memcpy(joined + pos, lent + chunk.offset, chunk.body_len);
+            pos += chunk.body_len;
+        }
+        assert(strfence_markdown_chunker_next(mc, dst, sizeof(dst), &chunk, &has_chunk) == STRFENCE_STATUS_OK);
+        assert(!has_chunk && pos == code_len && memcmp(joined, code, code_len) == 0);
     }
 
     printf("strfence C smoke test passed\n");

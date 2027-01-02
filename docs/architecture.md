@@ -89,6 +89,23 @@ whole-input validation.
   `clamp_utf8(input, max_bytes.saturating_add(4))` so the lookahead scalar
   after `max_bytes` is directly inspectable while reusing Strfence's SIMD tail
   validator and matching `core::str::from_utf8` errors verbatim.
+- For Markdown, `strfence::markdown` clamps to one preview (`clamp_str_markdown`,
+  `clamp_utf8_markdown`, and their `*_for_suffix` forms) or splits a document into
+  chunks (`chunk_str_markdown`, `chunk_utf8_markdown`). One forward scanner tracks
+  block quotes, lists, paragraphs, indented code, fences and HTML blocks under
+  the CommonMark rules, in fixed storage for up to 32 nested containers. It
+  prefers the last block boundary that fills at least half of the budget, then
+  the last line end, then a word or scalar inside a long paragraph. A
+  `MarkdownPiece` or `MarkdownChunk` borrows its `body()` from the input. Its
+  `Display` and `write_into` output adds what the cut needs: a closing fence, and
+  for a chunk the reopened fence with its info string and the list markers and
+  `>` in front of it. A chunk that starts inside a list item compares how its text
+  reads with and without the item, and repeats the marker only if they differ.
+  `rendered_len()` includes those bytes and never exceeds the budget. Input that fits is returned unchanged, even with an open fence.
+  Chunking checks the whole input when it is called, so every error comes before
+  the first chunk. An eighth of each chunk is left for the document's own text, so a
+  hostile fence cannot multiply the output. `clamp_str_markdown` reads only the
+  bytes near the budget, and chunking takes time proportional to the input.
 - For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
@@ -255,8 +272,9 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   validates non-null pointers even for zero-length slices, rejects byte lengths
   above `PTRDIFF_MAX` (`isize::MAX`) or address-space wraparound, rejects
   overlapping ranges (`dst` and `input` on `*_write_*` calls, a pushed chunk or
-  written input and the buffer that the handle still borrows, and a suffix and
-  its constructor's buffer) before it forms a reference to either, zeroes optional
+  written input and the buffer that the handle still borrows, a `dst` and the
+  `input` that a Markdown chunker borrows, and a suffix and its constructor's
+  buffer) before it forms a reference to either, zeroes optional
   out-parameters (`out_error`, `out_status`) on entry, guards every
   `extern "C"` boundary against panics (`STRFENCE_STATUS_INTERNAL_ERROR`), and
   exposes stack-allocated `StrfenceChunkCursor` iteration alongside opaque
@@ -276,10 +294,17 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   `STRFENCE_*_SIZE`/`_ALIGN` constants are target-independent upper bounds with
   `strfence_*_sizeof()`/`alignof()` reporting exact values.
   `strfence_floor_char_boundary` and `strfence_clamp_chars*` mirror the
-  core scalar-boundary helpers. Every `(input, input_len)` entry point
+  core scalar-boundary helpers. `strfence_markdown_clamp*` plans a Markdown
+  preview, `strfence_markdown_write_into*` writes it with its closing fence, and
+  `StrfenceMarkdownChunker` writes one rendered chunk per call. This handle
+  exists only in place, borrows `input`, never allocates, and needs no release.
+  A `dst` too short for the next chunk returns
+  `STRFENCE_STATUS_BUFFER_TOO_SMALL` and does not advance it.
+  Every `(input, input_len)` entry point
   validates the whole buffer first (`O(input_len)`, the header's Validation
-  contract), except that `strfence_chunk_utf8_init` rejects a zero limit before
-  validating, as the core does; the byte-level `*_trusted` variants
+  contract), except that `strfence_chunk_utf8_init` and
+  `strfence_markdown_chunker_init` reject a zero limit before validating, as the
+  core does; the byte-level `*_trusted` variants
   (`strfence_truncate_utf8_trusted`,
   `strfence_clamp_utf8_for_suffix_trusted`,
   `strfence_floor_char_boundary_trusted`, `strfence_clamp_chars_trusted`,
@@ -287,8 +312,8 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   `strfence_cstr_clamp_until_nul_trusted`) skip that for runtimes that
   already guarantee UTF-8, never return `STRFENCE_STATUS_INVALID_UTF8`, and
   stay in bounds on arbitrary bytes because they never build a `&str`. The
-  encoded, preview, `utf16`, `chunk`, and `nul_sanitized` entry points have
-  no such form. The NUL-fenced family also exposes the stop reason and a
+  encoded, preview, `markdown`, `utf16`, `chunk`, and `nul_sanitized` entry points
+  have no such form. The NUL-fenced family also exposes the stop reason and a
   truncation marker: `StrfenceUntilNulPlan` through
   `strfence_cstr_clamp_until_nul_plan` and
   `strfence_cstr_clamp_until_nul_for_suffix` (`stopped_at_nul` keeps the
@@ -305,14 +330,15 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   serialises all calls on one handle, including those taking a `const` pointer.
 - **`bindings/python/` (`strfence-py`):** PyO3 (`0.29.3`, locked) `cdylib`/`rlib`
   wrapper exposing the `strfence` Python package (`strfence._strfence` plus
-  submodules `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`,
+  submodules `markdown`, `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`,
   `hygiene`, `writer`, and `io`, with `.pyi` stubs and `py.typed`). It
   accepts `str` (via PEP 393 ASCII/UTF-8 fast paths) and 1D C-contiguous
   byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`);
   the byte-stream classes take byte buffers only. It releases the GIL
   (`py.detach`) across validation, clamping, writing, and streaming pushes.
-  `str`, `bytes`, and a `memoryview` of `bytes` are read in place. Every other
-  exporter can be rewritten by another thread meanwhile, so
+  `str`, `bytes`, and a `memoryview` of `bytes` are read in place; only `chunk()`
+  and `chunk_markdown()`, whose iterators outlive the call, copy a `memoryview`.
+  Every other exporter can be rewritten by another thread meanwhile, so
   `bindings/python/src/input.rs` copies it into private memory and validates only
   the copy; no unchecked `&str` is ever built over memory that Python code can
   still write. The binding retains large immutable `bytes` prefixes without copying
@@ -333,7 +359,9 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   them back as input raises `BufferError`, and a chunker whose scratch was
   overwritten with invalid UTF-8 fails with `BufferError` instead of emitting it;
   `floor_char_boundary` and `truncate_chars*`
-  mirror the core scalar helpers; `strfence.writer` and the per-encoding
+  mirror the core scalar helpers; `strfence.markdown.chunk_markdown` returns
+  an iterator that borrows the `str` or `bytes` it keeps alive, or its own copy
+  of any other exporter; `strfence.writer` and the per-encoding
   submodules expose incremental writers (`JsonWriter`, `UrlWriter`,
   `XmlWriter`, `CStrWriter`, `BoundedWriter`), each with an optional `suffix`,
   whose `finish()` returns the encoded bytes plus
@@ -366,22 +394,24 @@ pins to the `StrfenceStatus` discriminants.
 | 0 | `STRFENCE_STATUS_OK` | `OK` | Core: every operation on success | none |
 | 1 | `STRFENCE_STATUS_NULL_POINTER` | `NULL_POINTER` | C boundary only: the non-null pointer checks in `bindings/c/src/lib.rs` | no strfence class; the builtin `TypeError` or `BufferError` for the equivalent argument error |
 | 2 | `STRFENCE_STATUS_LENGTH_OVERFLOW` | `LENGTH_OVERFLOW` | C boundary only: a length above `PTRDIFF_MAX` or wrapping the address space | no strfence class; the builtin `OverflowError` for the equivalent argument error |
-| 3 | `STRFENCE_STATUS_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | C boundary only: overlapping ranges (`dst` and `input`, input and a borrowed buffer, suffix and a constructor's buffer), misaligned out-pointers, invalid handle state | no strfence class; the builtin `ValueError` for the equivalent argument error |
-| 4 | `STRFENCE_STATUS_INVALID_UTF8` | `INVALID_UTF8` | Core: `core::str::Utf8Error` and `StreamUtf8Error` through `ChunkError::InvalidUtf8` and `StreamChunkError::InvalidUtf8` | `StrfenceUtf8Error(valid_up_to, error_len, chunks)`; `error_len` is `None` for an incomplete sequence |
-| 5 | `STRFENCE_STATUS_ZERO_LIMIT` | `ZERO_LIMIT` | Core: `ChunkError::ZeroLimit` | `ZeroLimitError` |
+| 3 | `STRFENCE_STATUS_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | C boundary only: overlapping ranges (`dst` and `input`, input and a borrowed buffer, `dst` and a borrowed `input`, suffix and a constructor's buffer), misaligned out-pointers, invalid handle state | no strfence class; the builtin `ValueError` for the equivalent argument error |
+| 4 | `STRFENCE_STATUS_INVALID_UTF8` | `INVALID_UTF8` | Core: `core::str::Utf8Error` and `StreamUtf8Error` through `ChunkError::InvalidUtf8`, `MarkdownChunkError::InvalidUtf8` and `StreamChunkError::InvalidUtf8` | `StrfenceUtf8Error(valid_up_to, error_len, chunks)`; `error_len` is `None` for an incomplete sequence |
+| 5 | `STRFENCE_STATUS_ZERO_LIMIT` | `ZERO_LIMIT` | Core: `ChunkError::ZeroLimit` and `MarkdownChunkError::ZeroLimit` | `ZeroLimitError` |
 | 6 | `STRFENCE_STATUS_CHARACTER_TOO_WIDE` | `CHARACTER_TOO_WIDE` | Core: `ChunkError::CharacterTooWide` | `CharacterTooWideError(offset, required, limit)` |
-| 7 | `STRFENCE_STATUS_BUFFER_TOO_SMALL` | `BUFFER_TOO_SMALL` | Core: `StreamChunkError::BufferTooSmall { provided }` (a chunker buffer under 4 bytes); also `strfence_stream_clamper_copy` with `dst_len < retained_len`, which carries no payload | `BufferTooSmallError(provided)` |
+| 7 | `STRFENCE_STATUS_BUFFER_TOO_SMALL` | `BUFFER_TOO_SMALL` | Core: `StreamChunkError::BufferTooSmall { provided }` (a chunker buffer under 4 bytes); also `strfence_stream_clamper_copy` with `dst_len < retained_len`, which carries no payload, and `strfence_markdown_chunker_next` with `dst_len < rendered_len`, which fills `out_chunk` | `BufferTooSmallError(provided)` |
 | 8 | `STRFENCE_STATUS_OFFSET_OVERFLOW` | `OFFSET_OVERFLOW` | Core-typed: `StreamChunkError::OffsetOverflow`, not realizable through any public API | the builtin `OverflowError` (no strfence class) |
 | 9 | `STRFENCE_STATUS_STREAM_FINISHED` | `STREAM_FINISHED` | Core: `StreamChunkError::Finished`; the C finish-state checks on streaming handles and in-place writers | `StreamFinishedError` |
 | 10 | `STRFENCE_STATUS_INTERNAL_ERROR` | `INTERNAL_ERROR` | C boundary only: the `ffi_guard` panic catch and unreachable handle states | no strfence class (the binding has no panic guard) |
+| 11 | `STRFENCE_STATUS_LIMIT_TOO_SMALL` | `LIMIT_TOO_SMALL` | Core: `MarkdownChunkError::LimitTooSmall` | `LimitTooSmallError(offset, required, limit)` |
 | — | — | — | Core: `StreamReadError::InputLimitExceeded` in the `std` readers; the C binding exposes no reader API, so it has no status | `InputLimitExceededError(max_input_bytes)` |
 
 Values 1, 2, 3 and 10 exist only at the C boundary and can never be derived
-from a core result; values 0, 4, 5, 6, 7, 8 and 9 are core-derivable, and of
+from a core result; values 0, 4, 5, 6, 7, 8, 9 and 11 are core-derivable, and of
 those 8 cannot be produced by any realizable input (only in-crate tests
 reach it). The generator behind the shared test-vector file therefore emits
-exactly six statuses: `OK`, `INVALID_UTF8`, `ZERO_LIMIT`,
-`CHARACTER_TOO_WIDE`, `BUFFER_TOO_SMALL` and `STREAM_FINISHED`. The exception
+exactly seven statuses: `OK`, `INVALID_UTF8`, `ZERO_LIMIT`,
+`CHARACTER_TOO_WIDE`, `BUFFER_TOO_SMALL`, `STREAM_FINISHED` and
+`LIMIT_TOO_SMALL`. The exception
 direction is not one-to-one in Python: `OverflowError` also reports argument
 errors unrelated to value 8.
 
@@ -685,8 +715,8 @@ and Windows (`stable`) with pinned Python `3.14`:
   output directories across Linux, macOS, and Windows and asserts byte-for-byte
   equality of the complete output trees.
 - **Packaged `.crate` verification (on MSRV `1.85.0`):** runs
-  `cargo +1.85.0 package --offline`, checks all 43 packaged files (the loop
-  names 39 of them explicitly, including `CHANGELOG.md`,
+  `cargo +1.85.0 package --offline`, checks all 47 packaged files (the loop
+  names 43 of them explicitly, including `CHANGELOG.md`,
   `tests/property_invariants.rs`, `tests/support/strfence-vectors.tsv` and
   `examples/diagnostic_preview.rs`; the rest are the Cargo-generated manifests
   and lockfile), confirms repo-only paths (`dev/`,
