@@ -120,7 +120,7 @@ with `valid_up_to`, `error_len` and `chunks`; `ZeroLimitError`;
 Python-only `InputLimitExceededError` with `max_input_bytes`), and lists the
 four C-boundary statuses that have no strfence class because they can never
 be derived from a core result. The `required` of `CharacterTooWideError` and
-`LimitTooSmallError` is the smallest limit for the text at `offset`; later text
+`LimitTooSmallError` is the smallest limit for the text at `offset`; other text
 can need more, so retry in a loop.
 
 The shared test-vector file `tests/support/strfence-vectors.tsv` (in the
