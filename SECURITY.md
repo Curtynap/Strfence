@@ -1,6 +1,6 @@
 # Security policy
 
-The supported release is `V0.0.004` (Cargo version `0.0.4`), which
+The supported release is `V0.0.00401` (Cargo version `0.0.401`), which
 continues to use metadata-only `Debug` formatting (introduced in `V0.0.002`)
 for values containing application text, suffixes, or reused buffers. Earlier
 release `V0.0.001` predates metadata-only `Debug` formatting; avoid logging its

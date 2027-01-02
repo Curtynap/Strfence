@@ -17,7 +17,7 @@ MANIFEST_TEXT = (REPO / installer.MANIFEST).read_text(encoding="utf-8")
 # the same resolution the installer performs.
 PC_DIR = Path("/opt/strfence/lib/pkgconfig")
 PKG_CONFIG_ANSWERS = {
-    ("--modversion", "strfence"): ["0.0.4"],
+    ("--modversion", "strfence"): ["0.0.401"],
     ("--variable=libdir", "strfence"): [str(PC_DIR.resolve().parent)],
     ("--cflags", "strfence"): ["-I/opt/strfence/include"],
     ("--static", "--libs", "strfence"): ["-L/opt/strfence/lib", "-lstrfence_ffi", "-lSystem", "-lc"],
@@ -40,7 +40,7 @@ def _cargo_on_path():
 
 class RenderTests(unittest.TestCase):
     def test_version_description_and_repository_come_from_the_manifests(self):
-        self.assertEqual(installer.crate_version(MANIFEST_TEXT), "0.0.4")
+        self.assertEqual(installer.crate_version(MANIFEST_TEXT), "0.0.401")
         self.assertEqual(installer.crate_version(MANIFEST_TEXT), installer.crate_version((REPO / "Cargo.toml").read_text(encoding="utf-8")))
         self.assertEqual(installer.manifest_field(MANIFEST_TEXT, "description"), "C99/C11 FFI bindings for strfence.")
         self.assertEqual(installer.manifest_field(MANIFEST_TEXT, "repository"), "")
@@ -66,7 +66,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(installer.pc_requires(["kernel32.lib", "WS2_32.lib", "ws2_32.lib"]), "-lkernel32 -lWS2_32")
 
     def test_pkgconfig_template_renders_consumer_metadata(self):
-        text = installer.render_pkgconfig(Path("/opt/strfence"), "lib", "0.0.4", "a description", "https://example.com/x", ["-lSystem", "-lc"])
+        text = installer.render_pkgconfig(Path("/opt/strfence"), "lib", "0.0.401", "a description", "https://example.com/x", ["-lSystem", "-lc"])
         for line in (
             "prefix=/opt/strfence",
             "libdir=${prefix}/lib",
@@ -74,21 +74,21 @@ class RenderTests(unittest.TestCase):
             "Name: strfence",
             "Description: a description",
             "URL: https://example.com/x",
-            "Version: 0.0.4",
+            "Version: 0.0.401",
             "Cflags: -I${includedir}",
             "Libs: -L${libdir} -lstrfence_ffi",
             "Libs.private: -lSystem -lc",
         ):
             self.assertIn(line + "\n", text, line)
-        nested = installer.render_pkgconfig(Path("C:\\opt\\strfence"), "lib/x86_64-linux-gnu", "0.0.4", "d", "u", [])
+        nested = installer.render_pkgconfig(Path("C:\\opt\\strfence"), "lib/x86_64-linux-gnu", "0.0.401", "d", "u", [])
         self.assertIn("prefix=C:/opt/strfence\n", nested)
         self.assertIn("libdir=${prefix}/lib/x86_64-linux-gnu\n", nested)
         self.assertIn("Libs.private: \n", nested)
 
     def test_cmake_templates_render_an_imported_target(self):
-        config, version_file = installer.render_cmake(Path("/opt/strfence"), "lib", "libstrfence_ffi.a", "0.0.4", ["-lSystem", "-lc"])
+        config, version_file = installer.render_cmake(Path("/opt/strfence"), "lib", "libstrfence_ffi.a", "0.0.401", ["-lSystem", "-lc"])
         for fragment in (
-            'set(STRFENCE_VERSION "0.0.4")',
+            'set(STRFENCE_VERSION "0.0.401")',
             "add_library(strfence::strfence STATIC IMPORTED)",
             'IMPORTED_LOCATION "/opt/strfence/lib/libstrfence_ffi.a"',
             'INTERFACE_INCLUDE_DIRECTORIES "/opt/strfence/include"',
@@ -96,7 +96,7 @@ class RenderTests(unittest.TestCase):
             "set(STRFENCE_FOUND TRUE)",
         ):
             self.assertIn(fragment, config, fragment)
-        self.assertIn('set(PACKAGE_VERSION "0.0.4")', version_file)
+        self.assertIn('set(PACKAGE_VERSION "0.0.401")', version_file)
         self.assertIn("set(PACKAGE_VERSION_COMPATIBLE TRUE)", version_file)
         self.assertNotIn("@", config + version_file)
 
@@ -135,7 +135,7 @@ class ConsumerVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             installer, "pkg_config", side_effect=lambda exe, pc_dir, *args: list(PKG_CONFIG_ANSWERS[args])
         ) as pkg_config, mock.patch.object(installer, "_run", return_value="") as run, mock.patch.object(installer, "run_smoke") as smoke:
-            check = installer.verify_pkgconfig_consumer("pkg-config", PC_DIR, "0.0.4", Path(tmp) / "build")
+            check = installer.verify_pkgconfig_consumer("pkg-config", PC_DIR, "0.0.401", Path(tmp) / "build")
             command = run.call_args_list[0].args[0]
         self.assertEqual(command[:6], ["cc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror"])
         self.assertEqual(command[6], "-I/opt/strfence/include")
@@ -155,7 +155,7 @@ class ConsumerVerificationTests(unittest.TestCase):
                 installer, "pkg_config", side_effect=lambda exe, pc_dir, *args: list(answers[args])
             ), mock.patch.object(installer, "_run") as run:
                 with self.assertRaises(RuntimeError):
-                    installer.verify_pkgconfig_consumer("pkg-config", PC_DIR, "0.0.4", Path(tmp))
+                    installer.verify_pkgconfig_consumer("pkg-config", PC_DIR, "0.0.401", Path(tmp))
                 run.assert_not_called()
 
     def test_cmake_consumer_configures_builds_and_runs_the_single_binary(self):
@@ -185,11 +185,11 @@ class ConsumerVerificationTests(unittest.TestCase):
     def test_verify_refuses_to_silently_skip_missing_tools(self):
         with mock.patch.object(installer.shutil, "which", return_value=None):
             with self.assertRaises(RuntimeError):
-                installer.verify("/opt/strfence", "lib", "0.0.4")
+                installer.verify("/opt/strfence", "lib", "0.0.401")
             with self.assertRaises(RuntimeError):
-                installer.verify("/opt/strfence", "lib", "0.0.4", require_cmake=True)
+                installer.verify("/opt/strfence", "lib", "0.0.401", require_cmake=True)
             with self.assertRaises(RuntimeError):
-                installer.verify("/opt/strfence", "lib", "0.0.4", require_pkg_config=True)
+                installer.verify("/opt/strfence", "lib", "0.0.401", require_pkg_config=True)
 
     def test_verify_ignores_a_broken_pkg_config_and_fails_only_when_required(self):
         broken = mock.Mock(returncode=1, stdout="", stderr="Can't find C:\\Strawberry\\perl\\bin\\pkg-config.BAT on PATH")
@@ -198,9 +198,9 @@ class ConsumerVerificationTests(unittest.TestCase):
                 mock.patch.object(installer.subprocess, "run", return_value=broken), \
                 mock.patch.object(installer, "verify_cmake_consumer", return_value="CMake consumer") as cmake_consumer, \
                 mock.patch.object(installer, "verify_pkgconfig_consumer") as pkgconfig_consumer:
-            self.assertEqual(installer.verify("/opt/strfence", "lib", "0.0.4"), ["CMake consumer"])
+            self.assertEqual(installer.verify("/opt/strfence", "lib", "0.0.401"), ["CMake consumer"])
             with self.assertRaises(RuntimeError) as ctx:
-                installer.verify("/opt/strfence", "lib", "0.0.4", require_pkg_config=True)
+                installer.verify("/opt/strfence", "lib", "0.0.401", require_pkg_config=True)
             self.assertIn("not usable", str(ctx.exception))
         pkgconfig_consumer.assert_not_called()
         cmake_consumer.assert_called_once()
@@ -210,7 +210,7 @@ class ConsumerVerificationTests(unittest.TestCase):
                 mock.patch.object(installer, "verify_pkgconfig_consumer", return_value="pkg-config consumer") as pkgconfig_consumer, \
                 mock.patch.object(installer, "verify_cmake_consumer", return_value="CMake consumer"):
             self.assertEqual(
-                installer.verify("/opt/strfence", "lib", "0.0.4"),
+                installer.verify("/opt/strfence", "lib", "0.0.401"),
                 ["pkg-config consumer", "CMake consumer"],
             )
         pkgconfig_consumer.assert_called_once()
@@ -219,7 +219,7 @@ class ConsumerVerificationTests(unittest.TestCase):
         with mock.patch.object(installer.shutil, "which", side_effect=lambda name: "/usr/bin/" + name if name == "cmake" else None), \
                 mock.patch.object(installer, "verify_cmake_consumer", return_value="CMake consumer") as cmake_consumer, \
                 mock.patch.object(installer, "verify_pkgconfig_consumer") as pkgconfig_consumer:
-            self.assertEqual(installer.verify("/opt/strfence", "lib", "0.0.4"), ["CMake consumer"])
+            self.assertEqual(installer.verify("/opt/strfence", "lib", "0.0.401"), ["CMake consumer"])
         pkgconfig_consumer.assert_not_called()
         self.assertEqual(cmake_consumer.call_args.args[1:3], (Path("/opt/strfence").resolve(), "lib"))
 

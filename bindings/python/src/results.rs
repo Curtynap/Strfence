@@ -69,30 +69,42 @@ impl RetainedText {
     /// Threshold above which `bytes` prefixes stay zero-copy rather than snapshotting.
     pub const BYTES_BORROW_THRESHOLD: usize = 4096;
 
-    pub fn from_py_str_slice(py_str: Py<PyString>, s: &str, end: usize) -> Result<Self, ReadError> {
-        if end == s.len() {
+    /// Keeps an uncut `py_str` itself only if it is exactly a `str`. A subclass instance can format
+    /// as other text (an enum member as its name), and it can refer back to the result, a cycle
+    /// that the garbage collector cannot see.
+    pub fn from_py_str_slice(
+        py: Python<'_>,
+        py_str: Py<PyString>,
+        s: &str,
+        end: usize,
+    ) -> Result<Self, ReadError> {
+        if end == s.len() && py_str.bind(py).is_exact_instance_of::<PyString>() {
             Ok(Self::PyStr(py_str))
         } else {
             Ok(Self::from_owned_string(copy_str(&s[..end])?))
         }
     }
 
-    pub fn from_py_bytes_slice(py: Python<'_>, py_bytes: Py<PyBytes>, end: usize) -> Self {
+    /// Like [`from_py_str_slice`](Self::from_py_str_slice), copies from a subclass instance.
+    pub fn from_py_bytes_slice(
+        py: Python<'_>,
+        py_bytes: Py<PyBytes>,
+        end: usize,
+    ) -> Result<Self, ReadError> {
         let slice = py_bytes.as_bytes(py);
-        if end > Self::BYTES_BORROW_THRESHOLD || (end == slice.len() && end > 0) {
-            Self::BytesPrefix {
+        if (end > Self::BYTES_BORROW_THRESHOLD || (end == slice.len() && end > 0))
+            && py_bytes.bind(py).is_exact_instance_of::<PyBytes>()
+        {
+            Ok(Self::BytesPrefix {
                 bytes: py_bytes,
                 end,
                 cached: OnceLock::new(),
-            }
+            })
         } else {
             // SAFETY: `end` was clamped from validated UTF-8 at a scalar boundary, and a `bytes`
             // object never changes.
             let prefix = unsafe { core::str::from_utf8_unchecked(&slice[..end]) };
-            Self::Owned {
-                text: Box::from(prefix),
-                cached: OnceLock::new(),
-            }
+            Ok(Self::from_owned_string(copy_str(prefix)?))
         }
     }
 
@@ -1229,7 +1241,7 @@ impl EncodedWriteResult {
         self.retained.to_py_str(py)
     }
 
-    /// Encoded output as an immutable `bytes` object (zero-copy from the writer's buffer).
+    /// Encoded output as an immutable `bytes` object, copied once by `finish()`.
     #[getter]
     fn bytes(&self, py: Python<'_>) -> Py<PyBytes> {
         self.bytes.clone_ref(py)

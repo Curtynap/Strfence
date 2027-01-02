@@ -402,18 +402,17 @@ strfence = { git = "https://github.com/Curtynap/Strfence", branch = "main" }
 Cargo records the exact commit in `Cargo.lock`, so the version you build only
 changes when you run `cargo update`.
 
-The latest tagged release is `V0.0.004` (Cargo `0.0.4`). It is older than this
-README: it has no `bindings/` directory and none of the changes listed under
-"Unreleased" in the [changelog](CHANGELOG.md), so some examples above do not
-compile against it. If you do not need those, pin the tag instead:
+The latest tagged release is `V0.0.00401` (Cargo `0.0.401`). To stay on it, pin
+the tag instead of the branch:
 
 ```toml
 [dependencies]
-strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.004" }
+strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.00401" }
 ```
 
-The older `v0.1.0` tag is historical and sorts ahead of `V0.0.001`,
-`V0.0.002`, `V0.0.003`, and `V0.0.004`.
+Anything listed under "Unreleased" in the [changelog](CHANGELOG.md) is newer
+than that tag and needs `main`. The older `v0.1.0` tag is historical and sorts
+ahead of every `V0.0` release.
 
 To test unreleased changes locally, clone the repository into a directory
 named `Strfence` beside your project:

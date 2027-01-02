@@ -4,11 +4,14 @@ import array
 import ast
 import codecs
 import contextlib
+import ctypes
+import enum
 import gc
 import inspect
 import io
 import itertools
 from pathlib import Path
+import pickle
 import sys
 import threading
 import time
@@ -168,6 +171,63 @@ class TestCoreTruncateAndChunk(unittest.TestCase):
         self.assertEqual(list(it), ["ab", "cd", "ef"])
 
 
+class TestSubclassInputs(unittest.TestCase):
+    """A `str` or `bytes` subclass instance is read as the text it holds and never kept."""
+
+    class Text(str):
+        pass
+
+    class Data(bytes):
+        pass
+
+    def test_text_is_a_plain_str_whether_or_not_it_was_cut(self):
+        class Color(str, enum.Enum):
+            RED = "red"  # formats as "Color.RED", which no budget of 3 bytes allows
+
+        long = "x" * 9000  # `bytes` prefixes above 4096 bytes are kept by reference
+        for data, plain in (
+            (Color.RED, "red"),
+            (self.Text("red"), "red"),
+            (self.Data(b"red"), b"red"),
+            (self.Text(""), ""),
+            (self.Data(b""), b""),
+            (self.Text(long), long),
+            (self.Data(long.encode("utf-8")), long),
+        ):
+            for cap in (0, 2, 3, 5000, 9000):
+                for clamp in (strfence.truncate, strfence.json.clamp_json, strfence.cstr.clamp_until_nul_plan):
+                    with self.subTest(type=type(data).__name__, cap=cap, clamp=clamp.__name__):
+                        res = clamp(data, cap)
+                        self.assertIs(type(res.text), str)
+                        self.assertEqual(res, clamp(plain, cap))
+            for output in ("str", "bytes"):
+                self.assertEqual(
+                    list(strfence.chunk(data, 4, output=output)),
+                    list(strfence.chunk(plain, 4, output=output)),
+                )
+
+    def test_an_input_that_owns_its_result_is_collected(self):
+        class Marker:
+            """Stands in for its owner: a `bytes` subclass instance has no weak references."""
+
+        for make in (self.Text, lambda text: self.Data(text.encode("utf-8"))):
+            for attach in (
+                lambda owner: strfence.truncate(owner, 9000),
+                lambda owner: strfence.truncate(owner, 5000),
+                lambda owner: strfence.chunk(owner, 4),
+                lambda owner: strfence.chunk(owner, 4, output="bytes"),
+            ):
+                refs = []
+                for _ in range(20):
+                    owner = make("x" * 9000)
+                    owner.marker = Marker()
+                    owner.kept = attach(owner)
+                    refs.append(weakref.ref(owner.marker))
+                    del owner
+                    gc.collect()
+                self.assertEqual([ref() for ref in refs if ref() is not None], [])
+
+
 class TestValidationErrorsAndBuffers(unittest.TestCase):
     def test_lone_surrogates_rejected_without_leaking_payload(self):
         for bad in ("\ud800", f"{CANARY}\udfff", f"prefix\ud800{CANARY}"):
@@ -242,6 +302,11 @@ class TestValidationErrorsAndBuffers(unittest.TestCase):
             with self.subTest(bad_buf=repr(bad_buf)):
                 with self.assertRaises(BufferError):
                     strfence.truncate(bad_buf, 2)
+
+        # The README's way to lend a `ctypes` array, which is not accepted as it is.
+        c_buf = ctypes.create_string_buffer(16)
+        strfence.cstr.write_cstr_prefix(memoryview(c_buf).cast("B"), "hi")
+        self.assertEqual(c_buf.value, b"hi")
 
         released = memoryview(b"hello")
         released.release()
@@ -1066,13 +1131,19 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
         self.assertEqual(py_typed_path.read_text(encoding="utf-8"), "")
         tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
 
-        top_defs = {}
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-                top_defs[node.name] = node
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                top_defs[node.target.id] = node
+        def stub_defs(body):
+            # What a stub module defines, by name. `from .x import y as y` is a re-export.
+            defs = {}
+            for node in body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    defs[node.name] = node
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    defs[node.target.id] = node
+                elif isinstance(node, ast.ImportFrom):
+                    defs.update((a.asname, node) for a in node.names if a.asname == a.name)
+            return defs
 
+        top_defs = stub_defs(tree.body)
         for name in strfence.__all__:
             self.assertIn(name, top_defs, f"missing {name} in __init__.pyi")
         self.assertEqual(sorted(strfence.__all__), sorted(set(strfence.__all__)))
@@ -1199,16 +1270,15 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "io",
         )
         nested_classes = []
+        stub_trees = [tree]
         for sub_name in submodules:
             sub_mod = getattr(strfence, sub_name)
-            stub_cls = top_defs[sub_name]
-            self.assertIsInstance(stub_cls, ast.ClassDef)
-            stub_entries = {}
-            for n in stub_cls.body:
-                if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
-                    stub_entries[n.name] = n
-                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
-                    stub_entries[n.target.id] = n
+            # Each submodule has a stub file of its own, or a type checker rejects
+            # `import strfence.json`.
+            self.assertIsInstance(top_defs[sub_name], ast.ImportFrom, sub_name)
+            sub_path = pyi_path.with_name(f"{sub_name}.pyi")
+            stub_trees.append(ast.parse(sub_path.read_text(encoding="utf-8")))
+            stub_entries = stub_defs(stub_trees[-1].body)
             runtime_entries = {
                 k: v for k, v in vars(sub_mod).items() if not k.startswith("_")
             }
@@ -1255,8 +1325,8 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
         # `deliver` helper writes unchecked bytes to the sink, so it is not a Python method.
         self.assertIs(strfence.ChunkWriter, strfence.io.ChunkWriter)
         self.assertFalse(hasattr(strfence.io.ChunkWriter, "deliver"))
-        self.assertIsInstance(top_defs["ChunkWriter"], ast.AnnAssign)
-        self.assertIn("ChunkWriter", {n.name for n in top_defs["io"].body if isinstance(n, ast.ClassDef)})
+        # A variable of type `Type[...]` is no class to a type checker, so the stub imports it.
+        self.assertEqual(getattr(top_defs["ChunkWriter"], "module", None), "io")
         class_checks.extend(nested_classes)
         for qualname, rt_cls, stub_cls in class_checks:
             stub_members = {
@@ -1291,6 +1361,18 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
                 rt_members <= stub_members,
                 f"{qualname}: runtime-only members {rt_members - stub_members} missing from the stub",
             )
+            # A class that Python code can construct declares the same constructor: the names in
+            # order, and how many of them are required.
+            ctors = [n for n in stub_cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+            self.assertEqual(len(ctors), int(rt_cls.__text_signature__ is not None), qualname)
+            for ctor in ctors:
+                params = inspect.signature(rt_cls).parameters.values()
+                self.assertEqual(stub_args(ctor)[1:], runtime_params(rt_cls), qualname)
+                self.assertEqual(
+                    len(ctor.args.args) - 1 - len(ctor.args.defaults),
+                    sum(p.default is p.empty for p in params),
+                    f"{qualname}: required constructor parameters",
+                )
             # Every ordinary method keeps its parameter shape. `self` is dropped on both sides
             # because PyO3 exposes it positional-only; dunders follow PyO3's own conventions
             # (`__eq__` is `(self, value, /)`) and properties are descriptors at runtime.
@@ -1306,6 +1388,34 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
                     runtime_params(getattr(rt_cls, n.name), drop_self=not is_static),
                     f"{qualname}.{n.name}",
                 )
+
+        # Inside a class, an annotation finds an earlier member first: after a property named
+        # `bytes`, `-> bytes` means that property and not the type.
+        for cls in (n for t in stub_trees for n in ast.walk(t) if isinstance(n, ast.ClassDef)):
+            members = set()
+            for n in cls.body:
+                if isinstance(n, ast.FunctionDef):
+                    hints = [a.annotation for a in (*n.args.args, *n.args.kwonlyargs)] + [n.returns]
+                    used = {m.id for h in hints if h for m in ast.walk(h) if isinstance(m, ast.Name)}
+                    self.assertFalse(used & (members - {n.name}), f"{cls.name}.{n.name}")
+                    members.add(n.name)
+
+        # The stub accepts every mutable buffer that the README names as an input.
+        aliases = {n.targets[0].id: ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)}
+        for alias in ("ReadableBuffer", "WritableBuffer", "TextInput"):
+            for exporter in ("bytearray", "memoryview", "array.array[int]", "mmap.mmap"):
+                self.assertIn(exporter, aliases[alias], alias)
+
+    def test_submodule_members_are_found_by_their_module_name(self):
+        for sub_name in ("preview", "utf16", "json", "csv", "url", "xml", "cstr", "hygiene", "writer", "io"):
+            module = getattr(strfence, sub_name)
+            self.assertEqual(module.__name__, f"strfence.{sub_name}")
+            for name, obj in vars(module).items():
+                if callable(obj) and not name.startswith("_"):
+                    with self.subTest(member=f"{sub_name}.{name}"):
+                        # `strfence.json.clamp_json` must not claim to live in the stdlib's `json`.
+                        self.assertIs(inspect.getmodule(obj), module)
+                        self.assertIs(pickle.loads(pickle.dumps(obj)), obj)
 
 
 class TestParityAdditions(unittest.TestCase):
@@ -2427,10 +2537,13 @@ class TestIoAdapters(unittest.TestCase):
                 read(io.BytesIO(lossy), 64, errors=errors)
 
         # Every opt-in handler yields exactly what bytes.decode yields for the same bytes,
-        # including the exception raised by an encode-only handler.
+        # including the exception raised by an encode-only handler. Only the message of a
+        # `UnicodeDecodeError` differs: it quotes the input, which strfence leaves out.
         def outcome(call):
             try:
                 return "ok", call()
+            except UnicodeDecodeError as exc:
+                return "raises", type(exc), exc.encoding, exc.start, exc.end, exc.reason
             except Exception as exc:  # the stdlib result is the oracle, whatever it is
                 return "raises", type(exc), str(exc)
 
@@ -2465,6 +2578,18 @@ class TestIoAdapters(unittest.TestCase):
         # A handler registered with codecs.register_error is honoured like any other.
         codecs.register_error("strfence_test_drop", lambda exc: ("", exc.end))
         self.assertEqual(read(io.BytesIO(b"a\xffb\xffc"), 64, errors="strfence_test_drop"), "abc")
+
+        # A handler that rejects the input does not hand all of it to whoever logs the error.
+        def reraise(exc):
+            raise exc
+
+        codecs.register_error("strfence_test_reraise", reraise)
+        secret = CANARY.encode("utf-8") + b"\xff"
+        for handler in ("surrogatepass", "strfence_test_reraise"):
+            with self.subTest(handler=handler), self.assertRaises(UnicodeDecodeError) as ctx:
+                read(io.BytesIO(secret), 64, errors=handler)
+            self.assertEqual((ctx.exception.start, ctx.exception.object), (len(CANARY), b""))
+            self.assertNotIn(CANARY, repr(ctx.exception) + str(ctx.exception))
 
         # The input ceiling applies to the raw bytes in lossy mode too.
         with self.assertRaises(strfence.InputLimitExceededError) as ctx:

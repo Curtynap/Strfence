@@ -101,6 +101,10 @@ impl ChunkCore {
                 strfence::chunk_str(slice, max_bytes).map(|_| ())
             });
             validate.map_err(|err| chunk_error_to_py(py, err))?;
+            if !py_str.is_exact_instance_of::<PyString>() {
+                // SAFETY: `keep` is still alive and its UTF-8 buffer is immutable.
+                return Self::from_copy(py, unsafe { view.as_str() }, max_bytes);
+            }
             return Ok(Self {
                 backing: ChunkBacking::PyStr {
                     keep,
@@ -122,6 +126,11 @@ impl ChunkCore {
                 strfence::chunk_utf8(bytes, max_bytes).map(|_| ())
             });
             validate.map_err(|err| chunk_error_to_py(py, err))?;
+            if !py_bytes.is_exact_instance_of::<PyBytes>() {
+                // SAFETY: `chunk_utf8` validated all of `raw`, which never changes.
+                let text = unsafe { core::str::from_utf8_unchecked(raw) };
+                return Self::from_copy(py, text, max_bytes);
+            }
             return Ok(Self {
                 backing: ChunkBacking::PyBytes {
                     keep,
@@ -147,6 +156,19 @@ impl ChunkCore {
                 text: text.into_boxed_str(),
                 offset: 0,
                 limit: max_bytes,
+            },
+        })
+    }
+
+    /// Copies the text of a `str` or `bytes` subclass instance. That object can refer back to the
+    /// iterator, and the garbage collector could not see the cycle if the iterator kept it.
+    fn from_copy(py: Python<'_>, text: &str, limit: usize) -> PyResult<Self> {
+        let text = copy_str(text).map_err(|err| err.into_py(py))?;
+        Ok(Self {
+            backing: ChunkBacking::Owned {
+                text: text.into_boxed_str(),
+                offset: 0,
+                limit,
             },
         })
     }
@@ -424,22 +446,15 @@ impl StreamClamper {
         let first_dropped = &mut self.first_dropped_byte;
 
         let res = with_read_bytes(py, data, move |chunk| -> Result<(), PushFailure> {
+            let take = chunk.len().min(max_bytes.saturating_sub(prefix.len()));
+            // Reserve first: a push that runs out of memory must not count the chunk.
+            prefix
+                .try_reserve(take)
+                .map_err(|_| PushFailure::OutOfMemory)?;
             validator.push(chunk).map_err(PushFailure::Utf8)?;
-            if chunk.is_empty() {
-                return Ok(());
-            }
-            let room = max_bytes.saturating_sub(prefix.len());
-            if room > 0 {
-                let take = chunk.len().min(room);
-                prefix
-                    .try_reserve(take)
-                    .map_err(|_| PushFailure::OutOfMemory)?;
-                prefix.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() && first_dropped.is_none() {
-                    *first_dropped = Some(chunk[take]);
-                }
-            } else if first_dropped.is_none() {
-                *first_dropped = Some(chunk[0]);
+            prefix.extend_from_slice(&chunk[..take]);
+            if first_dropped.is_none() {
+                *first_dropped = chunk.get(take).copied();
             }
             Ok(())
         })?;
@@ -803,6 +818,23 @@ thread_local! {
     static EXPECT_PANIC: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Keeps the message of a panic that `guard_scratch` expects off stderr.
+///
+/// The extension links its own copy of `std`, so the hook sees only panics raised inside it, and
+/// it passes every other one on. Module import installs it, attached to the interpreter: no other
+/// thread can fork then, which would leave the hook's lock held for good in the child.
+fn quiet_expected_panics() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = take_hook();
+        set_hook(Box::new(move |info| {
+            if !EXPECT_PANIC.get() {
+                previous(info);
+            }
+        }));
+    });
+}
+
 /// Runs `step` on a core chunker, reporting modified lent scratch as a fault.
 ///
 /// In safe Rust nothing can write scratch the core borrows exclusively, so the core treats text
@@ -815,17 +847,6 @@ fn guard_scratch<T>(
     if !lent {
         return step();
     }
-    // Keep the panic message off stderr. The extension links its own copy of `std`, so this hook
-    // sees only panics raised inside it, and it passes every other one on.
-    static QUIET_HOOK: Once = Once::new();
-    QUIET_HOOK.call_once(|| {
-        let previous = take_hook();
-        set_hook(Box::new(move |info| {
-            if !EXPECT_PANIC.get() {
-                previous(info);
-            }
-        }));
-    });
     EXPECT_PANIC.set(true);
     let outcome = catch_unwind(AssertUnwindSafe(step));
     EXPECT_PANIC.set(false);
@@ -955,6 +976,7 @@ impl StreamChunker {
 
 /// Registers streaming classes on the Python module.
 pub fn register_stream(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    quiet_expected_panics();
     m.add_class::<ChunkIterator>()?;
     m.add_class::<BytesChunkIterator>()?;
     m.add_class::<Utf8StreamValidator>()?;

@@ -16,7 +16,8 @@ use pyo3::{PyTraverseError, PyVisit};
 use strfence::stream::{Utf8StreamValidator, clamp_prefix_end};
 
 use crate::error::{
-    input_limit_exceeded_to_py, stream_chunk_error_to_py, stream_utf8_error_to_py, utf8_error_to_py,
+    input_limit_exceeded_to_py, sanitize_unicode_decode_error, stream_chunk_error_to_py,
+    stream_utf8_error_to_py, utf8_error_to_py,
 };
 use crate::input::copy_bytes_like;
 use crate::results::{OwnedStreamClamp, new_py_bytes, new_py_str};
@@ -183,7 +184,8 @@ fn read_bytes_stream(
 /// first invalid byte raises `StrfenceUtf8Error` and nothing further is read. Any other
 /// stdlib error handler (`"replace"`, `"ignore"`, `"surrogateescape"`, a name registered with
 /// `codecs.register_error`, ...) is opt-in; the bounded input bytes are then decoded by
-/// `CPython`'s own decoder, so the result equals `data.decode("utf-8", errors)`. Unknown
+/// `CPython`'s own decoder, so the result equals `data.decode("utf-8", errors)`. A
+/// `UnicodeDecodeError` from a handler that rejects the input has an empty `object`. Unknown
 /// handler names raise `LookupError` before anything is read.
 ///
 /// Reader contract: each `read(n)` must return a bytes-like object; `None` (a non-blocking raw
@@ -209,7 +211,9 @@ fn read_utf8_stream(
             py.import("codecs")?
                 .call_method1("lookup_error", (errors,))?;
             let bytes = read_bytes_stream(py, reader, limit)?;
-            let decoded = new_py_bytes(py, &bytes)?.call_method1("decode", ("utf-8", errors))?;
+            let decoded = new_py_bytes(py, &bytes)?
+                .call_method1("decode", ("utf-8", errors))
+                .map_err(|err| sanitize_unicode_decode_error(py, err))?;
             Ok(decoded.cast_into::<PyString>()?.unbind())
         }
     }
