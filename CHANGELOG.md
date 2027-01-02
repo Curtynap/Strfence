@@ -38,6 +38,17 @@ publishing remains disabled.
   written by hand or follows from the rules that the oracle checks. The property
   suite and the allocation tests cover both functions.
 
+### Fixed in `bindings/python/`
+
+- **Text that could not be delivered is no longer lost without notice:** if
+  Python runs out of memory while `StreamChunker` or `ChunkWriter.recover()`
+  hands over text that has already left the chunker, every later call raises
+  `MemoryError` too. Before, a caller that handled the error could finish the
+  stream without learning that a chunk was missing.
+- **Importing in a second interpreter** of the same process raises
+  `ImportError`. It used to raise `PanicException`, which `except Exception`
+  does not catch.
+
 ## V0.0.00401 · 2027-01-01
 
 Fifth official GitHub release, and the first with C and Python bindings. The

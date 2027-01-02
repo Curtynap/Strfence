@@ -50,7 +50,7 @@ create_exception!(
     strfence,
     LimitTooSmallError,
     ChunkError,
-    "Raised when a Unicode scalar or a fenced code block needs a larger limit than the one passed to `chunk_markdown()`; exposes `offset`, `required`, and `limit`."
+    "Raised when a Unicode scalar or a fenced code block needs a larger limit than the one passed to `chunk_markdown()`; exposes `offset`, `required`, and `limit`. `required` is the smallest limit for the text at `offset`; later text can need more, so retry in a loop."
 );
 
 create_exception!(

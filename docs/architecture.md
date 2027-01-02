@@ -335,8 +335,9 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`);
   the byte-stream classes take byte buffers only. It releases the GIL
   (`py.detach`) across validation, clamping, writing, and streaming pushes.
-  `str`, `bytes`, and a `memoryview` of `bytes` are read in place. Every other
-  exporter can be rewritten by another thread meanwhile, so
+  `str`, `bytes`, and a `memoryview` of `bytes` are read in place; only `chunk()`
+  and `chunk_markdown()`, whose iterators outlive the call, copy a `memoryview`.
+  Every other exporter can be rewritten by another thread meanwhile, so
   `bindings/python/src/input.rs` copies it into private memory and validates only
   the copy; no unchecked `&str` is ever built over memory that Python code can
   still write. The binding retains large immutable `bytes` prefixes without copying

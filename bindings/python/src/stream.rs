@@ -826,6 +826,13 @@ impl ChunkerCore {
         .map_err(|fault| self.latch(fault))
     }
 
+    /// Fails the stream because text that left the chunker never reached Python. A caller that
+    /// handles the error could otherwise go on without noticing the gap.
+    pub(crate) fn lose_output(&mut self, err: PyErr) -> PyErr {
+        self.latch(ChunkerFault::OutOfMemory);
+        err
+    }
+
     fn latch(&mut self, fault: ChunkerFault) -> PyErr {
         self.fault = Some(fault);
         self.state = ChunkerState::Failed;
@@ -1013,7 +1020,8 @@ impl StreamChunker {
     ) -> PyResult<Py<PyAny>> {
         let mode = ChunkOutput::parse(output)?;
         let step = self.core.run(py, Some(data), ChunkerOp::Push)?;
-        let list = chunks_to_pylist(py, step.chunks, mode)?;
+        let list =
+            chunks_to_pylist(py, step.chunks, mode).map_err(|err| self.core.lose_output(err))?;
         match step.result {
             Ok(_) => Ok(list.unbind().into_any()),
             Err(err) => Err(stream_chunk_error_to_py(py, err, Some(&list))),
@@ -1040,6 +1048,7 @@ impl StreamChunker {
             .recover()?
             .map(|part| mode.build(py, part.as_bytes()))
             .transpose()
+            .map_err(|err| self.core.lose_output(err))
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -1065,7 +1074,8 @@ impl StreamChunker {
     fn drain(&mut self, py: Python<'_>, output: &str, op: ChunkerOp) -> PyResult<Py<PyAny>> {
         let mode = ChunkOutput::parse(output)?;
         let step = self.core.run(py, None, op)?;
-        let list = chunks_to_pylist(py, step.chunks, mode)?;
+        let list =
+            chunks_to_pylist(py, step.chunks, mode).map_err(|err| self.core.lose_output(err))?;
         match step.result {
             Ok(_) => Ok(list.unbind().into_any()),
             Err(err) => Err(stream_chunk_error_to_py(py, err, None)),
