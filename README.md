@@ -67,8 +67,9 @@ demand much more:
   document into messages, such as a long LLM answer for a chat app. It breaks
   between blocks or lines where it can. A code block that has to be split is
   closed in one message and reopened in the next, inside the same list item or
-  quote, and the added lines count toward the limit. `clamp_str_markdown` makes
-  a single preview the same way.
+  quote. A split list keeps its levels, and a split table repeats its header. All
+  of this counts toward the limit. `clamp_str_markdown` makes a single preview,
+  and closes a code block that it cuts.
 - **Budgets where escaping, quoting, UTF-16 units, or NUL bytes break raw
   clamping:** `json` enforces RFC 8259 JSON-escaped byte caps (where `\0`
   expands 6x to `\u0000` and `"` expands 2x) in one `O(max_escaped_bytes)`
@@ -266,13 +267,14 @@ assert_eq!(
 
 ## Split Markdown into messages
 
-`chunk_str_markdown` returns pieces that each render on their own. Here the limit
-falls inside a code block:
+`chunk_str_markdown` returns pieces that each render on their own. Here a code
+block is too long for one message:
 
 ```rust
 use strfence::markdown::chunk_str_markdown;
 
-let answer = "Run the checks:\n\n```sh\ncargo fmt --check\ncargo test\n```\n\nThen push.\n";
+let answer =
+    "Run the checks:\n\n```sh\ncargo fmt --check\ncargo clippy\ncargo test\n```\n\nThen push.\n";
 let messages: Vec<String> = chunk_str_markdown(answer, 48)
     .unwrap()
     .map(|chunk| chunk.to_string())
@@ -281,7 +283,7 @@ assert_eq!(
     messages,
     [
         "Run the checks:\n\n```sh\ncargo fmt --check\n```",
-        "```sh\ncargo test\n```\n\nThen push.\n",
+        "```sh\ncargo clippy\ncargo test\n```\n\nThen push.\n",
     ],
 );
 ```
@@ -296,11 +298,14 @@ that counts those.
 `clamp_str_markdown_for_suffix` and start the suffix with a line break: a closing
 fence has to be alone on its line.
 
-The scanner follows the CommonMark rules for blocks. A chunk that starts inside
-a list item repeats the list marker when its text would otherwise read as
-something else, such as code. Emphasis, links and inline code are not repaired
-when a long paragraph has to be cut, and neither is an HTML block longer than a
-chunk. The function's documentation lists these exceptions.
+The scanner follows the CommonMark rules for blocks, and those of GitHub Flavored
+Markdown for tables. A table or code block that fits in one message is not split.
+A message that starts inside a list item repeats the list markers, so the rest of
+the list keeps its level, and one that starts inside a table repeats the table's
+first two rows. Markers and rows that would take more than half of the limit are
+left out. Emphasis, links and inline code are not repaired when a long paragraph
+has to be cut, and neither is an HTML block longer than a message. The function's
+documentation lists these exceptions.
 
 ## Chunk a live stream
 

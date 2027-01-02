@@ -7,8 +7,9 @@
 //! [`MarkdownPiece::body`] plus the closing fence its `Display` output adds.
 //!
 //! [`chunk_str_markdown`] splits a whole document instead, for example into chat
-//! messages. Each [`MarkdownChunk`] closes the code block it splits, and the next one
-//! reopens it. The rest of this page describes both, except where it says otherwise.
+//! messages. Each [`MarkdownChunk`] renders on its own like its part of the document: a
+//! split code block is closed and reopened, a list keeps its levels, and a table repeats
+//! its header. The rest of this page describes both, except where it says otherwise.
 //!
 //! Breaks are chosen in this order:
 //!
@@ -21,14 +22,18 @@
 //!    the line's own part fills at least half of the budget and the cut is not in a tag.
 //! 4. The last line end, however short.
 //!
-//! A chunk also cuts a long code line at whitespace, and keeps the rest in its block.
-//! When no earlier line fits at all, any line can be cut, not only a paragraph. A word
-//! that would fit whole in the next chunk, such as a link, is not split.
+//! Chunks differ in a few points. A table or code block that does not fit in the rest of
+//! a chunk starts the next one if it fits whole there. The start of an item or other
+//! block outside the current list item is preferred to any place inside that item. A long
+//! code line is cut at whitespace too, and the rest stays in its block. When no earlier
+//! line fits at all, any line can be cut, not only a paragraph. A word that would fit
+//! whole in the next chunk, such as a link, is not split.
 //!
 //! The scanner follows the `CommonMark` rules for block structure: block quotes,
-//! lists, paragraphs, indented code, fences and HTML blocks. A fence inside a list
-//! item or block quote is closed with the indentation and `>` markers it needs.
-//! LF, CRLF and a bare CR all end a line.
+//! lists, paragraphs, indented code, fences and HTML blocks. Chunks also follow the
+//! rules of GitHub Flavored Markdown for tables. A fence inside a list item or block
+//! quote is closed with the indentation and `>` markers it needs. LF, CRLF and a bare CR
+//! all end a line.
 //!
 //! A break never falls inside an HTML comment, or inside another HTML block that
 //! only its end marker closes, such as `<pre>` or `<script>`. The text ends before it
@@ -40,7 +45,9 @@
 //! before it, even one made up only of link reference definitions.
 //!
 //! Inline code, emphasis, links and inline HTML tags are not repaired when a line
-//! has to be cut. A preview ends before the first line nested more than 32 containers
+//! has to be cut, and a cut between two scalars can separate an accent or a combined
+//! emoji. A link such as `[text][name]` needs its definition in the same preview or
+//! chunk. A preview ends before the first line nested more than 32 containers
 //! deep, and a chunk holds such a line on its own.
 //!
 //! ```
@@ -274,7 +281,20 @@ enum Kind {
     FenceClose,
     Html,
     IndentedCode,
+    /// The delimiter row that turns the line before it into a table's header.
+    TableRule,
     Other,
+}
+
+/// The table in an open paragraph. Headers and rows extend it as far as the scanner goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Table {
+    /// The paragraph held a table that has ended.
+    No,
+    /// A delimiter row would make the last line a header. Its text starts here.
+    Header(usize),
+    /// The last line was a row of the table whose header starts here.
+    Row(usize),
 }
 
 /// A position in one line, in bytes and in tab-expanded columns.
@@ -327,8 +347,16 @@ impl<'a> Cursor<'a> {
     /// Skips leading whitespace and returns its width in columns.
     fn skip_indent(&mut self) -> usize {
         let start = self.column;
-        while self.eat_column() {}
-        self.column - start
+        loop {
+            self.column += match self.line.get(self.pos) {
+                Some(b' ') => 1,
+                Some(b'\t') if self.tab > 0 => self.tab,
+                Some(b'\t') => 4 - self.column % 4,
+                _ => return self.column - start,
+            };
+            self.tab = 0;
+            self.pos += 1;
+        }
     }
 
     /// Consumes `count` bytes that are one column wide each.
@@ -355,8 +383,23 @@ struct Scanner<'a> {
     comment: Option<usize>,
     /// Whether the last line extended the paragraph before it.
     continues: bool,
+    /// Valid while a paragraph is open.
+    table: Table,
     /// Set for good once a line nests deeper than `MAX_DEPTH`.
     lost: bool,
+}
+
+/// Compares what the next lines depend on.
+impl PartialEq for Scanner<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.stack[..self.depth] == other.stack[..other.depth]
+            && self.paragraph == other.paragraph
+            && (!self.paragraph || self.table == other.table)
+            && self.fence == other.fence
+            && self.html == other.html
+            && self.comment == other.comment
+            && self.lost == other.lost
+    }
 }
 
 impl<'a> Scanner<'a> {
@@ -369,30 +412,36 @@ impl<'a> Scanner<'a> {
             html: None,
             comment: None,
             continues: false,
+            table: Table::No,
             lost: false,
         }
     }
 
-    /// Returns whether no block is open.
-    const fn is_empty(&self) -> bool {
-        self.depth == 0
-            && !self.paragraph
-            && self.fence.is_none()
-            && self.html.is_none()
-            && self.comment.is_none()
-    }
-
     /// Becomes a copy of `other`, without copying the unused part of the stack.
     fn copy_from(&mut self, other: &Self) {
+        // Few lines have more containers, and a fixed number needs no call to copy.
+        const USUAL: usize = 4;
         let depth = other.depth;
-        self.stack[..depth].copy_from_slice(&other.stack[..depth]);
+        self.stack[..USUAL].copy_from_slice(&other.stack[..USUAL]);
+        if depth > USUAL {
+            self.stack[USUAL..depth].copy_from_slice(&other.stack[USUAL..depth]);
+        }
         self.depth = depth;
         self.paragraph = other.paragraph;
         self.fence = other.fence;
         self.html = other.html;
         self.comment = other.comment;
         self.continues = other.continues;
+        self.table = other.table;
         self.lost = other.lost;
+    }
+
+    /// Returns where the header of the table that the last line belongs to starts.
+    const fn table(&self) -> Option<usize> {
+        match self.table {
+            Table::Row(header) if self.paragraph => Some(header),
+            _ => None,
+        }
     }
 
     /// Returns whether text after the current line keeps its own meaning.
@@ -485,10 +534,13 @@ impl<'a> Scanner<'a> {
         self.depth = matched;
         self.paragraph = lazy && all_matched;
         let mut opened = false;
+        let mut text;
+        let mut indent;
         let kind = loop {
             let mut ahead = cursor;
-            let indent = ahead.skip_indent();
+            indent = ahead.skip_indent();
             let rest = ahead.rest();
+            text = ahead.pos;
             if rest.is_empty() {
                 self.paragraph = false;
                 self.comment = None;
@@ -549,7 +601,23 @@ impl<'a> Scanner<'a> {
         }
         self.paragraph = true;
         self.comment = open_comment(line, cursor.pos, start, self.comment);
-        Kind::Other
+        // Rows cannot be indented like code, or lack the markers of their containers.
+        let aligned = all_matched && indent <= 3;
+        let row = &line[text..];
+        let (table, kind) = match self.table {
+            Table::Header(header)
+                if self.continues && aligned && opens_table(&input.as_bytes()[header..], row) =>
+            {
+                (Table::Row(header), Kind::TableRule)
+            }
+            Table::Row(_) if self.continues && aligned && !needs_paragraph(row) => {
+                (self.table, Kind::Other)
+            }
+            Table::Row(_) | Table::No if self.continues => (Table::No, Kind::Other),
+            _ => (Table::Header(start + text), Kind::Other),
+        };
+        self.table = table;
+        kind
     }
 
     /// Feeds a line to the open fence or HTML block, if there is one.
@@ -613,6 +681,32 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// Returns the offset of the first line terminator in `bytes`.
+fn line_break(bytes: &[u8]) -> Option<usize> {
+    find_any(bytes, *b"\n\r")
+}
+
+/// Returns the offset of the first of `targets` in `bytes`, looking at eight bytes at once.
+#[inline]
+fn find_any<const N: usize>(bytes: &[u8], targets: [u8; N]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    let mut rest = bytes;
+    while let Some((word, after)) = rest.split_first_chunk() {
+        let word = u64::from_le_bytes(*word);
+        // The lowest high bit that a target sets is in its first byte in `word`.
+        let found = targets.iter().fold(0, |found, &target| {
+            let zeros = word ^ (ONES * u64::from(target));
+            found | zeros.wrapping_sub(ONES) & !zeros
+        }) & (ONES << 7);
+        if found != 0 {
+            return Some(bytes.len() - rest.len() + found.trailing_zeros() as usize / 8);
+        }
+        rest = after;
+    }
+    let offset = rest.iter().position(|byte| targets.contains(byte))?;
+    Some(bytes.len() - rest.len() + offset)
+}
+
 fn is_blank(line: &[u8]) -> bool {
     line.iter().all(|&b| b == b' ' || b == b'\t')
 }
@@ -622,6 +716,48 @@ fn fence_run(line: &[u8]) -> Option<(u8, usize, &[u8])> {
     let marker = *line.first()?;
     let len = line.iter().take_while(|&&b| b == marker).count();
     ((marker == b'`' || marker == b'~') && len >= 3).then(|| (marker, len, &line[len..]))
+}
+
+/// Returns whether `rule` is a delimiter row for the header at the start of `text`.
+fn opens_table(text: &[u8], rule: &[u8]) -> bool {
+    if !matches!(rule.first(), Some(b'|' | b':' | b'-')) {
+        return false;
+    }
+    let is_rule = |cell: &[u8]| {
+        let cell = cell.trim_ascii();
+        let dashes = cell.strip_prefix(b":").unwrap_or(cell);
+        let dashes = dashes.strip_suffix(b":").unwrap_or(dashes);
+        !dashes.is_empty() && dashes.iter().all(|&b| b == b'-')
+    };
+    let rule = rule.trim_ascii();
+    let cells = rule.strip_prefix(b"|").unwrap_or(rule);
+    let cells = cells.strip_suffix(b"|").unwrap_or(cells);
+    if cells.len() == rule.len() && !cells.contains(&b'|')
+        || !cells.split(|&b| b == b'|').all(is_rule)
+    {
+        return false;
+    }
+    let header = text[..line_break(text).unwrap_or(text.len())].trim_ascii();
+    let pipes = |row: &[u8]| {
+        let escaped = |at: usize| at > 0 && row[at - 1] == b'\\';
+        let pipe = |at: &usize| row[*at] == b'|' && !escaped(*at);
+        (0..row.len()).filter(pipe).count()
+    };
+    let inner = header.strip_prefix(b"|").unwrap_or(header);
+    let closed = inner.ends_with(b"|") && !inner.ends_with(b"\\|");
+    header.contains(&b'|')
+        && pipes(inner) + usize::from(!closed) == cells.split(|&b| b == b'|').count()
+}
+
+/// Returns whether `line` starts a list or an HTML block on its own, but not in a paragraph.
+fn needs_paragraph(line: &[u8]) -> bool {
+    match line.first() {
+        Some(b'<') => html_start(line, false).is_some(),
+        Some(b'0'..=b'9' | b'+' | b'-' | b'*') => {
+            eat_list_marker(&mut Cursor::new(line), 0, false).is_some()
+        }
+        _ => false,
+    }
 }
 
 fn is_heading(line: &[u8]) -> bool {
@@ -637,8 +773,8 @@ fn is_setext_underline(line: &[u8]) -> bool {
 fn is_thematic_break(line: &[u8]) -> bool {
     let marker = line[0];
     matches!(marker, b'*' | b'-' | b'_')
-        && line.iter().filter(|&&b| b == marker).nth(2).is_some()
         && line.iter().all(|&b| b == marker || b == b' ' || b == b'\t')
+        && line.iter().filter(|&&b| b == marker).nth(2).is_some()
 }
 
 /// Consumes a list marker and its padding, and returns the item's content width.
@@ -686,7 +822,7 @@ fn eat_list_marker(
 ///
 /// Skips backslash escapes and code spans that close on the same line.
 fn open_comment(line: &[u8], from: usize, base: usize, open: Option<usize>) -> Option<usize> {
-    if open.is_none() && !line[from..].contains(&b'<') {
+    if open.is_none() && find_any(&line[from..], *b"<").is_none() {
         return None;
     }
     let mut open = open;
@@ -848,7 +984,7 @@ fn cut_in_line<'a>(
         return None;
     }
     // The line may end inside max_bytes but leave no room for the closing fence.
-    if let Some(end) = input[start..limit].find(['\n', '\r']) {
+    if let Some(end) = line_break(&input.as_bytes()[start..limit]) {
         limit = start + end;
     }
     let scan = |end: usize| {
@@ -922,10 +1058,7 @@ fn find_cut(input: &str, max_bytes: usize) -> (usize, Option<Fence<'_>>) {
     let mut before_comment = None;
     let mut previous_end = 0;
 
-    while let Some(offset) = window[start..]
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-    {
+    while let Some(offset) = line_break(&window[start..]) {
         let end = start + offset;
         let before = scanner;
         let kind = scanner.line(input, start, end);

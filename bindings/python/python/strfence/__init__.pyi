@@ -199,10 +199,10 @@ class MarkdownClampResult:
 class MarkdownChunk:
     """One piece of a document split by ``markdown.chunk_markdown``.
 
-    ``text`` is the chunk to show: ``body`` and the fences, list markers, and ``>`` prefixes it
-    needs to stand on its own. ``rendered_len`` is its length in UTF-8 bytes. ``body``,
-    ``start``, ``end``, and ``slice(buf)`` describe the part of the input it carries; joining
-    every ``body`` gives the input back.
+    ``text`` is the chunk to show: ``body`` and the fences, list markers, table header, and
+    ``>`` prefixes it needs to stand on its own. ``rendered_len`` is its length in UTF-8 bytes.
+    ``body``, ``start``, ``end``, and ``slice(buf)`` describe the part of the input it carries;
+    joining every ``body`` gives the input back.
     """
 
     @property

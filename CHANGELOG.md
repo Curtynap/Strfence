@@ -2,12 +2,33 @@
 
 ## Unreleased
 
-### Markdown chunks keep links whole
+### Markdown chunks keep lists, tables and links
 
-- `chunk_str_markdown` no longer splits a word that would fit whole in the next
-  chunk. A link on a line of its own could be cut in two to fill a chunk, which
-  broke it in both. Text without spaces, such as Chinese, is still cut where the
-  limit falls.
+- **Lists keep their levels:** a chunk that starts inside a list item always repeats
+  the markers of that item and of the items around it. Before, it did so only where
+  the text would have read as code or a heading. The rest of a split item could turn
+  into a plain paragraph, and the items nested in it could move up a level.
+- **Tables repeat their header:** a chunk that starts between two rows of a table
+  repeats its header and delimiter row. Before, those rows showed as plain text.
+- **Blocks that fit stay whole:** a table or code block that does not fit in the rest
+  of a chunk starts the next one, if it fits whole there.
+- **Text stays text:** a chunk no longer ends before a line of a paragraph that would
+  start a list, HTML block or link definition on its own, such as `101. is a number`.
+- **Links stay whole:** a word that would fit whole in the next chunk is no longer
+  split. A link on a line of its own could be cut in two to fill a chunk, which broke
+  it in both. Text without spaces, such as Chinese, is still cut where the limit falls.
+
+In 362 README files split at 2,000 bytes, 214 list lines had the wrong level, 53 of 260
+table rows showed as text, and 14 of 1,412 code blocks were split although they would
+fit. Now there are none of these, in 1% more chunks.
+
+### Faster Markdown
+
+- `chunk_str_markdown` takes 2.5 to 3 times fewer instructions at limits of 1,000 to
+  4,096 bytes, and 1.9 times fewer at 280, although it now keeps lists and tables. It no
+  longer scans the whole input before the first chunk, unless a fence is long or deeply
+  nested for the limit, and it scans the lines of most chunks once instead of twice.
+- `clamp_str_markdown` takes 1.4 times fewer.
 
 ### Faster character limits
 
