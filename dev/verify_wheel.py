@@ -190,7 +190,9 @@ def install_and_test(wheel, tests_dir, python=None, verbose=True, installer="pip
             "pkg = pathlib.Path(strfence.__file__).resolve().parent\n"
             "assert pkg.name == 'strfence', pkg\n"
             "assert (pkg / 'py.typed').is_file(), 'py.typed missing'\n"
-            "assert (pkg / '__init__.pyi').is_file(), 'stub missing'\n"
+            "stubs = ['__init__', *strfence._SUBMODULES]\n"
+            "missing = [name for name in stubs if not (pkg / f'{name}.pyi').is_file()]\n"
+            "assert not missing, f'stubs missing: {missing}'\n"
             "assert strfence.__version__, 'version missing'\n"
             "print(strfence.__file__)\n"
         )

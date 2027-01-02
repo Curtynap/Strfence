@@ -406,7 +406,8 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   locked `Cargo.lock`) extension (`strfence._strfence`, built with `maturin`
   or `pip wheel` against `strfence = { path = "../.." }`, targeting CPython
   3.9–3.14 including free-threaded 3.14t) with PEP 561 typing metadata
-  (`py.typed` and `__init__.pyi`) and license files inside every wheel.
+  (`py.typed` and a stub file for each module) and license files inside every
+  wheel.
   Accepts `str` (PEP 393 fast paths) and 1D C-contiguous byte buffers
   (`bytes`, `bytearray`, `memoryview`, `array.array('B')`), reads immutable
   input in place and copies mutable input before validating it, releases the GIL
