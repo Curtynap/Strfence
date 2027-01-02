@@ -4,14 +4,15 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 
 ## Highlights
 
-- **Dual API (`str` + Buffer Protocol):** Every one-shot clamping, inspection, chunking, and encoding function and every incremental encoded writer (`JsonWriter`, `UrlWriter`, `XmlWriter`, `CStrWriter`, `BoundedWriter`) accepts `str` (using PEP 393 ASCII / cached UTF-8 fast paths) and 1D C-contiguous byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`). The byte-stream classes (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, and the binary `ChunkWriter`) accept byte buffers only and raise `TypeError` for `str`. Immutable inputs (`str`, `bytes`, and a `memoryview` of `bytes`) are read in place without copying the full payload; see [mutable inputs](#known-limitations) for the others. Non-contiguous, strided, multi-dimensional, or non-byte buffers are rejected cleanly with `BufferError`. So is a `ctypes` array; pass `memoryview(array).cast("B")` instead.
+- **Dual API (`str` + Buffer Protocol):** Every one-shot clamping, inspection, chunking, and encoding function and every incremental encoded writer (`JsonWriter`, `UrlWriter`, `XmlWriter`, `CStrWriter`, `BoundedWriter`) accepts `str` (using PEP 393 ASCII / cached UTF-8 fast paths) and 1D C-contiguous byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`). The byte-stream classes (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, and the binary `ChunkWriter`) accept byte buffers only and raise `TypeError` for `str`. Immutable inputs (`str`, `bytes`, and a `memoryview` of `bytes`) are read in place without copying the full payload; see [mutable inputs](#known-limitations) for the others. `chunk` and `chunk_markdown` copy every input except a plain `str` or `bytes`, because their iterators outlive the call. Non-contiguous, strided, multi-dimensional, or non-byte buffers are rejected cleanly with `BufferError`. So is a `ctypes` array; pass `memoryview(array).cast("B")` instead.
 - **GIL release:** Native UTF-8 validation, single-pass budget clamping, streaming pushes, and buffer writes release the GIL (`py.detach`).
 - **Fail-closed strict UTF-8 & privacy:**
   - Unpaired UTF-16 surrogates in `str` raise a payload-free `UnicodeEncodeError`.
   - Invalid UTF-8 in byte buffers raises `StrfenceUtf8Error` (a `ValueError` subclass) exposing `.valid_up_to: int` and `.error_len: int | None` without leaking input bytes in exception messages.
   - All result, iterator, writer, and stream `__repr__()` implementations emit metadata only.
 - **PEP 561 typing:** Ships `py.typed` and `.pyi` type stubs, one for the package and one for each submodule, for static type checkers; a unit test keeps the stubs in parity with the compiled module (member names in both directions, plus the parameter shape of every function, method, and constructor, so `output=` is keyword-only in the stub exactly as at runtime).
-- **Zero-copy byte slicing:** Every result exposes `.original_len`, `.was_truncated`, and `.dropped_bytes`. Clamp results and `UntilNulPlan` add `.end` (UTF-8 byte boundary offset), `.text`, and `.slice(buf)`, which returns a zero-copy `memoryview` of the input; `write_*_into`, `write_cstr_prefix*`, and `write_nul_sanitized` results have `.end`, `.written_bytes`, and `.slice(dst)` but no `.text`; incremental-writer results have `.end`, `.text`, and `.bytes` but no `.slice`; `OwnedStreamClamp` (from `clamp_reader`) has only `.text`. Results are frozen, compare by value including their text or bytes, and hash consistently with `__eq__`, so they work in sets and as dictionary keys.
+- **Zero-copy byte slicing:** Every result exposes `.original_len`, `.was_truncated`, and `.dropped_bytes`, except a `MarkdownChunk`, which is one piece of an input that loses nothing. Clamp results, `MarkdownChunk`, and `UntilNulPlan` add `.end` (UTF-8 byte boundary offset), `.text`, and `.slice(buf)`, which returns a zero-copy `memoryview` of the input; `write_*_into`, `write_cstr_prefix*`, and `write_nul_sanitized` results have `.end`, `.written_bytes`, and `.slice(dst)` but no `.text`; incremental-writer results have `.end`, `.text`, and `.bytes` but no `.slice`; `OwnedStreamClamp` (from `clamp_reader`) has only `.text`. Results are frozen, compare by value including their text or bytes, and hash consistently with `__eq__`, so they work in sets and as dictionary keys.
+- **Markdown previews and chunks:** `strfence.markdown.clamp_markdown(data, max_bytes)` cuts Markdown where it still reads well and closes a fenced code block that the cut leaves open. `strfence.markdown.chunk_markdown(data, max_bytes)` splits a whole document, for example into chat messages: each chunk closes the code block it splits, and the next one reopens it. `.text` (also `str(result)`) is what to show. It includes what Strfence adds, such as a closing fence, and its length `.rendered_len` never exceeds `max_bytes`. `.body`, `.end`, `.slice(buf)`, and the `.start` of a chunk describe the part of the input alone; joining the `.body` of every chunk gives the input back.
 - **Pull-based streaming:** `Utf8StreamValidator`, `StreamClamper`, and `StreamChunker` (`push`, `flush`, `finish`, `recover`, `total_bytes`) avoid per-chunk Python callback GIL roundtrips. `StreamChunker` and `chunk()` emit `str` by default or `bytes` with `output="bytes"`, so pipelines that write to sockets or files never pay a decode. `StreamChunker(max_bytes, buffer=bytearray(...))` and `ChunkWriter(sink, max_bytes, buffer=...)` borrow caller-managed scratch space instead of allocating it.
 - **Incremental writers:** `strfence.writer.BoundedWriter`, and `strfence.json.JsonWriter`, `strfence.url.UrlWriter`, `strfence.xml.XmlWriter`, `strfence.cstr.CStrWriter` mirror the Rust `core::fmt::Write` adapters: feed text in pieces, then `finish()` returns the encoded bytes and byte-accounting metadata (`EncodedWriteResult`, `BoundedWriteResult`, `BoundedCStrResult`). All five take `suffix="..."`, a truncation marker appended only once output overflows the capacity (for `CStrWriter`, before the `\0`, and only when the payload capacity rather than an interior `\0` truncated the output); output that fits is never shortened to make room. The marker is copied verbatim, so for the encoded writers it must already be valid in the target format. A marker longer than the capacity is never appended, and overflowing output then retains nothing. The result's `written_bytes`, `text`, and `bytes` include the marker while `retained_prefix_bytes`/`retained_raw_bytes`, `end`, `dropped_bytes`, and `was_truncated` describe the input alone, and `suffix_applied` reports whether it was appended. `StreamClamper(max_bytes, suffix="...")` follows the same rule.
 - **`io` adapters:** `strfence.io.clamp_reader(reader, max_prefix_bytes, max_input_bytes=None)` and `strfence.io.read_utf8_stream(reader, max_input_bytes, errors="strict")` read any `read()`-style object in bounded chunks, and `strfence.io.ChunkWriter` is a file-like object (`.write` returns the number of input bytes consumed, never a chunk count; `.flush`, `.finish`, `.recover`, `.close`, context manager) that pushes lossless UTF-8 chunks of at most `max_bytes` to any binary sink. `read_utf8_stream` is the one opt-in lossy path: pass `errors="replace"`, `"ignore"`, `"surrogateescape"`, or any handler `bytes.decode` accepts to decode the bounded input through CPython's own decoder.
@@ -22,7 +23,8 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 - **Non-ASCII `str` inputs convert through CPython's UTF-8 cache.** PEP 393
   does not store non-ASCII strings as UTF-8, so the first use of such a string
   encodes it once and CPython caches the UTF-8 form on the object. ASCII `str`
-  and `bytes` (also through a `memoryview`) are read in place.
+  and `bytes` (also through a `memoryview`, except in `chunk` and
+  `chunk_markdown`) are read in place.
 - **Mutable inputs are copied before they are validated.** Another thread can
   rewrite a `bytearray`, a `memoryview` of one, an `array.array('B')`, or an
   `mmap` while the GIL is released, and at any time on a free-threaded build.
@@ -30,11 +32,11 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
   bindings copy such input into private memory and validate the copy. The
   clamp functions and `write_*_into` copy only the prefix they can keep, in
   addition to one 16 KiB block at a time of the rest; inspection functions,
-  `chunk`, and every `push` and `write` copy the whole argument. Rewriting an
-  input during a call can therefore mix old and new bytes or raise
-  `StrfenceUtf8Error`, but never yields invalid text. Pass `bytes` to avoid
-  the copy. The `dst` of a `write_*_into` function is written in place: do not
-  write to it from another thread during the call.
+  `chunk`, `chunk_markdown`, and every `push` and `write` copy the whole
+  argument. Rewriting an input during a call can therefore mix old and new
+  bytes or raise `StrfenceUtf8Error`, but never yields invalid text. Pass
+  `bytes` to avoid the copy. The `dst` of a `write_*_into` function is written
+  in place: do not write to it from another thread during the call.
 - **`StreamChunker` working memory is `O(max_bytes)` from construction.** The
   default constructor allocates a zeroed `max_bytes` buffer up front. To
   avoid that allocation, lend a `bytearray` instead:
@@ -60,8 +62,10 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
   `RuntimeError('Already borrowed')` for mutating methods and
   `RuntimeError('Already mutably borrowed')` for read-only properties and
   `repr()`. The rejected call changes nothing, so guard shared objects with
-  a lock or retry. On a free-threaded build the iterators that `chunk()`
-  returns refuse overlapping calls in the same way.
+  a lock or retry. On a free-threaded build the iterators that `chunk()` and
+  `chunk_markdown()` return refuse overlapping calls in the same way.
+- **One interpreter per process.** PyO3 does not support subinterpreters yet,
+  so importing `strfence` in a second one raises `ImportError`.
 - **CPython only.** Wheels target CPython 3.9–3.14 including free-threaded
   3.14t. PyPy is unsupported: the bindings read CPython's PEP 393 string
   representation and use the buffer protocol, which PyO3 does not provide on
@@ -89,13 +93,14 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 
 ## Modules
 
-- Top-level: `truncate`, `truncate_for_suffix`, `truncate_chars`, `truncate_chars_for_suffix`, `floor_char_boundary`, `chunk` (`ChunkIterator` / `BytesChunkIterator`), `Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, `ChunkWriter`, and the result types `ClampResult`, `Utf16ClampResult`, `EscapedClampResult`, `EscapedWriteResult`, `CsvClampResult`, `CsvWriteResult`, `UrlClampResult`, `UrlWriteResult`, `EncodedWriteResult`, `BoundedWriteResult`, `BoundedCStrResult`, `CStrWriteResult`, `NulSanitizedClampResult`, `NulSanitizedWriteResult`, `UntilNulPlan`, `OwnedStreamClamp`
+- Top-level: `truncate`, `truncate_for_suffix`, `truncate_chars`, `truncate_chars_for_suffix`, `floor_char_boundary`, `chunk` (`ChunkIterator` / `BytesChunkIterator`), `Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, `ChunkWriter`, and the result types `ClampResult`, `Utf16ClampResult`, `EscapedClampResult`, `EscapedWriteResult`, `CsvClampResult`, `CsvWriteResult`, `UrlClampResult`, `UrlWriteResult`, `EncodedWriteResult`, `BoundedWriteResult`, `BoundedCStrResult`, `CStrWriteResult`, `NulSanitizedClampResult`, `NulSanitizedWriteResult`, `UntilNulPlan`, `MarkdownClampResult`, `MarkdownChunk` (from a `MarkdownChunkIterator`), `OwnedStreamClamp`
 - `strfence.preview`: `clamp_lines`, `clamp_lines_for_suffix`, `clamp_max_lines`, `clamp_max_lines_for_suffix`, `clamp_words`, `clamp_words_for_suffix`
 - `strfence.utf16`: `utf16_len`, `clamp_utf16`, `clamp_utf16_for_suffix`
 - `strfence.json`: `json_escaped_len`, `clamp_json`, `clamp_json_for_suffix`, `write_json_into`, `JsonWriter(capacity, suffix="")`
 - `strfence.csv`: `needs_csv_quoting`, `csv_field_len`, `clamp_csv`, `clamp_csv_for_suffix`, `write_csv_into`
 - `strfence.url`: `percent_encoded_len`, `clamp_url`, `clamp_url_for_suffix`, `write_url_into`, `UrlWriter(capacity, suffix="")`
 - `strfence.xml`: `xml_escaped_len`, `clamp_xml`, `clamp_xml_for_suffix`, `write_xml_into`, `XmlWriter(capacity, suffix="")`
+- `strfence.markdown`: `clamp_markdown`, `clamp_markdown_for_suffix` (start the suffix with a line break: text on the same line as a closing fence stops it from closing the block), `chunk_markdown`
 - `strfence.cstr`: `clamp_until_nul`, `clamp_until_nul_plan` and `clamp_until_nul_for_suffix` (returning `UntilNulPlan`, whose `stopped_at_nul` tells an interior `\0` stop, including one exactly at the cap, from a byte-cap stop), `clamp_nul_sanitized`, `clamp_nul_sanitized_for_suffix`, `write_cstr_prefix`, `write_cstr_prefix_for_suffix(dst, data, suffix="")` (prefix + marker + `\0` in one call; the marker is appended only when the payload cap, never a `\0` stop, truncated the input and it fits that cap, and a NUL-containing suffix raises `ValueError`), `write_nul_sanitized`, `CStrWriter(capacity, nul_sanitized=False, suffix="")`
 - `strfence.hygiene`: `contains_bidi_control`, `first_bidi_control`, `contains_unsafe_display_control`, `first_unsafe_display_control`, `contains_line_separator_control`, `first_line_separator_control`, `contains_bare_cr`, `first_bare_cr`, the single-character predicates `is_bidi_control`, `is_unsafe_display_control`, `is_line_separator_control`, and the `BIDI_CONTROLS` / `LINE_SEPARATOR_CONTROLS` tuples
 - `strfence.writer`: `BoundedWriter(capacity, suffix="")`
@@ -110,10 +115,13 @@ table in the architecture guide maps every status to its origin (core-derived
 or C boundary only) and to the exception raised here (`StrfenceUtf8Error`
 with `valid_up_to`, `error_len` and `chunks`; `ZeroLimitError`;
 `CharacterTooWideError` with `offset`, `required` and `limit`;
+`LimitTooSmallError`, raised by `chunk_markdown`, with the same three;
 `BufferTooSmallError` with `provided`; `StreamFinishedError`; the
 Python-only `InputLimitExceededError` with `max_input_bytes`), and lists the
 four C-boundary statuses that have no strfence class because they can never
-be derived from a core result.
+be derived from a core result. The `required` of `CharacterTooWideError` and
+`LimitTooSmallError` is the smallest limit for the text at `offset`; other text
+can need more, so retry in a loop.
 
 The shared test-vector file `tests/support/strfence-vectors.tsv` (in the
 repository root) is derived from the Rust core; `bindings/python/tests/test_vectors.py`
@@ -165,6 +173,16 @@ assert res.was_truncated
 
 for piece in strfence.chunk("aé€", 3, output="bytes"):
     assert isinstance(piece, bytes)
+
+# A Markdown preview closes the code block that it cuts.
+answer = "```sh\nmake\nmake test\n```\n"
+preview = strfence.markdown.clamp_markdown(answer, 16)
+assert preview.text == "```sh\nmake\n```" and preview.body == "```sh\nmake"
+
+# Markdown chunks close and reopen it, and their bodies still join to the input.
+chunks = list(strfence.markdown.chunk_markdown(answer, 20))
+assert [str(chunk) for chunk in chunks] == ["```sh\nmake\n```", "```sh\nmake test\n```\n"]
+assert "".join(chunk.body for chunk in chunks) == answer
 
 writer = strfence.json.JsonWriter(16)
 writer.write('a"')

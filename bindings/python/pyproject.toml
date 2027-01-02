@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "strfence"
-version = "0.0.401"
-description = "Strict UTF-8/UTF-16 truncation, line/word previews, lossless chunking, streaming, wire budgets, and display hygiene."
+version = "0.0.402"
+description = "Strict UTF-8/UTF-16 truncation, line/word/Markdown previews, lossless chunking, streaming, wire budgets, and display hygiene."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT OR Apache-2.0" }

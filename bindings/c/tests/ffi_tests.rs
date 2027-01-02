@@ -1,6 +1,9 @@
 use core::ffi::CStr;
 use core::ptr;
 
+use strfence::markdown::{
+    MarkdownChunkError, chunk_str_markdown, chunk_utf8_markdown, clamp_str_markdown_for_suffix,
+};
 use strfence_ffi::*;
 
 /// Returns the integer body of `#define <name> <value>` in `text`.
@@ -46,6 +49,7 @@ fn version_and_status_names_never_contain_payload() {
         (StrfenceStatus::OffsetOverflow, 8, "OFFSET_OVERFLOW"),
         (StrfenceStatus::StreamFinished, 9, "STREAM_FINISHED"),
         (StrfenceStatus::InternalError, 10, "INTERNAL_ERROR"),
+        (StrfenceStatus::LimitTooSmall, 11, "LIMIT_TOO_SMALL"),
     ] {
         assert_eq!(status as u32, code);
         assert_eq!(StrfenceStatus::from_code(code), Some(status));
@@ -57,9 +61,9 @@ fn version_and_status_names_never_contain_payload() {
     }
 
     // Codes outside the enum decode to a defined name instead of undefined behaviour.
-    assert_eq!(StrfenceStatus::from_code(11), None);
+    assert_eq!(StrfenceStatus::from_code(12), None);
     assert_eq!(StrfenceStatus::from_code(u32::MAX), None);
-    for code in [11_u32, 12, 42, 256, 1000, 0x8000_0000, u32::MAX] {
+    for code in [12_u32, 13, 42, 256, 1000, 0x8000_0000, u32::MAX] {
         let name = unsafe { CStr::from_ptr(strfence_status_name(code)) }
             .to_str()
             .unwrap();
@@ -93,8 +97,8 @@ fn header_version_macros_match_the_manifest() {
 fn short_destination_writers_truncate_instead_of_buffer_too_small() {
     let mut err = StrfenceUtf8Error::default();
 
-    // `STRFENCE_STATUS_BUFFER_TOO_SMALL` is a stream-handle error: every `*_write_into`
-    // reports an undersized `dst` as plain truncation.
+    // Only handles and their constructors return `STRFENCE_STATUS_BUFFER_TOO_SMALL`: every
+    // `*_write_into` reports an undersized `dst` as plain truncation.
     let mut dst = [0_u8; 3];
     let mut json = StrfenceEscapedWriteResult::default();
     assert_eq!(
@@ -194,8 +198,9 @@ fn short_destination_writers_truncate_instead_of_buffer_too_small() {
     assert!(cstr.nul_terminated);
     assert!(cstr.was_truncated);
 
-    // The chunker constructors are one of the two sites that do return it
-    // (`strfence_stream_clamper_copy` is the other; see the clamper lifecycle test).
+    // The chunker constructors are one of the three sites that do return it
+    // (`strfence_stream_clamper_copy` and `strfence_markdown_chunker_next` are the others; see
+    // the clamper lifecycle test and the Markdown chunker test).
     let mut chunk_err = StrfenceStreamChunkError::default();
     let mut status = StrfenceStatus::Ok;
     assert!(unsafe { strfence_stream_chunker_new(3, &mut status, &mut chunk_err) }.is_null());
@@ -1595,6 +1600,9 @@ fn aligned_in_place_storage<const N: usize>() -> [u64; N] {
     [0_u64; N]
 }
 
+/// The `N` of [`aligned_in_place_storage`] that holds a `StrfenceMarkdownChunker`.
+const MARKDOWN_CHUNKER_WORDS: usize = MARKDOWN_CHUNKER_STORAGE_SIZE / 8;
+
 /// Returns a pointer one byte past the start of `backing`, misaligned for `T` wherever the
 /// stack slot lands. A `[u8; N]` backing would not do: its slot can sit at any address, so one
 /// byte past its start is sometimes aligned and the call under test then rightly succeeds.
@@ -2056,6 +2064,7 @@ fn in_place_streaming_handles_borrow_caller_buffers_without_heap_handles() {
         strfence_utf8_validator_sizeof, strfence_utf8_validator_alignof, StrfenceUtf8Validator;
         strfence_stream_clamper_sizeof, strfence_stream_clamper_alignof, StrfenceStreamClamper;
         strfence_stream_chunker_sizeof, strfence_stream_chunker_alignof, StrfenceStreamChunker;
+        strfence_markdown_chunker_sizeof, strfence_markdown_chunker_alignof, StrfenceMarkdownChunker;
     );
     assert!(size_of::<StrfenceUtf8Validator>() <= 128);
     assert_eq!(
@@ -3262,6 +3271,23 @@ fn chunk_init_reports_a_zero_limit_before_validating() {
         StrfenceStatus::InvalidUtf8
     );
     assert_eq!(err.utf8.valid_up_to, 2);
+
+    // The Markdown chunker reports the same errors in the same order.
+    let mut markdown = core::mem::MaybeUninit::<StrfenceMarkdownChunker>::uninit();
+    let mut init = |max_bytes| {
+        let (storage, input) = (markdown.as_mut_ptr(), b"ab\xffcd".as_ptr());
+        let status =
+            unsafe { strfence_markdown_chunker_init(storage, input, 5, max_bytes, &mut err) };
+        (status, err)
+    };
+    assert_eq!(
+        init(0),
+        (StrfenceStatus::ZeroLimit, StrfenceChunkError::default())
+    );
+    let (status, err) = init(4);
+    assert_eq!(status, StrfenceStatus::InvalidUtf8);
+    assert_eq!((err.utf8.valid_up_to, err.utf8.error_len), (2, 1));
+    assert_eq!((err.offset, err.required, err.limit), (0, 0, 0));
 }
 
 #[test]
@@ -4223,27 +4249,304 @@ fn a_callback_push_delivers_the_chunks_queued_in_pull_mode_first() {
     unsafe { strfence_stream_chunker_free(chunker) };
 }
 
+/// Markdown with a code block at the top level, in a list item and in a block quote, and a quoted
+/// line that repeats its `>` when it is split.
+const MARKDOWN: &str = "Run café:\n\n```sh\nmake\nmake test 🦀\n```\n\n- item\n\n  ~~~\n  a\n  b\n  \
+                        ~~~\n\n> ```\n> c\n> d\n> ```\n\n> one two three four five six\n";
+
+#[test]
+fn markdown_previews_match_the_core_and_leave_room_for_a_suffix() {
+    let input = MARKDOWN.as_bytes();
+    let (src, len) = (input.as_ptr(), input.len());
+    let mut err = StrfenceUtf8Error::default();
+    let mut plan = StrfenceMarkdownClampResult::default();
+    let mut res = StrfenceMarkdownClampResult::default();
+    for budget in [0, 3, 12, 30, 44, len - 1, len, usize::MAX] {
+        let dst_len = budget.min(len);
+        // The plain functions reserve nothing.
+        for suffix_bytes in [0, 4] {
+            let mut dst = vec![0xAA_u8; dst_len];
+            let out = dst.as_mut_ptr();
+            let statuses = unsafe {
+                if suffix_bytes == 0 {
+                    [
+                        strfence_markdown_clamp(src, len, budget, &mut plan, &mut err),
+                        strfence_markdown_write_into(out, dst_len, src, len, &mut res, &mut err),
+                    ]
+                } else {
+                    [
+                        strfence_markdown_clamp_for_suffix(
+                            src,
+                            len,
+                            budget,
+                            suffix_bytes,
+                            &mut plan,
+                            &mut err,
+                        ),
+                        strfence_markdown_write_into_for_suffix(
+                            out,
+                            dst_len,
+                            src,
+                            len,
+                            suffix_bytes,
+                            &mut res,
+                            &mut err,
+                        ),
+                    ]
+                }
+            };
+            let what = format!("budget {budget}, suffix {suffix_bytes}");
+            assert_eq!(statuses, [StrfenceStatus::Ok; 2], "{what}");
+            let piece = clamp_str_markdown_for_suffix(MARKDOWN, budget, suffix_bytes);
+            let expected = StrfenceMarkdownClampResult {
+                retained_len: piece.body().len(),
+                rendered_len: piece.rendered_len(),
+                original_len: len,
+                dropped_bytes: piece.dropped_bytes(),
+                was_truncated: piece.was_truncated(),
+                closes_fence: piece.closes_fence(),
+            };
+            assert_eq!([plan, res], [expected; 2], "{what}");
+            let (written, rest) = dst.split_at(res.rendered_len);
+            assert_eq!(written, piece.to_string().as_bytes(), "{what}");
+            assert!(rest.iter().all(|&byte| byte == 0xAA), "{what}");
+            if res.was_truncated && suffix_bytes <= budget {
+                assert!(rest.len() >= suffix_bytes, "{what}");
+            }
+        }
+    }
+
+    // A block cut at a line is closed, and the caller appends the suffix.
+    let code = b"```\none\nthree\n```";
+    let mut dst = [0_u8; 15];
+    let status = unsafe {
+        strfence_markdown_write_into_for_suffix(
+            dst.as_mut_ptr(),
+            dst.len(),
+            code.as_ptr(),
+            code.len(),
+            4,
+            &mut res,
+            &mut err,
+        )
+    };
+    assert_eq!(status, StrfenceStatus::Ok);
+    assert!(res.was_truncated && res.closes_fence);
+    dst[res.rendered_len..].copy_from_slice(b"\n...");
+    assert_eq!(&dst, b"```\none\n```\n...");
+
+    // A malformed byte past the budget and an overlapping `dst` are refused, writing nothing.
+    let mut mem = *b"one\ntwo\xff........";
+    let base = mem.as_mut_ptr();
+    let refused = unsafe {
+        [
+            strfence_markdown_write_into(base.add(6), 4, base, 7, &mut res, &mut err),
+            strfence_markdown_clamp(base, 8, 4, &mut res, &mut err),
+            strfence_markdown_write_into(base.add(8), 4, base, 8, &mut res, &mut err),
+        ]
+    };
+    use StrfenceStatus::{InvalidArgument, InvalidUtf8};
+    assert_eq!(refused, [InvalidArgument, InvalidUtf8, InvalidUtf8]);
+    assert_eq!((err.valid_up_to, err.error_len), (7, 1));
+    assert_eq!(&mem, b"one\ntwo\xff........");
+}
+
+/// Calls `strfence_markdown_chunker_next` and returns its status and outputs.
+fn next_markdown_chunk(
+    chunker: *mut StrfenceMarkdownChunker,
+    dst: *mut u8,
+    dst_len: usize,
+) -> (StrfenceStatus, StrfenceMarkdownChunk, bool) {
+    let (mut chunk, mut has_chunk) = (StrfenceMarkdownChunk::default(), false);
+    let status = unsafe {
+        strfence_markdown_chunker_next(chunker, dst, dst_len, &mut chunk, &mut has_chunk)
+    };
+    (status, chunk, has_chunk)
+}
+
+#[test]
+fn markdown_chunker_matches_the_core_and_retries_after_a_short_dst() {
+    let input = MARKDOWN.as_bytes();
+    let mut store = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
+    let chunker = store.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
+    let mut err = StrfenceChunkError::default();
+    // Two limits below what a scalar and a code block need, two that split, and two that fit.
+    for limit in [3, 12, 18, 41, input.len(), usize::MAX] {
+        let status = unsafe {
+            strfence_markdown_chunker_init(chunker, input.as_ptr(), input.len(), limit, &mut err)
+        };
+        let chunks = match chunk_utf8_markdown(input, limit) {
+            Ok(chunks) => chunks,
+            Err(MarkdownChunkError::LimitTooSmall {
+                offset,
+                required,
+                limit,
+            }) => {
+                let detail = StrfenceChunkError {
+                    utf8: StrfenceUtf8Error::default(),
+                    offset,
+                    required,
+                    limit,
+                };
+                assert_eq!((status, err), (StrfenceStatus::LimitTooSmall, detail));
+                continue;
+            }
+            Err(other) => panic!("limit {limit}: {other}"),
+        };
+        assert_eq!(status, StrfenceStatus::Ok, "limit {limit}");
+        assert_eq!(err, StrfenceChunkError::default());
+        let mut joined = Vec::new();
+        let mut dst = vec![0xAA_u8; limit.min(input.len())];
+        for chunk in chunks {
+            let rendered = chunk.to_string();
+            let detail = StrfenceMarkdownChunk {
+                offset: joined.len(),
+                body_len: chunk.body().len(),
+                rendered_len: rendered.len(),
+                reopens_fence: chunk.reopens_fence(),
+                closes_fence: chunk.closes_fence(),
+            };
+            // One byte short: the chunk is described, but neither written nor skipped.
+            dst.fill(0xAA);
+            assert_eq!(
+                next_markdown_chunk(chunker, dst.as_mut_ptr(), rendered.len() - 1),
+                (StrfenceStatus::BufferTooSmall, detail, true)
+            );
+            assert!(dst.iter().all(|&byte| byte == 0xAA));
+            assert_eq!(
+                next_markdown_chunk(chunker, dst.as_mut_ptr(), dst.len()),
+                (StrfenceStatus::Ok, detail, true)
+            );
+            let (text, rest) = dst.split_at(rendered.len());
+            assert_eq!(text, rendered.as_bytes(), "limit {limit}");
+            assert!(rest.iter().all(|&byte| byte == 0xAA));
+            joined.extend_from_slice(&input[detail.offset..][..detail.body_len]);
+        }
+        assert_eq!(joined, input, "limit {limit}");
+        // The end is reported however often it is asked for, whatever the length of `dst`.
+        let end = StrfenceMarkdownChunk {
+            offset: input.len(),
+            ..StrfenceMarkdownChunk::default()
+        };
+        for len in [0, dst.len()] {
+            assert_eq!(
+                next_markdown_chunk(chunker, dst.as_mut_ptr(), len),
+                (StrfenceStatus::Ok, end, false)
+            );
+        }
+    }
+
+    // Empty input has no chunks.
+    assert_eq!(
+        unsafe { strfence_markdown_chunker_init(chunker, b"".as_ptr(), 0, 1, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        next_markdown_chunk(chunker, [0].as_mut_ptr(), 1),
+        (StrfenceStatus::Ok, StrfenceMarkdownChunk::default(), false)
+    );
+}
+
+#[test]
+fn markdown_chunker_refuses_a_dst_overlapping_its_borrowed_input() {
+    // A legitimate call follows each round of refused ones, and every access goes through one raw
+    // pointer. Miri then catches a check that runs only once `&mut [u8]` has been formed over the
+    // borrowed input.
+    let text = "one\n\ntwo\n\nthree\n";
+    let mut store = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
+    let chunker = store.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
+    let mut mem = [b'.'; 24];
+    mem[..16].copy_from_slice(text.as_bytes());
+    let base = mem.as_mut_ptr();
+    let dst = unsafe { base.add(16) };
+    let init = || unsafe { strfence_markdown_chunker_init(chunker, base, 16, 8, ptr::null_mut()) };
+    assert_eq!(init(), StrfenceStatus::Ok);
+    for chunk in chunk_str_markdown(text, 8).unwrap() {
+        for (offset, len) in [(0, 1), (2, 10), (15, 9), (0, 24)] {
+            assert_eq!(
+                next_markdown_chunk(chunker, unsafe { base.add(offset) }, len),
+                (
+                    StrfenceStatus::InvalidArgument,
+                    StrfenceMarkdownChunk::default(),
+                    false
+                ),
+                "offset {offset} len {len}"
+            );
+        }
+        // An empty `dst` overlaps nothing, wherever it points.
+        let (status, ..) = next_markdown_chunk(chunker, base, 0);
+        assert_eq!(status, StrfenceStatus::BufferTooSmall);
+        // The adjacent bytes are disjoint from the input.
+        let (status, out, has_chunk) = next_markdown_chunk(chunker, dst, 8);
+        assert_eq!((status, has_chunk), (StrfenceStatus::Ok, true));
+        let written = unsafe { core::slice::from_raw_parts(dst, out.rendered_len) };
+        assert_eq!(written, chunk.to_string().as_bytes());
+    }
+    assert!(!next_markdown_chunk(chunker, dst, 8).2);
+    // The last call ends the borrow, and the storage can be reused without a release.
+    unsafe { base.write(b'O') };
+    assert_eq!(init(), StrfenceStatus::Ok);
+    assert!(next_markdown_chunk(chunker, dst, 8).2);
+    assert_eq!(unsafe { dst.read() }, b'O');
+}
+
+#[test]
+fn markdown_chunker_refuses_every_call_after_a_failed_init() {
+    use StrfenceStatus::{
+        InvalidArgument, InvalidUtf8, LengthOverflow, LimitTooSmall, NullPointer, Ok, ZeroLimit,
+    };
+    let mut store = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
+    let chunker = store.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
+    let init = |input, len, limit| unsafe {
+        strfence_markdown_chunker_init(chunker, input, len, limit, ptr::null_mut())
+    };
+    let mut dst = [0_u8; 8];
+    for (input, len, limit, status) in [
+        (b"two\xff".as_ptr(), 4, 8, InvalidUtf8),
+        (b"two".as_ptr(), 3, 0, ZeroLimit),
+        ("🦀".as_ptr(), 4, 3, LimitTooSmall),
+        (ptr::null(), 0, 8, NullPointer),
+        (b"two".as_ptr(), usize::MAX, 8, LengthOverflow),
+    ] {
+        // Without a refusal, `next` would go on with the earlier document.
+        assert_eq!(init(b"one".as_ptr(), 3, 8), Ok);
+        assert_eq!(init(input, len, limit), status);
+        assert_eq!(
+            next_markdown_chunk(chunker, dst.as_mut_ptr(), 8),
+            (InvalidArgument, StrfenceMarkdownChunk::default(), false),
+            "after {status:?}"
+        );
+    }
+}
+
 #[test]
 fn optional_out_parameters_may_be_null() {
-    use StrfenceStatus::{CharacterTooWide, InvalidUtf8, Ok};
+    use StrfenceStatus::{CharacterTooWide, InvalidUtf8, LimitTooSmall, Ok};
     let none = ptr::null_mut();
     let (bad, crab) = (b"ab\xff".as_ptr(), "🦀".as_ptr());
     let mut res = StrfenceClampResult::default();
     let mut cursor = core::mem::MaybeUninit::<StrfenceChunkCursor>::uninit();
     let cursor = cursor.as_mut_ptr();
+    let mut markdown = core::mem::MaybeUninit::<StrfenceMarkdownChunker>::uninit();
+    let markdown = markdown.as_mut_ptr();
     unsafe {
         // Every failure here has a detail to report and no place to put it.
         let validator = strfence_utf8_validator_new();
         let failed = [
             strfence_truncate_utf8(bad, 3, 9, &mut res, none),
             strfence_chunk_utf8_init(cursor, bad, 3, 3, none.cast()),
+            strfence_markdown_chunker_init(markdown, bad, 3, 3, none.cast()),
             strfence_utf8_validator_push(validator, bad, 3, none.cast()),
         ];
-        assert_eq!(failed, [InvalidUtf8; 3]);
+        assert_eq!(failed, [InvalidUtf8; 4]);
         strfence_utf8_validator_free(validator);
         assert_eq!(
             strfence_chunk_utf8_init(cursor, crab, 4, 3, none.cast()),
             CharacterTooWide
+        );
+        assert_eq!(
+            strfence_markdown_chunker_init(markdown, crab, 4, 3, none.cast()),
+            LimitTooSmall
         );
         assert!(strfence_stream_chunker_new(3, none.cast(), none.cast()).is_null());
 
@@ -4264,10 +4567,12 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
     let input = b"abc".as_ptr();
     let mut dst = [0_u8; 8];
     let dst = dst.as_mut_ptr();
-    let mut slot = aligned_in_place_storage::<24>();
+    let mut slot = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
     let slot = slot.as_mut_ptr();
+    let mut markdown = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
+    let markdown = markdown.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
 
-    let mut backing = aligned_in_place_storage::<32>();
+    let mut backing = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
     let bad_err = misaligned_ptr::<StrfenceUtf8Error>(&mut backing);
     let bad_cursor_err = misaligned_ptr::<StrfenceChunkError>(&mut backing);
     let bad_stream_err = misaligned_ptr::<StrfenceStreamUtf8Error>(&mut backing);
@@ -4276,12 +4581,15 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
     let bad_total = misaligned_ptr::<u64>(&mut backing);
     let bad_cursor = misaligned_ptr::<StrfenceChunkCursor>(&mut backing);
     let bad_clamper = misaligned_ptr::<StrfenceStreamClamper>(&mut backing);
+    let bad_markdown = misaligned_ptr::<StrfenceMarkdownChunker>(&mut backing);
+    let bad_chunk = misaligned_ptr::<StrfenceMarkdownChunk>(&mut backing);
 
     let (mut len, mut has, mut status) = (0, false, Ok);
     let mut res = StrfenceClampResult::default();
     let mut json = StrfenceEscapedClampResult::default();
     let mut written = StrfenceEscapedWriteResult::default();
     let mut summary = StrfenceStreamClampResult::default();
+    let mut chunk = StrfenceMarkdownChunk::default();
     let mut cursor = core::mem::MaybeUninit::<StrfenceChunkCursor>::uninit();
     let mut span = core::mem::MaybeUninit::<StrfenceChunkSpan>::uninit();
     let (cursor, span) = (cursor.as_mut_ptr(), span.as_mut_ptr());
@@ -4289,6 +4597,8 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
         let validator = strfence_utf8_validator_new();
         let clamper = strfence_stream_clamper_new(4);
         let chunker = strfence_stream_chunker_new(4, none.cast(), none.cast());
+        let live = strfence_markdown_chunker_init(markdown, input, 3, 8, none.cast());
+        assert_eq!(live, Ok);
         let misaligned = [
             strfence_truncate_utf8(input, 3, 9, &mut res, bad_err),
             strfence_floor_char_boundary(input, 3, 1, &mut len, bad_err),
@@ -4311,8 +4621,12 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
             strfence_stream_chunker_init_alloc(slot.cast(), 8, none.cast(), bad_chunk_err),
             strfence_stream_chunker_init_alloc(slot.cast(), 8, &mut status, bad_chunk_err),
             strfence_stream_chunker_init_alloc(slot.cast(), 8, bad_status, none.cast()),
+            strfence_markdown_chunker_init(bad_markdown, input, 3, 8, none.cast()),
+            strfence_markdown_chunker_init(markdown, input, 3, 8, bad_cursor_err),
+            strfence_markdown_chunker_next(bad_markdown, dst, 8, &mut chunk, &mut has),
+            strfence_markdown_chunker_next(markdown, dst, 8, bad_chunk, &mut has),
         ];
-        assert_eq!(misaligned, [InvalidArgument; 21]);
+        assert_eq!(misaligned, [InvalidArgument; 25]);
         assert_eq!(status, InvalidArgument, "`out_status` repeats the result");
         let null = [
             strfence_json_write_into(none.cast(), 0, input, 3, &mut written, none.cast()),
@@ -4322,19 +4636,34 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
             strfence_stream_chunker_init(slot.cast(), none.cast(), 8, none.cast()),
             strfence_stream_chunker_init_alloc(none.cast(), 8, none.cast(), none.cast()),
             strfence_cstr_writer_init(none.cast(), dst, 8, false),
+            strfence_markdown_chunker_init(none.cast(), input, 3, 8, none.cast()),
+            strfence_markdown_chunker_init(slot.cast(), none.cast(), 0, 8, none.cast()),
+            strfence_markdown_chunker_next(none.cast(), dst, 8, &mut chunk, &mut has),
+            strfence_markdown_chunker_next(markdown, none.cast(), 0, &mut chunk, &mut has),
+            strfence_markdown_chunker_next(markdown, dst, 8, none.cast(), &mut has),
+            strfence_markdown_chunker_next(markdown, dst, 8, &mut chunk, none.cast()),
         ];
-        assert_eq!(null, [NullPointer; 7]);
-        // No refused `finish` consumed its handle.
+        assert_eq!(null, [NullPointer; 13]);
+        assert_eq!((has, chunk), (false, StrfenceMarkdownChunk::default()));
+        // No refused `finish` consumed its handle, and no refused `next` skipped the chunk.
         let finished = [
             strfence_utf8_validator_finish(validator, none.cast(), none.cast()),
             strfence_stream_clamper_finish(clamper, &mut summary, none.cast()),
+            strfence_markdown_chunker_next(markdown, dst, 8, &mut chunk, &mut has),
         ];
-        assert_eq!(finished, [Ok; 2]);
+        assert_eq!(finished, [Ok; 3]);
+        assert_eq!((has, chunk.body_len), (true, 3));
+        // A NULL `dst` is refused after the last chunk too.
+        let end = strfence_markdown_chunker_next(markdown, none.cast(), 0, &mut chunk, &mut has);
+        assert_eq!(end, NullPointer);
         strfence_utf8_validator_free(validator);
         strfence_stream_clamper_free(clamper);
         strfence_stream_chunker_free(chunker);
     }
-    assert_eq!(backing, [0; 32], "a misaligned pointer is never written");
+    assert!(
+        backing.iter().all(|&word| word == 0),
+        "a misaligned pointer is never written"
+    );
 }
 
 #[test]
@@ -4386,11 +4715,12 @@ fn lengths_above_ptrdiff_max_and_wrapping_ranges_are_length_overflow() {
     let none = ptr::null_mut::<core::ffi::c_void>();
     let input = b"..".as_ptr();
     let mut buf = [0_u8; 8];
-    let mut slot = aligned_in_place_storage::<24>();
+    let mut slot = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
     let slot = slot.as_mut_ptr();
     let mut res = StrfenceClampResult::default();
     let mut json = StrfenceEscapedWriteResult::default();
     let mut written = 0;
+    let (mut chunk, mut has) = (StrfenceMarkdownChunk::default(), false);
     // An empty text needs no byte of `dst`, yet its length is checked all the same.
     let clamper = strfence_stream_clamper_new(4);
     finish_clamper(clamper, &[]);
@@ -4414,9 +4744,12 @@ fn lengths_above_ptrdiff_max_and_wrapping_ranges_are_length_overflow() {
                 strfence_json_writer_init_with_suffix(slot.cast(), at, len, input, 2, none.cast()),
                 until_nul_writer_init_with_suffix(slot.cast(), at, len, input, 2, none.cast()),
                 strfence_bounded_writer_init(slot.cast(), at, len, input, 2, none.cast()),
+                // This failed init still leaves a handle for `next` to refuse.
+                strfence_markdown_chunker_init(slot.cast(), at, len, 8, none.cast()),
+                strfence_markdown_chunker_next(slot.cast(), at, len, &mut chunk, &mut has),
             ]
         };
-        assert_eq!(statuses, [StrfenceStatus::LengthOverflow; 8], "len {len}");
+        assert_eq!(statuses, [StrfenceStatus::LengthOverflow; 10], "len {len}");
     }
     unsafe { strfence_stream_clamper_free(clamper) };
 }
@@ -4433,6 +4766,8 @@ fn rust_storage_constants_match_the_header() {
         ("STREAM_CHUNKER_ALIGN", STREAM_CHUNKER_STORAGE_ALIGN),
         ("WRITER_SIZE", WRITER_STORAGE_SIZE),
         ("WRITER_ALIGN", WRITER_STORAGE_ALIGN),
+        ("MARKDOWN_CHUNKER_SIZE", MARKDOWN_CHUNKER_STORAGE_SIZE),
+        ("MARKDOWN_CHUNKER_ALIGN", MARKDOWN_CHUNKER_STORAGE_ALIGN),
     ] {
         let literal = define_value(header, &format!("STRFENCE_{name}_LITERAL"));
         assert_eq!(literal.parse(), Ok(value), "{name}");

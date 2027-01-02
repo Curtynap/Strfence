@@ -5,7 +5,7 @@ truncating to a byte, line, or word preview, splitting into lossless chunks, or
 formatting directly via `core::fmt::Write` across strings, raw bytes, live
 streams, JSON, CSV, URL, XML/HTML, and C FFI — in one dependency-free,
 `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation crate. The current
-release tag is `V0.0.00401`.
+release tag is `V0.0.00402`.
 
 Strfence is open source under the [MIT](LICENSE-MIT) and
 [Apache 2.0](LICENSE-APACHE) licenses, and outside contributions are welcome.
@@ -20,7 +20,7 @@ concerns.
 
 ## Where contributors can help
 
-The entire Rust core is under 10,000 lines across thirteen focused `no_std`
+The entire Rust core is under 13,000 lines across fourteen focused `no_std`
 modules, so you can read it quickly and own a self-contained track:
 
 - **Additional encoding and wire-format budgets:** POSIX shell, YAML, or SQL
@@ -52,6 +52,7 @@ are responsible for every line you submit. Read
 | `src/chunk.rs` | Lossless complete-input chunking (`chunk_str`, `chunk_utf8`, `Chunks`, `ChunkError`) |
 | `src/stream.rs` | `StreamChunker`, `StreamClamper` with optional truncation suffix, `Utf8StreamValidator`, `clamp_prefix_end`, plus optional `std` `ChunkWriter` and reader adapters |
 | `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews, each with a suffix form |
+| `src/markdown.rs`, `src/markdown/chunk.rs` | CommonMark block scanner with previews that close an open code fence (`clamp_str_markdown`), and lossless chunks that close and reopen one (`chunk_str_markdown`) |
 | `src/utf16.rs` | Zero-allocation UTF-16 code-unit counting (`utf16_len`) and clamping (`clamp_str_utf16`, `clamp_utf8_utf16`, `*_for_suffix`) |
 | `src/writer.rs` | Infallible zero-allocation bounded `core::fmt::Write` (`BoundedWriter`, `BoundedWriteResult`) with optional truncation suffix |
 | `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`), all with an optional truncation suffix |
@@ -291,7 +292,7 @@ archive. Use `python` in place of `python3` on Windows.
 ```sh
 cargo +1.85.0 package --offline
 git archive --format=zip -o target/strfence-source.zip HEAD
-python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.401.crate --archive target/strfence-source.zip
+python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.402.crate --archive target/strfence-source.zip
 ```
 
 Target `develop` with focused changes and regression tests. Update the

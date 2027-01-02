@@ -12,6 +12,7 @@ import io
 import itertools
 from pathlib import Path
 import pickle
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ import strfence.cstr
 import strfence.hygiene
 import strfence.io
 import strfence.json
+import strfence.markdown
 import strfence.preview
 import strfence.url
 import strfence.utf16
@@ -195,7 +197,12 @@ class TestSubclassInputs(unittest.TestCase):
             (self.Data(long.encode("utf-8")), long),
         ):
             for cap in (0, 2, 3, 5000, 9000):
-                for clamp in (strfence.truncate, strfence.json.clamp_json, strfence.cstr.clamp_until_nul_plan):
+                for clamp in (
+                    strfence.truncate,
+                    strfence.json.clamp_json,
+                    strfence.markdown.clamp_markdown,
+                    strfence.cstr.clamp_until_nul_plan,
+                ):
                     with self.subTest(type=type(data).__name__, cap=cap, clamp=clamp.__name__):
                         res = clamp(data, cap)
                         self.assertIs(type(res.text), str)
@@ -205,6 +212,10 @@ class TestSubclassInputs(unittest.TestCase):
                     list(strfence.chunk(data, 4, output=output)),
                     list(strfence.chunk(plain, 4, output=output)),
                 )
+            for limit in (4, 9000):
+                chunks = list(strfence.markdown.chunk_markdown(data, limit))
+                self.assertEqual(chunks, list(strfence.markdown.chunk_markdown(plain, limit)))
+                self.assertLessEqual({type(c.text) for c in chunks} | {type(c.body) for c in chunks}, {str})
 
     def test_an_input_that_owns_its_result_is_collected(self):
         class Marker:
@@ -216,6 +227,9 @@ class TestSubclassInputs(unittest.TestCase):
                 lambda owner: strfence.truncate(owner, 5000),
                 lambda owner: strfence.chunk(owner, 4),
                 lambda owner: strfence.chunk(owner, 4, output="bytes"),
+                lambda owner: strfence.markdown.clamp_markdown(owner, 9000),
+                lambda owner: strfence.markdown.chunk_markdown(owner, 4),
+                lambda owner: next(strfence.markdown.chunk_markdown(owner, 9000)),
             ):
                 refs = []
                 for _ in range(20):
@@ -249,6 +263,8 @@ class TestValidationErrorsAndBuffers(unittest.TestCase):
             lambda s: strfence.csv.clamp_csv(s, 4),
             lambda s: strfence.url.clamp_url(s, 4),
             lambda s: strfence.xml.clamp_xml(s, 4),
+            lambda s: strfence.markdown.clamp_markdown(s, 4),
+            lambda s: strfence.markdown.chunk_markdown(s, 4),
             lambda s: strfence.cstr.clamp_until_nul(s, 4),
             lambda s: strfence.cstr.clamp_until_nul_plan(s, 4),
             lambda s: strfence.cstr.clamp_until_nul_for_suffix(s, 4, 1),
@@ -1033,6 +1049,274 @@ class TestHygiene(unittest.TestCase):
         self.assertEqual(strfence.hygiene.first_bare_cr(b"double\r\r\n"), 6)
 
 
+class TestMarkdown(unittest.TestCase):
+    """The core chooses the breaks; only outputs that leave it no choice are written out here."""
+
+    CODE = "```sh\none\ntwo\nthree\n```\n"
+    DOCUMENT = (
+        "```py\né = 1\nprint(é)\nprint(é)\n```\n\n"  # first, so that small budgets have to cut it
+        "# Títle\r\n\r\nSome *text* that is long enough to be cut, and a 🦀.\r\n\r\n"
+        "1. item\n\n   ~~~~\n   one\n   two\n   three\n   ~~~~\n\n"
+        "> quote\n>\n> ```\n> x\n> y\n> z\n> ```\n\n"
+        "<!-- comment -->\n\n    indented\n\nlast line without an end"
+    )
+
+    @staticmethod
+    def _inputs(text):
+        raw = text.encode("utf-8")
+        return (
+            text,
+            raw,
+            bytearray(raw),
+            memoryview(raw),
+            memoryview(bytearray(raw)).toreadonly(),
+            array.array("B", raw),
+        )
+
+    def _smallest_limit(self, text):
+        """Follows each error to the limit it asks for."""
+        limit = 1
+        while True:
+            try:
+                strfence.markdown.chunk_markdown(text, limit)
+                return limit
+            except strfence.LimitTooSmallError as exc:
+                self.assertEqual(exc.limit, limit)
+                self.assertGreater(exc.required, limit)
+                limit = exc.required
+
+    def test_clamp_closes_the_fence_it_cuts(self):
+        raw = self.CODE.encode("utf-8")
+        for data in self._inputs(self.CODE):
+            with self.subTest(data=type(data).__name__):
+                res = strfence.markdown.clamp_markdown(data, 17)
+                self.assertEqual(res.text, "```sh\none\ntwo\n```")
+                self.assertEqual(str(res), res.text)
+                self.assertEqual(res.body, "```sh\none\ntwo")
+                self.assertEqual((res.end, res.rendered_len), (13, 17))
+                self.assertEqual((res.original_len, res.dropped_bytes), (24, 11))
+                self.assertTrue(res.was_truncated and res.closes_fence)
+                self.assertEqual(bytes(res.slice(raw)), raw[:13])
+
+    def test_input_that_fits_is_returned_as_it_is(self):
+        # Even if it leaves a fence open. A `str` is not copied either.
+        for text in ("", "plain", "```\nopen", self.DOCUMENT):
+            size = len(text.encode("utf-8"))
+            for res in (
+                strfence.markdown.clamp_markdown(text, size),
+                strfence.markdown.clamp_markdown_for_suffix(text, size, 5),
+            ):
+                self.assertIs(res.text, text)
+                self.assertIs(res.body, text)
+                self.assertEqual((res.end, res.rendered_len, res.dropped_bytes), (size, size, 0))
+                self.assertFalse(res.was_truncated or res.closes_fence)
+            chunks = strfence.markdown.chunk_markdown(text, size + 1)
+            self.assertEqual([chunk.text for chunk in chunks], [text] if text else [])
+
+    def test_clamp_describes_the_text_it_returns(self):
+        raw = self.DOCUMENT.encode("utf-8")
+        seen = set()
+        for cap in range(len(raw) + 2):
+            res = strfence.markdown.clamp_markdown(self.DOCUMENT, cap)
+            seen.add((res.was_truncated, res.closes_fence))
+            self.assertLessEqual(res.rendered_len, cap)
+            self.assertEqual(res.rendered_len, len(res.text.encode("utf-8")))
+            self.assertEqual(res.body.encode("utf-8"), raw[: res.end])
+            self.assertEqual(bytes(res.slice(raw)), raw[: res.end])
+            self.assertTrue(res.text.startswith(res.body))
+            self.assertEqual(res.closes_fence, res.text != res.body)
+            for data in self._inputs(self.DOCUMENT):
+                self.assertEqual(strfence.markdown.clamp_markdown(data, cap), res)
+                # The suffix costs room only when something is cut.
+                self.assertEqual(
+                    strfence.markdown.clamp_markdown_for_suffix(data, cap, 4),
+                    strfence.markdown.clamp_markdown(data, max(cap - 4, 0)) if cap < len(raw) else res,
+                )
+        self.assertEqual(seen, {(True, True), (True, False), (False, False)})
+        # The same text taken from a longer input is another result, and so is other text.
+        clamp = strfence.markdown.clamp_markdown
+        self.assertEqual(clamp("ab\ncd", 3).text, clamp("ab\ncde", 3).text)
+        self.assertNotEqual(clamp("ab\ncd", 3), clamp("ab\ncde", 3))
+        self.assertNotEqual(clamp("ab\ncd", 3), clamp("xy\ncd", 3))
+
+    def test_chunks_close_and_reopen_the_fence_they_split(self):
+        raw = self.CODE.encode("utf-8")
+        for data in self._inputs(self.CODE):
+            with self.subTest(data=type(data).__name__):
+                first, second = strfence.markdown.chunk_markdown(data, 21)
+                self.assertEqual(first.text, "```sh\none\ntwo\n```")
+                self.assertEqual(second.text, "```sh\nthree\n```\n")
+                self.assertEqual((str(first), str(second)), (first.text, second.text))
+                self.assertEqual((first.body, second.body), ("```sh\none\ntwo\n", "three\n```\n"))
+                self.assertEqual((first.start, first.end, first.rendered_len), (0, 14, 17))
+                self.assertEqual((second.start, second.end, second.rendered_len), (14, 24, 16))
+                self.assertEqual((first.reopens_fence, first.closes_fence), (False, True))
+                self.assertEqual((second.reopens_fence, second.closes_fence), (True, False))
+                self.assertEqual(bytes(second.slice(raw)), raw[14:24])
+                self.assertEqual(second.slice(bytearray(raw)).nbytes, 10)
+                with self.assertRaises(ValueError):
+                    second.slice(raw[:23])
+                with self.assertRaises(TypeError):
+                    second.slice(self.CODE)
+
+    def test_chunks_join_to_the_input(self):
+        raw = self.DOCUMENT.encode("utf-8")
+        flags = set()
+        for limit in range(self._smallest_limit(self.DOCUMENT), len(raw) + 2):
+            chunks = list(strfence.markdown.chunk_markdown(self.DOCUMENT, limit))
+            flags.update((chunk.reopens_fence, chunk.closes_fence) for chunk in chunks)
+            self.assertEqual("".join(chunk.body for chunk in chunks), self.DOCUMENT)
+            self.assertEqual([0] + [chunk.end for chunk in chunks], [chunk.start for chunk in chunks] + [len(raw)])
+            for chunk in chunks:
+                self.assertLessEqual(chunk.rendered_len, limit)
+                self.assertEqual(chunk.rendered_len, len(chunk.text.encode("utf-8")))
+                self.assertEqual(chunk.body.encode("utf-8"), raw[chunk.start : chunk.end])
+                self.assertEqual(bytes(chunk.slice(raw)), raw[chunk.start : chunk.end])
+                self.assertIn(chunk.body, chunk.text)
+            for data in self._inputs(self.DOCUMENT):
+                self.assertEqual(list(strfence.markdown.chunk_markdown(data, limit)), chunks)
+        self.assertLessEqual({(False, True), (True, False)}, flags)
+        # The same text from another place in the input is another chunk, and so is other text.
+        one, two = strfence.markdown.chunk_markdown("ab\nab\n", 3)
+        self.assertEqual(one.text, two.text)
+        self.assertNotEqual(one, two)
+        self.assertNotEqual(one, next(strfence.markdown.chunk_markdown("xy\nxy\n", 3)))
+
+    def test_errors_are_raised_by_the_call(self):
+        clamp, chunk = strfence.markdown.clamp_markdown, strfence.markdown.chunk_markdown
+        self.assertEqual(list(chunk("", 1)), [])
+        # A zero limit comes first, then malformed bytes, even past the cap, then the limit.
+        for data in ("", b"", b"\xff", bytearray(b"\xff"), memoryview(b"\xff")):
+            with self.assertRaises(strfence.ZeroLimitError):
+                chunk(data, 0)
+        raw = b"```\na\xff"
+        for data in (raw, bytearray(raw), memoryview(raw)):
+            for call in (chunk, clamp):
+                with self.assertRaises(strfence.StrfenceUtf8Error) as ctx:
+                    call(data, 1)
+                self.assertEqual((ctx.exception.valid_up_to, ctx.exception.error_len), (5, 1))
+
+        text = f"{CANARY}\n\n```\n{CANARY}\n{CANARY}\n```\n"
+        with self.assertRaises(strfence.LimitTooSmallError) as ctx:
+            chunk(text, 9)
+        self.assertEqual((ctx.exception.offset, ctx.exception.limit), (text.index("```"), 9))
+        self.assertNotIn(CANARY, str(ctx.exception))
+        self.assertEqual("".join(c.body for c in chunk(text, ctx.exception.required)), text)
+
+        for call in (chunk, clamp):
+            with self.assertRaises(BufferError):
+                call(memoryview(b"abcdef")[::2], 2)
+            with self.assertRaises(TypeError):
+                call(123, 2)
+
+    def test_iterator_holds_its_input(self):
+        text = self.DOCUMENT * 3
+        raw = text.encode("utf-8")
+        # A mutable input is copied, so it is free again when the call returns.
+        data = bytearray(raw)
+        chunks = strfence.markdown.chunk_markdown(data, 30)  # too small for the first code block
+        self.assertIs(iter(chunks), chunks)
+        self.assertEqual(repr(chunks), f"MarkdownChunkIterator(remaining_bytes={len(raw)}, limit=30)")
+        data[:] = b"X"
+        bodies = []
+        for chunk in chunks:
+            bodies.append(chunk.body)
+            self.assertEqual(repr(chunks), f"MarkdownChunkIterator(remaining_bytes={len(raw) - chunk.end}, limit=30)")
+        self.assertEqual("".join(bodies), text)
+        self.assertEqual(list(chunks), [])
+
+        # A `str` or `bytes` is read in place and kept alive instead. A subclass instance could
+        # refer back to the iterator, and that cycle would never be collected, so it is copied.
+        class Text(str):
+            pass
+
+        class Data(bytes):
+            pass
+
+        for data, kept in ((text, 1), (raw, 1), (Text(text), 0), (Data(raw), 0)):
+            with self.subTest(data=type(data).__name__):
+                owners = sys.getrefcount(data)
+                chunks = strfence.markdown.chunk_markdown(data, 30)
+                self.assertEqual(sys.getrefcount(data), owners + kept)
+                self.assertEqual("".join(chunk.body for chunk in chunks), text)
+                del chunks
+                self.assertEqual(sys.getrefcount(data), owners)
+
+
+class TestFailedAllocations(unittest.TestCase):
+    """A call that runs out of memory keeps its text, or the handle says that text is missing."""
+
+    def setUp(self):
+        try:
+            import _testcapi
+        except ImportError:
+            self.skipTest("this Python comes without _testcapi")
+        self.hooks = _testcapi
+
+    def failed(self, prepare, call):
+        """Returns a handle for each Python allocation of `call(handle)`, which failed there."""
+        handles = []
+        for allocation in range(20):  # every call here makes fewer
+            handle = prepare()
+            try:
+                self.hooks.set_nomemory(allocation, allocation + 1)
+                call(handle)
+            except MemoryError:
+                handles.append(handle)
+            finally:
+                self.hooks.remove_mem_hooks()
+        self.assertTrue(handles)
+        return handles
+
+    def test_markdown_steps_keep_their_chunk(self):
+        make = lambda: strfence.markdown.chunk_markdown(TestMarkdown.CODE, 21)
+        for chunks in self.failed(make, next):
+            self.assertEqual(list(chunks), list(make()))
+
+    def test_streams_report_text_that_was_not_delivered(self):
+        def make(kind, data):
+            def prepare():
+                handle = kind()
+                with contextlib.suppress(strfence.StrfenceUtf8Error):
+                    getattr(handle, "push" if kind is chunker else "write")(data)
+                return handle
+
+            return prepare
+
+        chunker, writer = lambda: strfence.StreamChunker(8), lambda: strfence.ChunkWriter(io.BytesIO(), 8)
+        for kind, data, call, rest, left in (
+            (chunker, b"abcdef", lambda c: c.push(b"ghijkl"), "finish", ["abcdef"]),
+            (chunker, b"abcdef", lambda c: c.flush(), "finish", ["abcdef"]),
+            (chunker, b"abcdef\xff", lambda c: c.recover(), "recover", "abcdef"),
+            (writer, b"abcdef\xff", lambda w: w.recover(), "recover", "abcdef"),
+        ):
+            for handle in self.failed(make(kind, data), call):
+                with self.subTest(handle=type(handle).__name__, rest=rest):
+                    try:
+                        self.assertEqual(getattr(handle, rest)(), left)
+                    except MemoryError:
+                        self.assertIn("state='failed'", repr(handle))
+
+
+class TestSecondInterpreter(unittest.TestCase):
+    def test_import_raises_an_import_error(self):
+        try:
+            import _interpreters  # noqa: F401
+        except ImportError:
+            self.skipTest("this Python comes without _interpreters")
+        path = f"import sys; sys.path[:] = {sys.path!r}\n"
+        inner = path + "try: import strfence\nexcept ImportError: pass"
+        code = path + (
+            "import _interpreters, strfence\n"
+            "other = _interpreters.create('legacy')\n"
+            f"failure = _interpreters.exec(other, {inner!r})\n"
+            "_interpreters.destroy(other)\n"
+            "sys.exit(failure and f'{failure.type.__name__}: {failure.msg}')"
+        )
+        run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+
+
 class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
     def test_metadata_only_repr_across_all_types(self):
         dst = bytearray(32)
@@ -1055,6 +1339,9 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             strfence.cstr.clamp_nul_sanitized_for_suffix(f"{CANARY}\x00x", 12, 3),
             strfence.cstr.write_nul_sanitized(dst, CANARY),
             strfence.chunk(CANARY, 8),
+            strfence.markdown.clamp_markdown(f"```{CANARY}\n{CANARY}\n{CANARY}", 60),
+            strfence.markdown.chunk_markdown(f"{CANARY}\n{CANARY}", 40),
+            next(strfence.markdown.chunk_markdown(f"{CANARY}\n{CANARY}", 40)),
             strfence.truncate_chars(CANARY, 8),
             strfence.truncate_chars_for_suffix(CANARY, 8, 2),
         ]
@@ -1123,6 +1410,34 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             stop.set()
             t.join()
         self.assertGreater(ticks, 0)
+
+    def test_gil_released_while_chunk_markdown_scans(self):
+        text = "a line of text\n" * 2_000_000
+        ticks = []
+        stop = threading.Event()
+
+        def ticker():
+            while not stop.is_set():
+                ticks.append(time.perf_counter())
+                time.sleep(0.001)
+
+        t = threading.Thread(target=ticker)
+        t.start()
+        calls, pauses = [], []
+        try:
+            for _ in range(10):
+                ticks.clear()
+                start = time.perf_counter()
+                strfence.markdown.chunk_markdown(text, 4096)
+                end = time.perf_counter()
+                seen = [start, *ticks, end]
+                calls.append(end - start)
+                pauses.append(max(after - before for before, after in zip(seen, seen[1:])))
+        finally:
+            stop.set()
+            t.join()
+        # The shortest of each, because a busy machine makes both longer.
+        self.assertLess(min(pauses), min(calls) / 2)
 
     def test_pyi_stub_parity(self):
         pyi_path = Path(strfence.__file__).with_suffix(".pyi")
@@ -1221,6 +1536,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             ("ChunkError", strfence.StrfenceError),
             ("ZeroLimitError", strfence.ChunkError),
             ("CharacterTooWideError", strfence.ChunkError),
+            ("LimitTooSmallError", strfence.ChunkError),
             ("BufferTooSmallError", strfence.StrfenceError),
             ("StreamFinishedError", strfence.StrfenceError),
             ("InputLimitExceededError", strfence.StrfenceError),
@@ -1244,6 +1560,12 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             (wide_ctx.exception.offset, wide_ctx.exception.required, wide_ctx.exception.limit),
             (2, 4, 3),
         )
+        with self.assertRaises(strfence.LimitTooSmallError) as narrow_ctx:
+            strfence.markdown.chunk_markdown("Go🦀!", 3)
+        self.assertEqual(
+            (narrow_ctx.exception.offset, narrow_ctx.exception.required, narrow_ctx.exception.limit),
+            (2, 4, 3),
+        )
         with self.assertRaises(strfence.BufferTooSmallError) as small_ctx:
             strfence.StreamChunker(3)
         self.assertEqual(small_ctx.exception.provided, 3)
@@ -1264,6 +1586,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "csv",
             "url",
             "xml",
+            "markdown",
             "cstr",
             "hygiene",
             "writer",
@@ -1303,6 +1626,8 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "CsvClampResult",
             "UrlClampResult",
             "Utf16ClampResult",
+            "MarkdownClampResult",
+            "MarkdownChunk",
             "EscapedWriteResult",
             "CsvWriteResult",
             "UrlWriteResult",
@@ -1316,6 +1641,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
             "OwnedStreamClamp",
             "ChunkIterator",
             "BytesChunkIterator",
+            "MarkdownChunkIterator",
             "Utf8StreamValidator",
             "StreamClamper",
             "StreamChunker",
@@ -1407,7 +1733,7 @@ class TestReprPrivacyGilAndPyiParity(unittest.TestCase):
                 self.assertIn(exporter, aliases[alias], alias)
 
     def test_submodule_members_are_found_by_their_module_name(self):
-        for sub_name in ("preview", "utf16", "json", "csv", "url", "xml", "cstr", "hygiene", "writer", "io"):
+        for sub_name in strfence._SUBMODULES:
             module = getattr(strfence, sub_name)
             self.assertEqual(module.__name__, f"strfence.{sub_name}")
             for name, obj in vars(module).items():
@@ -1604,6 +1930,9 @@ class TestResultHashing(unittest.TestCase):
             ("CsvClampResult", lambda: strfence.csv.clamp_csv_for_suffix("a,b", 8, 2)),
             ("UrlClampResult", lambda: strfence.url.clamp_url("a b", 4)),
             ("Utf16ClampResult", lambda: strfence.utf16.clamp_utf16("a🦀b", 2)),
+            ("MarkdownClampResult", lambda: strfence.markdown.clamp_markdown("```\nab\ncd\n```", 11)),
+            ("MarkdownClampResult", lambda: strfence.markdown.clamp_markdown_for_suffix(b"ab\ncd", 5, 3)),
+            ("MarkdownChunk", lambda: list(strfence.markdown.chunk_markdown("```\nab\ncd\nef\n```", 14))[1]),
             ("EscapedWriteResult", lambda: strfence.json.write_json_into(bytearray(16), 'a"b')),
             ("EscapedWriteResult", lambda: strfence.xml.write_xml_into(bytearray(16), "a<b")),
             ("CsvWriteResult", lambda: strfence.csv.write_csv_into(bytearray(16), "a,b")),
@@ -1647,17 +1976,14 @@ class TestResultHashing(unittest.TestCase):
     def test_hash_follows_text_however_it_was_retained(self):
         # Equal text hashes equal whether it was retained from `str`, immutable `bytes`, a
         # writable buffer, or an `array.array`.
-        same = [
-            strfence.truncate(payload, 3)
-            for payload in (
-                "abc",
-                b"abc",
-                bytearray(b"abc"),
-                memoryview(bytearray(b"abc")),
-                array.array("B", b"abc"),
-            )
-        ]
-        self.assertEqual(len(set(same)), 1)
+        for clamp in (strfence.truncate, strfence.markdown.clamp_markdown):
+            for text, cap in (("abc", 3), ("abc\n" * 2000, 5000)):  # `bytes` above 4096 are borrowed
+                raw = text.encode("utf-8")
+                same = [
+                    clamp(payload, cap)
+                    for payload in (text, raw, bytearray(raw), memoryview(bytearray(raw)), array.array("B", raw))
+                ]
+                self.assertEqual(len(set(same)), 1)
 
     def test_finalized_writer_results_compare_and_hash_their_payload(self):
         def finish(writer, text):
@@ -1692,7 +2018,7 @@ class TestResultHashing(unittest.TestCase):
 
     def test_result_attributes_by_family(self):
         # README.md describes this split; `.original_len`, `.was_truncated` and
-        # `.dropped_bytes` are on every result.
+        # `.dropped_bytes` are on every result but a `MarkdownChunk`, which drops nothing.
         common = {"original_len", "was_truncated", "dropped_bytes"}
         optional = {"end", "text", "slice", "bytes", "written_bytes"}
         clamp = {"end", "text", "slice"}
@@ -1706,6 +2032,8 @@ class TestResultHashing(unittest.TestCase):
             "Utf16ClampResult": clamp,
             "NulSanitizedClampResult": clamp,
             "UntilNulPlan": clamp,
+            "MarkdownClampResult": clamp,
+            "MarkdownChunk": clamp,
             "EscapedWriteResult": write_into,
             "CsvWriteResult": write_into,
             "UrlWriteResult": write_into,
@@ -1721,7 +2049,8 @@ class TestResultHashing(unittest.TestCase):
             with self.subTest(result=type_name):
                 result = make()
                 seen.add(type_name)
-                self.assertEqual({name for name in common if hasattr(result, name)}, common)
+                expected = set() if type_name == "MarkdownChunk" else common
+                self.assertEqual({name for name in common if hasattr(result, name)}, expected)
                 self.assertEqual({name for name in optional if hasattr(result, name)}, families[type_name])
         self.assertEqual(seen, set(families))
 
@@ -2853,6 +3182,36 @@ class TestThreadSafety(unittest.TestCase):
                     self.assertEqual(encoded, accepted_bytes + len(tail_bytes))
                     self.assertFalse(truncated)
 
+    def test_threads_sharing_a_markdown_iterator_get_every_chunk_once(self):
+        # This iterator borrows text that it holds itself, under the same one-call rule.
+        text = "a line of text\n" * 20_000
+        chunks = strfence.markdown.chunk_markdown(text, 64)
+        barrier = threading.Barrier(4)
+        taken, refused = [], set()
+        deadline = time.monotonic() + 30  # or an iterator that always refuses would hang the suite
+
+        def drain():
+            barrier.wait(30)
+            while time.monotonic() < deadline:
+                try:
+                    taken.append(next(chunks))
+                except StopIteration:
+                    return
+                except RuntimeError as exc:
+                    refused.add(str(exc))
+
+        threads = [
+            threading.Thread(target=drain, name=f"strfence-markdown-{index}", daemon=True) for index in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        self.assertFalse(any(t.is_alive() for t in threads), "a worker thread hung")
+        self.assertLessEqual(refused, {"Already borrowed"})
+        taken.sort(key=lambda chunk: chunk.start)
+        self.assertEqual("".join(chunk.body for chunk in taken), text)
+
 
 class TestBorrowedChunkerBuffers(unittest.TestCase):
     """`buffer=bytearray(...)` lends caller-managed scratch space to a chunker instead of allocating."""
@@ -3207,6 +3566,10 @@ class TestMutableInputs(unittest.TestCase):
                     # An iterator over text that turned malformed used to yield `b""` for ever.
                     ("chunk", lambda data: itertools.islice(strfence.chunk(data, 64, output="bytes"), 100_000)),
                     ("chunk str", lambda data: itertools.islice(strfence.chunk(data, 4096), 100_000)),
+                    (
+                        "chunk_markdown",
+                        lambda data: [chunk.text for chunk in strfence.markdown.chunk_markdown(data, 100_000)],
+                    ),
                 ),
                 1.0,
             )
@@ -3252,6 +3615,7 @@ class TestMutableInputs(unittest.TestCase):
                     ("clamp_words", lambda data: [strfence.preview.clamp_words(data, cap).text]),
                     ("truncate_chars", lambda data: [strfence.truncate_chars(data, cap // 2).text]),
                     ("clamp_json", lambda data: [strfence.json.clamp_json(data, cap).text]),
+                    ("clamp_markdown", lambda data: [strfence.markdown.clamp_markdown(data, cap).text]),
                     ("write_json_into", written(strfence.json.write_json_into)),
                     ("write_cstr_prefix", written(strfence.cstr.write_cstr_prefix)),
                     ("JsonWriter", finished(lambda: strfence.json.JsonWriter(cap))),
@@ -3326,6 +3690,11 @@ class TestMutableInputs(unittest.TestCase):
             ("clamp_url_for_suffix", lambda data, cap: strfence.url.clamp_url_for_suffix(data, cap, 3)),
             ("clamp_xml", lambda data, cap: strfence.xml.clamp_xml(data, cap)),
             ("clamp_xml_for_suffix", lambda data, cap: strfence.xml.clamp_xml_for_suffix(data, cap, 3)),
+            ("clamp_markdown", lambda data, cap: strfence.markdown.clamp_markdown(data, cap)),
+            (
+                "clamp_markdown_for_suffix",  # with a suffix longer than what a copy keeps past the cap
+                lambda data, cap: strfence.markdown.clamp_markdown_for_suffix(data, cap, 20),
+            ),
             ("clamp_until_nul", lambda data, cap: cstr.clamp_until_nul(data, cap)),
             ("clamp_until_nul_plan", lambda data, cap: cstr.clamp_until_nul_plan(data, cap)),
             ("clamp_until_nul_for_suffix", lambda data, cap: cstr.clamp_until_nul_for_suffix(data, cap, 3)),
@@ -3355,8 +3724,9 @@ class TestMutableInputs(unittest.TestCase):
         size = 2 * block + 100
         inputs = [
             (unit * (size // len(unit.encode("utf-8")) + 1)).encode("utf-8")
-            for unit in ("a", "é", "€", "🦀", "ab c\r\n", "x€ \n", '"<é,\n')
+            for unit in ("a", "é", "€", "🦀", "ab c\r\n", "x€ \n", '"<é,\n', "é\n```\nx\n```\n\n<!---->", "`", "~~~\n")
         ]
+        inputs.append(b"```\n" + b"code\n" * (size // 5))
         inputs.append(b"a" * block + b"\x00" + b"b" * (size - block))
         inputs += [b"a" * at + b"\xe2\x82" + b"b" * (size - at) for at in (block - 1, 2 * block - 1)]
         inputs.append(b"a" * size + b"\xf0\x9f")

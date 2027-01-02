@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "strfence"
-version = "0.0.401"
+version = "0.0.402"
 
 [[package]]
 name = "strfence-path-consumer"

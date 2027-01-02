@@ -20,6 +20,10 @@ from ._strfence import (
     EscapedClampResult,
     EscapedWriteResult,
     InputLimitExceededError,
+    LimitTooSmallError,
+    MarkdownChunk,
+    MarkdownChunkIterator,
+    MarkdownClampResult,
     NulSanitizedClampResult,
     NulSanitizedWriteResult,
     OwnedStreamClamp,
@@ -41,6 +45,7 @@ from ._strfence import (
     hygiene,
     io,
     json,
+    markdown,
     preview,
     truncate,
     truncate_chars,
@@ -52,7 +57,7 @@ from ._strfence import (
     xml,
 )
 
-__version__ = "0.0.401"
+__version__ = "0.0.402"
 
 _SUBMODULES = {
     "preview": preview,
@@ -61,6 +66,7 @@ _SUBMODULES = {
     "csv": csv,
     "url": url,
     "xml": xml,
+    "markdown": markdown,
     "cstr": cstr,
     "hygiene": hygiene,
     "writer": writer,
@@ -94,6 +100,10 @@ __all__ = [
     "EscapedClampResult",
     "EscapedWriteResult",
     "InputLimitExceededError",
+    "LimitTooSmallError",
+    "MarkdownChunk",
+    "MarkdownChunkIterator",
+    "MarkdownClampResult",
     "NulSanitizedClampResult",
     "NulSanitizedWriteResult",
     "OwnedStreamClamp",
@@ -115,6 +125,7 @@ __all__ = [
     "hygiene",
     "io",
     "json",
+    "markdown",
     "preview",
     "truncate",
     "truncate_chars",

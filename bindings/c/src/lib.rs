@@ -35,6 +35,10 @@ use strfence::json::{
     EscapedClampResult, EscapedWriteResult, clamp_utf8_json_escaped,
     clamp_utf8_json_escaped_for_suffix, json_escaped_len, write_json_escaped_into,
 };
+use strfence::markdown::{
+    MarkdownChunk, MarkdownChunkError, MarkdownChunks, MarkdownPiece, chunk_utf8_markdown,
+    clamp_str_markdown_for_suffix, clamp_utf8_markdown, clamp_utf8_markdown_for_suffix,
+};
 use strfence::preview::{
     clamp_utf8_lines, clamp_utf8_lines_for_suffix, clamp_utf8_max_lines,
     clamp_utf8_max_lines_for_suffix, clamp_utf8_words, clamp_utf8_words_for_suffix,
@@ -84,6 +88,10 @@ pub const STREAM_CHUNKER_STORAGE_ALIGN: usize = 8;
 pub const WRITER_STORAGE_SIZE: usize = 96;
 /// Sufficient alignment of caller-provided storage for any in-place encoded writer.
 pub const WRITER_STORAGE_ALIGN: usize = 8;
+/// Sufficient byte size of caller-provided storage for a `StrfenceMarkdownChunker`.
+pub const MARKDOWN_CHUNKER_STORAGE_SIZE: usize = 1280;
+/// Sufficient alignment of caller-provided storage for a `StrfenceMarkdownChunker`.
+pub const MARKDOWN_CHUNKER_STORAGE_ALIGN: usize = 8;
 
 /// Status codes returned by C FFI entrypoints.
 #[repr(C)]
@@ -112,6 +120,8 @@ pub enum StrfenceStatus {
     StreamFinished = 9,
     /// Unexpected internal panic caught at FFI boundary.
     InternalError = 10,
+    /// A scalar, or a code block that may have to be split, needs a larger Markdown chunk limit.
+    LimitTooSmall = 11,
 }
 
 impl StrfenceStatus {
@@ -132,6 +142,7 @@ impl StrfenceStatus {
             8 => Some(Self::OffsetOverflow),
             9 => Some(Self::StreamFinished),
             10 => Some(Self::InternalError),
+            11 => Some(Self::LimitTooSmall),
             _ => None,
         }
     }
@@ -165,7 +176,8 @@ pub struct StrfenceClampResult {
     pub was_truncated: bool,
 }
 
-/// Upfront error details from [`strfence_chunk_utf8_init`].
+/// Upfront error details from [`strfence_chunk_utf8_init`] and
+/// [`strfence_markdown_chunker_init`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StrfenceChunkError {
@@ -217,6 +229,29 @@ pub struct StrfenceStreamClampResult {
     pub retained_prefix_bytes: usize,
     /// Whether a truncation suffix was appended after the retained prefix.
     pub suffix_applied: bool,
+}
+
+/// Result of clamping Markdown to a preview that closes its fenced code block.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrfenceMarkdownClampResult {
+    pub retained_len: usize,
+    pub rendered_len: usize,
+    pub original_len: usize,
+    pub dropped_bytes: usize,
+    pub was_truncated: bool,
+    pub closes_fence: bool,
+}
+
+/// A rendered Markdown chunk written by [`strfence_markdown_chunker_next`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrfenceMarkdownChunk {
+    pub offset: usize,
+    pub body_len: usize,
+    pub rendered_len: usize,
+    pub reopens_fence: bool,
+    pub closes_fence: bool,
 }
 
 /// Result of clamping UTF-8 text to a UTF-16 code-unit budget.
@@ -476,14 +511,15 @@ fn check_disjoint(
     Ok(())
 }
 
-/// Checks that `(src, src_len)` does not overlap `lent`, a buffer a handle still borrows
-/// exclusively.
+/// Checks that `(ptr, len)` does not overlap `lent`, a buffer a handle still borrows.
 ///
-/// Call it before [`raw_slice`]: the handle keeps a `&'static mut [u8]` over `lent`, and merely
-/// forming a `&[u8]` over the same bytes invalidates that borrow, so a check made afterwards
-/// would return the right status and still leave every later call on the handle undefined.
-fn check_not_lent(lent: *const [u8], src: *const u8, src_len: usize) -> Result<(), StrfenceStatus> {
-    check_disjoint(lent.cast(), lent.len(), src, src_len)
+/// Call it before [`raw_slice`] or [`raw_slice_mut`]. The handle keeps a `&'static mut [u8]` over
+/// a buffer it writes and a `&'static str` over the `input` of a Markdown chunker, and merely
+/// forming a `&[u8]` over the first or a `&mut [u8]` over the second invalidates that borrow, so
+/// a check made afterwards would return the right status and still leave every later call on the
+/// handle undefined.
+fn check_not_lent(lent: *const [u8], ptr: *const u8, len: usize) -> Result<(), StrfenceStatus> {
+    check_disjoint(lent.cast(), lent.len(), ptr, len)
 }
 
 unsafe fn handle_ref<'a, T>(ptr: *const T) -> Result<&'a T, StrfenceStatus> {
@@ -986,6 +1022,7 @@ pub extern "C" fn strfence_status_name(status: u32) -> *const c_char {
         Some(StrfenceStatus::OffsetOverflow) => b"OFFSET_OVERFLOW\0",
         Some(StrfenceStatus::StreamFinished) => b"STREAM_FINISHED\0",
         Some(StrfenceStatus::InternalError) => b"INTERNAL_ERROR\0",
+        Some(StrfenceStatus::LimitTooSmall) => b"LIMIT_TOO_SMALL\0",
         None => b"UNKNOWN\0",
     };
     name.as_ptr().cast::<c_char>()
@@ -3181,6 +3218,312 @@ pub unsafe extern "C" fn strfence_preview_clamp_words_for_suffix(
 }
 
 // -------------------------------------------------------------------------- //
+// Markdown Previews & Chunks                                                 //
+// -------------------------------------------------------------------------- //
+
+fn map_markdown_clamp(res: MarkdownPiece<'_>) -> StrfenceMarkdownClampResult {
+    StrfenceMarkdownClampResult {
+        retained_len: res.body().len(),
+        rendered_len: res.rendered_len(),
+        original_len: res.original_len(),
+        dropped_bytes: res.dropped_bytes(),
+        was_truncated: res.was_truncated(),
+        closes_fence: res.closes_fence(),
+    }
+}
+
+fn map_markdown_chunk(chunk: &MarkdownChunk<'_>) -> StrfenceMarkdownChunk {
+    StrfenceMarkdownChunk {
+        offset: chunk.offset(),
+        body_len: chunk.body().len(),
+        rendered_len: chunk.rendered_len(),
+        reopens_fence: chunk.reopens_fence(),
+        closes_fence: chunk.closes_fence(),
+    }
+}
+
+/// Validates `input` and clamps to a Markdown prefix whose rendered form, including a closing
+/// fence for the code block it ends in, fits within `max_bytes`.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_markdown_clamp(
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    out_result: *mut StrfenceMarkdownClampResult,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_utf8_result(
+            input,
+            input_len,
+            out_result,
+            out_error,
+            |b| clamp_utf8_markdown(b, max_bytes),
+            map_markdown_clamp,
+        )
+    }
+}
+
+/// Validates `input` and clamps to a rendered Markdown prefix within `max_bytes`, reserving
+/// `suffix_bytes` on truncation.
+///
+/// # Safety
+///
+/// `input` must be non-null and readable for `input_len` bytes; `out_result` must be
+/// non-null and aligned; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_markdown_clamp_for_suffix(
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    suffix_bytes: usize,
+    out_result: *mut StrfenceMarkdownClampResult,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_utf8_result(
+            input,
+            input_len,
+            out_result,
+            out_error,
+            |b| clamp_utf8_markdown_for_suffix(b, max_bytes, suffix_bytes),
+            map_markdown_clamp,
+        )
+    }
+}
+
+/// Validates `input` and writes its rendered Markdown preview into `dst`.
+///
+/// # Safety
+///
+/// `dst` must be non-null and writable for `dst_len` bytes; `input` must be non-null and readable
+/// for `input_len` bytes and disjoint from `dst`; `out_result` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_markdown_write_into(
+    dst: *mut u8,
+    dst_len: usize,
+    input: *const u8,
+    input_len: usize,
+    out_result: *mut StrfenceMarkdownClampResult,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        strfence_markdown_write_into_for_suffix(
+            dst, dst_len, input, input_len, 0, out_result, out_error,
+        )
+    }
+}
+
+/// Validates `input` and writes its rendered Markdown preview into `dst`, leaving
+/// `suffix_bytes` free after it on truncation.
+///
+/// # Safety
+///
+/// `dst` must be non-null and writable for `dst_len` bytes; `input` must be non-null and readable
+/// for `input_len` bytes and disjoint from `dst`; `out_result` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_markdown_write_into_for_suffix(
+    dst: *mut u8,
+    dst_len: usize,
+    input: *const u8,
+    input_len: usize,
+    suffix_bytes: usize,
+    out_result: *mut StrfenceMarkdownClampResult,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        run_write_into(
+            RawWriteBuffers {
+                dst,
+                dst_len,
+                input,
+                input_len,
+            },
+            out_result,
+            out_error,
+            |dst, text| {
+                let piece = clamp_str_markdown_for_suffix(text, dst.len(), suffix_bytes);
+                assert!(piece.write_into(dst).is_some(), "a preview fits its budget");
+                piece
+            },
+            map_markdown_clamp,
+        )
+    }
+}
+
+/// In-place Markdown chunker over a borrowed `input`.
+pub struct StrfenceMarkdownChunker {
+    /// The borrowed `input`, compared with every `dst` and never dereferenced.
+    input: *const [u8],
+    /// `None` after a failed init.
+    chunks: Option<MarkdownChunks<'static>>,
+}
+
+// The core iterator decides this size, so a change there must not outgrow the storage that
+// callers reserve with the header's constants.
+const _: () = assert!(
+    size_of::<StrfenceMarkdownChunker>() <= MARKDOWN_CHUNKER_STORAGE_SIZE
+        && align_of::<StrfenceMarkdownChunker>() <= MARKDOWN_CHUNKER_STORAGE_ALIGN
+);
+
+/// Byte size of a `StrfenceMarkdownChunker` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_markdown_chunker_sizeof() -> usize {
+    size_of::<StrfenceMarkdownChunker>()
+}
+
+/// Required alignment of a `StrfenceMarkdownChunker` on this target.
+#[unsafe(no_mangle)]
+pub extern "C" fn strfence_markdown_chunker_alignof() -> usize {
+    align_of::<StrfenceMarkdownChunker>()
+}
+
+/// Validates `input` upfront and initializes a Markdown chunker directly in caller-provided
+/// storage (at least `STRFENCE_MARKDOWN_CHUNKER_SIZE` bytes, aligned to
+/// `STRFENCE_MARKDOWN_CHUNKER_ALIGN`), performing no heap allocation. It needs no release.
+///
+/// # Safety
+///
+/// `storage` must be non-null, aligned, and writable for the full handle size; `input` must be
+/// non-null and readable for `input_len` bytes and remain valid/immutable while the chunker is
+/// used; `out_error` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_markdown_chunker_init(
+    storage: *mut StrfenceMarkdownChunker,
+    input: *const u8,
+    input_len: usize,
+    max_bytes: usize,
+    out_error: *mut StrfenceChunkError,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = unsafe { clear_optional(out_error) } {
+            return s;
+        }
+        if let Err(s) = check_in_place_storage(storage) {
+            return s;
+        }
+        let handle = StrfenceMarkdownChunker {
+            input: ptr::slice_from_raw_parts(input, input_len),
+            chunks: None,
+        };
+        // SAFETY: `storage` is non-null and aligned; caller guarantees writable storage.
+        unsafe { storage.write(handle) };
+        let bytes = match unsafe { raw_slice(input, input_len) } {
+            Ok(b) => b,
+            Err(s) => return s,
+        };
+        let (status, detail) = match chunk_utf8_markdown(bytes, max_bytes) {
+            Ok(chunks) => {
+                // SAFETY: `storage` holds the handle written above.
+                unsafe { (*storage).chunks = Some(chunks) };
+                return StrfenceStatus::Ok;
+            }
+            Err(MarkdownChunkError::ZeroLimit) => return StrfenceStatus::ZeroLimit,
+            Err(MarkdownChunkError::InvalidUtf8(utf8_err)) => (
+                StrfenceStatus::InvalidUtf8,
+                StrfenceChunkError {
+                    utf8: map_utf8_error(utf8_err),
+                    ..StrfenceChunkError::default()
+                },
+            ),
+            Err(MarkdownChunkError::LimitTooSmall {
+                offset,
+                required,
+                limit,
+            }) => (
+                StrfenceStatus::LimitTooSmall,
+                StrfenceChunkError {
+                    utf8: StrfenceUtf8Error::default(),
+                    offset,
+                    required,
+                    limit,
+                },
+            ),
+        };
+        if !out_error.is_null() && out_error.is_aligned() {
+            // SAFETY: Checked non-null and aligned.
+            unsafe { out_error.write(detail) };
+        }
+        status
+    })
+}
+
+/// Writes the next rendered chunk into `dst` and describes it in `out_chunk`.
+///
+/// A `dst` shorter than the chunk returns [`StrfenceStatus::BufferTooSmall`] with `out_chunk`
+/// filled, and one that overlaps the borrowed `input` returns
+/// [`StrfenceStatus::InvalidArgument`]. Neither writes to `dst` or advances. A chunker whose init
+/// refused `input` or `max_bytes` also returns [`StrfenceStatus::InvalidArgument`].
+///
+/// # Safety
+///
+/// `chunker` must have been initialized by [`strfence_markdown_chunker_init`] and its underlying
+/// `input` buffer must remain valid; `dst` must be non-null and writable for `dst_len` bytes;
+/// `out_chunk` and `out_has_chunk` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strfence_markdown_chunker_next(
+    chunker: *mut StrfenceMarkdownChunker,
+    dst: *mut u8,
+    dst_len: usize,
+    out_chunk: *mut StrfenceMarkdownChunk,
+    out_has_chunk: *mut bool,
+) -> StrfenceStatus {
+    ffi_guard(|| {
+        if let Err(s) = check_out_ptr(out_chunk) {
+            return s;
+        }
+        if let Err(s) = check_out_ptr(out_has_chunk) {
+            return s;
+        }
+        if let Err(s) = check_in_place_storage(chunker) {
+            return s;
+        }
+        if let Err(s) = check_range(dst, dst_len) {
+            return s;
+        }
+        // SAFETY: Caller guarantees an initialized chunker; only its storage is borrowed here.
+        let chunker = unsafe { &mut *chunker };
+        // The handle advances only once the chunk is written.
+        let Some(mut chunks) = chunker.chunks.clone() else {
+            return StrfenceStatus::InvalidArgument;
+        };
+        if let Err(s) = check_not_lent(chunker.input, dst, dst_len) {
+            return s;
+        }
+        let next = chunks.next();
+        let detail = match &next {
+            Some(chunk) => map_markdown_chunk(chunk),
+            None => StrfenceMarkdownChunk {
+                offset: chunker.input.len(),
+                ..StrfenceMarkdownChunk::default()
+            },
+        };
+        if let Err(s) = unsafe { write_out(out_chunk, detail) } {
+            return s;
+        }
+        if let Err(s) = unsafe { write_out(out_has_chunk, next.is_some()) } {
+            return s;
+        }
+        if let Some(chunk) = next {
+            let dst = match unsafe { raw_slice_mut(dst, dst_len) } {
+                Ok(d) => d,
+                Err(s) => return s,
+            };
+            if chunk.write_into(dst).is_none() {
+                return StrfenceStatus::BufferTooSmall;
+            }
+            chunker.chunks = Some(chunks);
+        }
+        StrfenceStatus::Ok
+    })
+}
+
+// -------------------------------------------------------------------------- //
 // UTF-16 Code-Unit Budgets                                                   //
 // -------------------------------------------------------------------------- //
 
@@ -5283,6 +5626,7 @@ mod tests {
     fn in_place_storage_constants_bound_every_layout_on_this_target() {
         // The header's STRFENCE_*_SIZE / STRFENCE_*_ALIGN macros are upper bounds on the real
         // layouts that must hold on every target; this pins them against those compiled here.
+        // `StrfenceMarkdownChunker` is already checked at compile time, next to its definition.
         assert!(size_of::<StrfenceUtf8Validator>() <= UTF8_VALIDATOR_STORAGE_SIZE);
         assert!(align_of::<StrfenceUtf8Validator>() <= UTF8_VALIDATOR_STORAGE_ALIGN);
         assert!(size_of::<StrfenceStreamClamper>() <= STREAM_CLAMPER_STORAGE_SIZE);

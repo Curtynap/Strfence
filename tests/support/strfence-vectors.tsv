@@ -27,17 +27,19 @@
 #   final fields), or `err` (the step failed with this record's status and
 #   detail; every later call on a failed or finished stream also reports
 #   `err`). The final fields follow after `;`. Values are decimal,
-#   `true`/`false`, hex for text and char, or hex chunks joined by `|` for
-#   chunks. Every key is the Rust accessor name; `text` is the bytes returned
+#   `true`/`false`, hex for text, body and char, hex items joined by `|` for
+#   chunks and bodies, or `true`/`false` joined by `|` for reopens and closes.
+#   Every other key is the Rust accessor name; `text` is the bytes returned
 #   or written (before any trailing NUL) and `total_bytes` is a handle's count
 #   after its last push (equal to the value of a successful finish). Only the
 #   keys an op produces are listed.
-# - status is exactly one of the eleven strfence_status_name strings:
+# - status is exactly one of the twelve strfence_status_name strings:
 #   OK NULL_POINTER LENGTH_OVERFLOW INVALID_ARGUMENT INVALID_UTF8 ZERO_LIMIT
 #   CHARACTER_TOO_WIDE BUFFER_TOO_SMALL OFFSET_OVERFLOW STREAM_FINISHED
-#   INTERNAL_ERROR. This file is derived from the Rust core through its public
-#   API, so it contains only OK, INVALID_UTF8, ZERO_LIMIT, CHARACTER_TOO_WIDE,
-#   BUFFER_TOO_SMALL and STREAM_FINISHED. OFFSET_OVERFLOW is core-typed
+#   INTERNAL_ERROR LIMIT_TOO_SMALL. This file is derived from the Rust core
+#   through its public API, so it contains only OK, INVALID_UTF8, ZERO_LIMIT,
+#   CHARACTER_TOO_WIDE, BUFFER_TOO_SMALL, STREAM_FINISHED and LIMIT_TOO_SMALL.
+#   OFFSET_OVERFLOW is core-typed
 #   (StreamChunkError::OffsetOverflow) but no public call can produce it.
 #   NULL_POINTER, LENGTH_OVERFLOW, INVALID_ARGUMENT and INTERNAL_ERROR exist
 #   only at the C boundary (bindings/c/tests/ffi_tests.rs and c_smoke.c cover
@@ -46,8 +48,8 @@
 #   docs/architecture.md under Language bindings.
 # - detail is `-` for OK, ZERO_LIMIT and STREAM_FINISHED;
 #   `valid_up_to,error_len,is_incomplete` for INVALID_UTF8 (error_len is 0 when
-#   is_incomplete is true); `offset,required,limit` for CHARACTER_TOO_WIDE; and
-#   `provided` for BUFFER_TOO_SMALL (a chunker buffer under 4 bytes; the
+#   is_incomplete is true); `offset,required,limit` for CHARACTER_TOO_WIDE and
+#   LIMIT_TOO_SMALL; and `provided` for BUFFER_TOO_SMALL (a chunker buffer under 4 bytes; the
 #   C-only strfence_stream_clamper_copy form carries no payload and is not in
 #   this file).
 #
@@ -94,6 +96,13 @@
 #   clamp_utf8_percent_encoded_for_suffix(max_encoded_bytes,suffix_encoded_bytes) -> encoded_len
 #   clamp_utf8_nul_sanitized(max_bytes) -> sanitized_len,had_nul
 #   clamp_utf8_nul_sanitized_for_suffix(max_bytes,suffix_bytes) -> sanitized_len,had_nul
+# Markdown, where text is the rendered output: the body and what was added to it.
+#   clamp_str_markdown(max_bytes) clamp_str_markdown_for_suffix(max_bytes,suffix_bytes)
+#   clamp_utf8_markdown(max_bytes) clamp_utf8_markdown_for_suffix(max_bytes,suffix_bytes)
+#     -> body,rendered_len,closes_fence, next to the keys of the clamp ops
+#   chunk_str_markdown(max_bytes) chunk_utf8_markdown(max_bytes) -> chunks,bodies,reopens,closes
+#     with one item per chunk: its text, body, reopens_fence and closes_fence. Its
+#     offset is the length of the bodies before it, and its rendered_len that of its text.
 # Scalars and lists:
 #   floor_char_boundary(index) -> boundary   chunk_utf8(max_bytes) -> chunks
 #   utf16_len -> utf16_len   json_escaped_len -> escaped_len
@@ -119,7 +128,7 @@
 #   first_bare_cr -> found   contains_bidi_control contains_unsafe_display_control
 #   contains_line_separator_control contains_bare_cr -> found
 #   is_bidi_control is_unsafe_display_control is_line_separator_control: input_hex is one scalar -> result
-# records: 383
+# records: 418
 truncate_utf8	636166c3a921	max_bytes=4	-	text=636166;original_len=6;dropped_bytes=3;was_truncated=true	OK	-
 truncate_utf8	636166c3a921	max_bytes=6	-	text=636166c3a921;original_len=6;dropped_bytes=0;was_truncated=false	OK	-
 truncate_utf8	636166c3a921	max_bytes=0	-	text=-;original_len=6;dropped_bytes=6;was_truncated=true	OK	-
@@ -419,6 +428,41 @@ BoundedCStrWriter	61626364656667	dst_len=7,nul_sanitized=false,suffix_hex=2e2e2e
 BoundedCStrWriter	61006263	dst_len=6,nul_sanitized=true,suffix_hex=2e2e2e	write:610062,write:63,finish	[ok]>[ok]>[ok];text=612e2e2e;written_bytes=4;retained_prefix_bytes=1;original_len=4;dropped_bytes=3;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=true	OK	-
 BoundedCStrWriter	616263640062	dst_len=8,nul_sanitized=true,suffix_hex=2e2e2e	write:616263640062,finish	[ok]>[ok];text=616263642e2e2e;written_bytes=7;retained_prefix_bytes=4;original_len=6;dropped_bytes=2;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=true	OK	-
 BoundedCStrWriter	6100626364656667	dst_len=8,nul_sanitized=true,suffix_hex=2e2e2e	write:6100626364656667,finish	[ok]>[ok];text=61efbfbd2e2e2e;written_bytes=7;retained_prefix_bytes=2;original_len=8;dropped_bytes=6;was_truncated=true;nul_terminated=true;had_nul=true;suffix_applied=true	OK	-
+clamp_str_markdown	23205469746c650a0a546578742e0a	max_bytes=15	-	text=23205469746c650a0a546578742e0a;body=23205469746c650a0a546578742e0a;rendered_len=15;original_len=15;dropped_bytes=0;was_truncated=false;closes_fence=false	OK	-
+clamp_utf8_markdown	6060600a6f70656e	max_bytes=max	-	text=6060600a6f70656e;body=6060600a6f70656e;rendered_len=8;original_len=8;dropped_bytes=0;was_truncated=false;closes_fence=false	OK	-
+clamp_str_markdown_for_suffix	6060600a6f70656e	max_bytes=8,suffix_bytes=9	-	text=6060600a6f70656e;body=6060600a6f70656e;rendered_len=8;original_len=8;dropped_bytes=0;was_truncated=false;closes_fence=false	OK	-
+clamp_utf8_markdown	52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b0a636172676f20746573740a6060600a0a5468656e20707573682e0a	max_bytes=48	-	text=52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b0a606060;body=52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b;rendered_len=44;original_len=68;dropped_bytes=28;was_truncated=true;closes_fence=true	OK	-
+clamp_str_markdown_for_suffix	52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b0a636172676f20746573740a6060600a0a5468656e20707573682e0a	max_bytes=48,suffix_bytes=4	-	text=52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b0a606060;body=52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b;rendered_len=44;original_len=68;dropped_bytes=28;was_truncated=true;closes_fence=true	OK	-
+clamp_utf8_markdown	7e7e7e7e0a66697273740a7365636f6e640a7e7e7e7e0a	max_bytes=16	-	text=7e7e7e7e0a66697273740a7e7e7e7e;body=7e7e7e7e0a6669727374;rendered_len=15;original_len=23;dropped_bytes=13;was_truncated=true;closes_fence=true	OK	-
+clamp_str_markdown	2d2053746570206f6e653a0a0a202060606073680a20206d616b650a20206d616b6520746573740a20206060600a	max_bytes=36	-	text=2d2053746570206f6e653a0a0a202060606073680a20206d616b650a2020606060;body=2d2053746570206f6e653a0a0a202060606073680a20206d616b65;rendered_len=33;original_len=46;dropped_bytes=19;was_truncated=true;closes_fence=true	OK	-
+clamp_utf8_markdown	3e206060600a3e206f6e650a3e2074776f0a3e2074687265650a3e206060600a	max_bytes=24	-	text=3e206060600a3e206f6e650a3e2074776f0a3e20606060;body=3e206060600a3e206f6e650a3e2074776f;rendered_len=23;original_len=32;dropped_bytes=15;was_truncated=true;closes_fence=true	OK	-
+clamp_str_markdown	6060600d0a6f6e650d0a74776f0d0a74687265650d0a6060600d0a	max_bytes=20	-	text=6060600d0a6f6e650d0a74776f0a606060;body=6060600d0a6f6e650d0a74776f;rendered_len=17;original_len=27;dropped_bytes=14;was_truncated=true;closes_fence=true	OK	-
+clamp_utf8_markdown	496e74726f20746578742e0a0a23232044657461696c730a4d6f7265207465787420686572652e0a	max_bytes=24	-	text=496e74726f20746578742e;body=496e74726f20746578742e;rendered_len=11;original_len=40;dropped_bytes=29;was_truncated=true;closes_fence=false	OK	-
+clamp_str_markdown	546578742e0a0a3c212d2d20610a62202d2d3e0a0a4d6f72652e0a	max_bytes=14	-	text=546578742e;body=546578742e;rendered_len=5;original_len=27;dropped_bytes=22;was_truncated=true;closes_fence=false	OK	-
+clamp_utf8_markdown	4f6e652074776f20746872656520666f757220666976652073697820736576656e2e0a	max_bytes=15	-	text=4f6e652074776f207468726565;body=4f6e652074776f207468726565;rendered_len=13;original_len=35;dropped_bytes=22;was_truncated=true;closes_fence=false	OK	-
+clamp_str_markdown	c3a9c3a9c3a9c3a9c3a9	max_bytes=5	-	text=c3a9c3a9;body=c3a9c3a9;rendered_len=4;original_len=10;dropped_bytes=6;was_truncated=true;closes_fence=false	OK	-
+clamp_utf8_markdown	6060600a636f64650a6060600a	max_bytes=6	-	text=-;body=-;rendered_len=0;original_len=13;dropped_bytes=13;was_truncated=true;closes_fence=false	OK	-
+clamp_str_markdown	616263	max_bytes=0	-	text=-;body=-;rendered_len=0;original_len=3;dropped_bytes=3;was_truncated=true;closes_fence=false	OK	-
+clamp_utf8_markdown_for_suffix	6f6e652074776f0a74687265650a	max_bytes=9,suffix_bytes=10	-	text=-;body=-;rendered_len=0;original_len=14;dropped_bytes=14;was_truncated=true;closes_fence=false	OK	-
+chunk_str_markdown	-	max_bytes=1	-	chunks=-;bodies=-;reopens=-;closes=-	OK	-
+chunk_utf8_markdown	23205469746c650a0a546578742e0a	max_bytes=max	-	chunks=23205469746c650a0a546578742e0a;bodies=23205469746c650a0a546578742e0a;reopens=false;closes=false	OK	-
+chunk_str_markdown	6060600a6f70656e	max_bytes=8	-	chunks=6060600a6f70656e;bodies=6060600a6f70656e;reopens=false;closes=false	OK	-
+chunk_utf8_markdown	52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b0a636172676f20746573740a6060600a0a5468656e20707573682e0a	max_bytes=48	-	chunks=52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b0a606060|60606073680a636172676f20746573740a6060600a0a5468656e20707573682e0a;bodies=52756e2074686520636865636b733a0a0a60606073680a636172676f20666d74202d2d636865636b0a|636172676f20746573740a6060600a0a5468656e20707573682e0a;reopens=false|true;closes=true|false	OK	-
+chunk_str_markdown	6060600a6162636465666768696a6b6c6d6e6f707172737475767778797a0a6060600a	max_bytes=20	-	chunks=6060600a6162636465666768696a6b6c0a606060|6060600a6d6e6f7071727374757677780a606060|6060600a797a0a6060600a;bodies=6060600a6162636465666768696a6b6c|6d6e6f707172737475767778|797a0a6060600a;reopens=false|true|true;closes=true|true|false	OK	-
+chunk_utf8_markdown	312e2052756e3a0a0a20202060606073680a2020206d616b650a2020206d616b6520746573740a2020206060600a	max_bytes=32	-	chunks=312e2052756e3a0a0a20202060606073680a2020206d616b650a202020606060|312e2060606073680a2020206d616b6520746573740a2020206060600a;bodies=312e2052756e3a0a0a20202060606073680a2020206d616b650a|2020206d616b6520746573740a2020206060600a;reopens=false|true;closes=true|false	OK	-
+chunk_str_markdown	3e206060600a3e206f6e650a3e2074776f0a3e2074687265650a3e206060600a	max_bytes=24	-	chunks=3e206060600a3e206f6e650a3e2074776f0a3e20606060|3e206060600a3e2074687265650a3e206060600a;bodies=3e206060600a3e206f6e650a3e2074776f0a|3e2074687265650a3e206060600a;reopens=false|true;closes=true|false	OK	-
+chunk_utf8_markdown	466972737420706172742e0a0a2323204e6578740a0a4d6f726520746578742e0a	max_bytes=24	-	chunks=466972737420706172742e0a0a|2323204e6578740a0a4d6f726520746578742e0a;bodies=466972737420706172742e0a0a|2323204e6578740a0a4d6f726520746578742e0a;reopens=false|false;closes=false|false	OK	-
+chunk_str_markdown	6f6e652074776f20746872656520666f7572206669766520736978	max_bytes=12	-	chunks=6f6e652074776f20|746872656520666f757220|6669766520736978;bodies=6f6e652074776f20|746872656520666f757220|6669766520736978;reopens=false|false|false;closes=false|false|false	OK	-
+chunk_utf8_markdown	c3a9c3a9c3a9	max_bytes=3	-	chunks=c3a9|c3a9|c3a9;bodies=c3a9|c3a9|c3a9;reopens=false|false|false;closes=false|false|false	OK	-
+chunk_str_markdown	3e20412071756f746564206c696e65207468617420697320746f6f206c6f6e672e0a	max_bytes=20	-	chunks=3e20412071756f746564206c696e652074686174|3e2020697320746f6f206c6f6e672e0a;bodies=3e20412071756f746564206c696e652074686174|20697320746f6f206c6f6e672e0a;reopens=false|false;closes=false|false	OK	-
+chunk_utf8_markdown	477265617420776f726b2065766572796f6e6520f09f8e892073656520796f7520736f6f6e	max_bytes=11	-	chunks=477265617420776f726b20|65766572796f6e6520|f09f8e892073656520|796f7520736f6f6e;bodies=477265617420776f726b20|65766572796f6e6520|f09f8e892073656520|796f7520736f6f6e;reopens=false|false|false|false;closes=false|false|false|false	OK	-
+chunk_str_markdown	312e2052656164207468652077686f6c652066696c6520616e64207468656e20736f72742069740a322e20436c6f73652069740a332e2053746f700a	max_bytes=36	-	chunks=312e2052656164207468652077686f6c652066696c6520616e64207468656e20|312e20736f72742069740a322e20436c6f73652069740a332e2053746f700a;bodies=312e2052656164207468652077686f6c652066696c6520616e64207468656e20|736f72742069740a322e20436c6f73652069740a332e2053746f700a;reopens=false|false;closes=false|false	OK	-
+chunk_str_markdown	61f09fa680	max_bytes=3	-	-	LIMIT_TOO_SMALL	1,4,3
+chunk_str_markdown	6060600a61626364656667680a6060600a	max_bytes=11	-	-	LIMIT_TOO_SMALL	0,12,11
+clamp_utf8_markdown	6f6e652074776fff	max_bytes=4	-	-	INVALID_UTF8	7,1,false
+chunk_utf8_markdown	6f6e652074776fff	max_bytes=4	-	-	INVALID_UTF8	7,1,false
+chunk_utf8_markdown	6f6e652074776fff	max_bytes=0	-	-	ZERO_LIMIT	-
+clamp_utf8_markdown_for_suffix	6f6e652074776fe282	max_bytes=4,suffix_bytes=3	-	-	INVALID_UTF8	7,0,true
 truncate_utf8	f4908080e282e4b8ad	max_bytes=2	-	-	INVALID_UTF8	0,1,false
 truncate_utf8	0d0a	max_bytes=3	-	text=0d0a;original_len=2;dropped_bytes=0;was_truncated=false	OK	-
 truncate_utf8	e4b8ad	max_bytes=max	-	text=e4b8ad;original_len=3;dropped_bytes=0;was_truncated=false	OK	-
