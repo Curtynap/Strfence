@@ -38,11 +38,11 @@ compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
 
 | Capability | `std` (`floor_char_boundary`) | Ad-hoc wrapper | Strfence |
 | --- | --- | --- | --- |
-| Borrowed `&str` prefix on scalar boundary | Yes (Rust 1.91+) | Often allocates or panics on edge cases | Yes (`const`/O(1), Rust 1.85+) |
+| Borrowed `&str` prefix on scalar boundary | Yes (`const`/O(1), Rust 1.91+) | Often allocates or panics on edge cases | Yes (`const`/O(1), Rust 1.85+) |
 | Whole-slice `&[u8]` validation + truncation matching `from_utf8` errors | Manual | Often skips tail validation or allocates | Safe auto-vectorized SIMD tail validator, 0 allocs |
 | Lossless chunking with upfront rejection (`ZeroLimit`, `CharacterTooWide`) | No | Easy to emit partial output before failing | Yes (`chunk_str`, `chunk_utf8`) |
 | Live fragmented streams (`&[u8]` over time) with fixed caller buffer | No | Hard to get split scalars, `flush`, and recovery right | `StreamChunker`, `StreamClamper`, `Utf8StreamValidator`, `ChunkWriter` (`std::io::Write`, `O(buffer)` memory, `u64` offsets, one-time `recover()`) |
-| Suffix reservation only on actual truncation (`"..."`) | No | Classic off-by-suffix bug truncates strings that fit | `clamp_str_for_suffix`, `clamp_str_chars_for_suffix`, `preview`/`utf16`/`json`/`csv`/`url`/`xml` `*_for_suffix` |
+| Suffix reservation only on actual truncation (`"..."`) | No | Classic off-by-suffix bug truncates strings that fit | `clamp_str_for_suffix`, `clamp_str_chars_for_suffix`, `preview`/`utf16`/`json`/`csv`/`url`/`xml`/`cstr` `*_for_suffix`, and `with_suffix` on every writer and `StreamClamper` |
 | Line- & word-boundary previews (LF/CRLF, Unicode ws) | No | Leaves orphan bare `\r` or cuts mid-word/mid-scalar | `clamp_str_lines`, `clamp_str_max_lines`, `clamp_str_words` (`preview`, 0 allocs) |
 | UTF-16 code-unit budgets (LSP, JS, JVM, Win32, SQL) | No | Splits surrogate pairs or converts to `Vec<u16>` | Single-pass `utf16_len`, `clamp_str_utf16`, `clamp_utf8_utf16` (`utf16`, 0 allocs) |
 | Zero-allocation bounded `core::fmt::Write` (`write!` into `&mut [u8]`) | No | Allocates `String` via `format!` or aborts mid-format | `BoundedWriter::new` / `with_suffix` (`writer`, infallible, scalar-safe backoff) |
@@ -57,7 +57,7 @@ compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
 
 ## What is already built and proven
 
-Strfence is not a slide deck — the core is compact (~8,500 lines of safe Rust
+Strfence is not a slide deck — the core is compact (under 10,000 lines of safe Rust
 across thirteen `no_std` modules, shipping UTF-8 truncation, line- and
 word-boundary previews, lossless chunking, live streaming with optional
 `std::io::Write` chunking, UTF-16 code-unit budgets, bounded and streaming
@@ -131,9 +131,9 @@ Pick a track that matches what you like building:
      harnesses for the SIMD validator, `StreamChunker` / `StreamClamper` state
      machines, and wire-budget planners.
 
-5. **Public launch and v0.2 readiness** *(API design, docs & release)*
-   - Reviewing public API ergonomics, error types, and docs before stabilizing
-     for public GitHub release and eventual crates.io publication (tracked in
+5. **v0.2 and registry readiness** *(API design, docs & release)*
+   - Reviewing public API ergonomics, error types, and docs before the API is
+     stabilized and published to crates.io (tracked in
      [launch.md](launch.md)).
 
 ## Try it in five minutes

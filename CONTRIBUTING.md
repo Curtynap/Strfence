@@ -7,6 +7,11 @@ streams, JSON, CSV, URL, XML/HTML, and C FFI — in one dependency-free,
 `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation crate. The current
 release tag is `V0.0.004`.
 
+Strfence is open source under the [MIT](LICENSE-MIT) and
+[Apache 2.0](LICENSE-APACHE) licenses, and outside contributions are welcome.
+Open an issue before starting a large change. Small fixes can go straight to a
+pull request against `develop`.
+
 New to the project? Read [the developer pitch and roadmap](docs/pitch.md) for
 the problem statement, comparison against `std::str::floor_char_boundary`, and
 planned milestones. Use [the security policy](SECURITY.md) for confidential
@@ -15,8 +20,8 @@ concerns.
 
 ## Where contributors can help
 
-The entire Rust core is ~8,500 lines across thirteen focused `no_std` modules,
-so you can read it quickly and own a self-contained track:
+The entire Rust core is under 10,000 lines across thirteen focused `no_std`
+modules, so you can read it quickly and own a self-contained track:
 
 - **Additional encoding and wire-format budgets:** POSIX shell, YAML, or SQL
   quoting planners matching `src/json.rs`, `src/csv.rs`, `src/url.rs`,
@@ -28,27 +33,36 @@ so you can read it quickly and own a self-contained track:
   and RISC-V without `unsafe`.
 - **Fuzzing and formal verification:** `cargo-fuzz`, Miri, or Kani harnesses
   complementing the deterministic `tests/property_invariants.rs` suite.
-- **Public launch polish:** API ergonomics review, documentation, and closing
-  the pre-launch items in [the launch checklist](docs/launch.md).
+- **Release polish:** API ergonomics review, documentation, and closing the
+  open items in [the launch checklist](docs/launch.md).
+
+## Contributions made with AI tools
+
+AI-generated and AI-assisted changes are welcome, and they meet the same bar as
+any other change. Fill in the "AI disclosure" section of the pull request
+template, and add an `Assisted-by: <tool>` trailer to the commits involved. You
+are responsible for every line you submit. Read
+[the AI contribution policy](docs/AI_CONTRIBUTIONS.md) before your first one.
 
 ## Codebase map
 
 | Path | Responsibility |
 | --- | --- |
-| `src/lib.rs` | `truncate_str` / `truncate_utf8` (`clamp_*` aliases), safe SIMD tail validator, `floor_char_boundary`, suffix & scalar-count clamping |
+| `src/lib.rs` | `truncate_str` / `truncate_utf8` (`clamp_*` aliases), safe SIMD tail validator, `floor_char_boundary` and `floor_char_boundary_utf8`, suffix & scalar-count clamping |
 | `src/chunk.rs` | Lossless complete-input chunking (`chunk_str`, `chunk_utf8`, `Chunks`, `ChunkError`) |
-| `src/stream.rs` | `StreamChunker`, `StreamClamper`, `Utf8StreamValidator`, plus optional `std` `ChunkWriter` and reader adapters |
-| `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews |
+| `src/stream.rs` | `StreamChunker`, `StreamClamper` with optional truncation suffix, `Utf8StreamValidator`, `clamp_prefix_end`, plus optional `std` `ChunkWriter` and reader adapters |
+| `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews, each with a suffix form |
 | `src/utf16.rs` | Zero-allocation UTF-16 code-unit counting (`utf16_len`) and clamping (`clamp_str_utf16`, `clamp_utf8_utf16`, `*_for_suffix`) |
 | `src/writer.rs` | Infallible zero-allocation bounded `core::fmt::Write` (`BoundedWriter`, `BoundedWriteResult`) with optional truncation suffix |
-| `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`) |
+| `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`), all with an optional truncation suffix |
 | `src/json.rs` | Single-pass RFC 8259 JSON-escaped byte-budget clamping and zero-allocation writers |
 | `src/csv.rs` | Single-pass RFC 4180 CSV field quoting, byte-budget clamping, and zero-allocation writers |
 | `src/url.rs` | Single-pass RFC 3986 percent-encoded byte-budget clamping and zero-allocation encoders |
 | `src/xml.rs` | Single-pass XML/HTML 5-entity escaped byte-budget clamping and zero-allocation writers |
-| `src/cstr.rs` | NUL-fenced (`write_cstr_prefix`) and `\0`-to-U+FFFD (`write_nul_sanitized`) C-FFI buffers |
+| `src/cstr.rs` | NUL-fenced (`write_cstr_prefix`, `UntilNulPlan` planners, `*_for_suffix`) and `\0`-to-U+FFFD (`write_nul_sanitized`) C-FFI buffers |
 | `src/hygiene.rs` | Opt-in Trojan Source bidi (`CVE-2021-42574`), terminal control, `U+2028`/`U+2029`, and bare-`\r` inspection |
 | `tests/property_invariants.rs` | Zero-dependency deterministic cross-module property, tightness, `Utf8Error` parity, streaming, and `Debug` secret-redaction suite |
+| `tests/vectors.rs`, `tests/support/` | Shared cross-language test vectors: `support/corpus.rs` derives every expected output from the public core and requires an oracle in the same file, which does not use the crate, to agree, `support/vectors.rs` is the std-only schema shared with `bindings/c/tests/vectors_ffi.rs`, and `support/strfence-vectors.tsv` is the checked-in golden (regenerate with `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`). A new op needs a case list and an oracle rule in `corpus.rs` and a mapping in each binding's vector test |
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
 | [`bindings/c/`](bindings/c/README.md) | Standalone zero-dependency C99/C11 FFI crate (`strfence-ffi`), header [`bindings/c/include/strfence.h`](bindings/c/include/strfence.h), Rust FFI tests, and C smoke suite |
 | [`bindings/python/`](bindings/python/README.md) | Standalone PyO3 Python bindings (`strfence-py` / `strfence`), `.pyi` type stubs, and `unittest` suite |
@@ -140,8 +154,12 @@ cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.
 
 ### C99/C11 FFI bindings (`bindings/c`)
 
-Run the offline FFI Rust tests, formatter, Clippy, and (on POSIX hosts) the
-C11 smoke binary in a temporary directory:
+Run the offline FFI Rust tests, formatter, and Clippy, then build the release
+static library and run the smoke test through the driver, which uses `cc`
+and `c++` on POSIX hosts and MSVC through `vswhere` on Windows. The driver
+links and runs the smoke test as strict C11 and then as strict C99, C17,
+C++17, and C++20 (MSVC has no C99 mode, so the Windows matrix is C11, C17,
+C++17, and C++20), enforcing the compatibility promise of the header:
 
 ```sh
 cargo +stable test --offline --manifest-path bindings/c/Cargo.toml
@@ -151,39 +169,66 @@ cargo +1.85.0 test --release --offline --manifest-path bindings/c/Cargo.toml
 cargo +stable fmt --manifest-path bindings/c/Cargo.toml --check
 cargo +stable clippy --offline --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
 
-cargo +stable build --release --offline --manifest-path bindings/c/Cargo.toml
-scratch=$(mktemp -d)
-cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
-  -I bindings/c/include \
-  bindings/c/tests/c_smoke.c \
-  bindings/c/target/release/libstrfence_ffi.a \
-  -lpthread -ldl -lm \
-  -o "$scratch/c_smoke"
-"$scratch/c_smoke"
-rm -rf -- "$scratch"
+python3 -EB dev/c_smoke.py --toolchain stable
 ```
+
+Install the header and static library into a prefix together with pkg-config
+and CMake package metadata. With `--verify`, the same command then builds and
+runs the smoke test through `pkg-config` and `find_package(strfence CONFIG)` as
+a consumer would (using whichever of the two tools is installed):
+
+```sh
+prefix=$(mktemp -d)
+python3 -EB dev/install_c_bindings.py --prefix "$prefix" --toolchain stable --skip-build --verify
+rm -rf -- "$prefix"
+```
+
+The sanitizer job is advisory and needs the pinned nightly from
+`.github/workflows/ci.yml`. It covers the `unsafe` C FFI glue in `bindings/c`
+only. No sanitizer runs on the `unsafe` code in `bindings/python/src`
+(lifetime-extended buffers, unchecked UTF-8 views, lent scratch, and
+`Send`/`Sync` impls), so review changes there by hand and cover them in
+`bindings/python/tests`. Never build an unchecked `&str` over memory that Python
+code can still write:
+
+```sh
+rustup toolchain install nightly-2026-12-30 --profile minimal --component miri --component rust-src
+cargo +nightly-2026-12-30 miri test --offline --manifest-path bindings/c/Cargo.toml --target-dir target/miri
+RUSTFLAGS="-Zsanitizer=address" cargo +nightly-2026-12-30 test --offline --manifest-path bindings/c/Cargo.toml --target aarch64-apple-darwin --target-dir target/asan
+python3 -EB dev/c_smoke.py --compiler clang --cxx clang++ --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all"
+```
+
+Use `--target x86_64-unknown-linux-gnu` for the AddressSanitizer run on Linux.
+Pass `--cxx clang++` whenever the library is built with `clang`, so the C++
+modes of the smoke matrix link the matching sanitizer runtime.
 
 ### Python bindings (`bindings/python`)
 
-Keep compiled extension artifacts out of the checkout by staging the package
-and built shared library in a temporary directory (see
-[bindings/python/README.md](bindings/python/README.md) for platform library
-filenames):
+Build a wheel from the checkout with the PEP 517 backend (`maturin` is fetched
+into the build isolation environment; nothing is installed globally), then let
+the verifier install it into a throwaway directory and run the `unittest` suite
+against the installed package. The sdist is standalone, so the same check works
+from a built sdist instead of the checkout:
 
 ```sh
 cargo +stable fmt --manifest-path bindings/python/Cargo.toml --check
-PYO3_PYTHON=$(command -v python3) cargo +stable test --no-default-features --manifest-path bindings/python/Cargo.toml
-PYO3_PYTHON=$(command -v python3) cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
-PYO3_PYTHON=$(command -v python3) cargo +stable build --release --manifest-path bindings/python/Cargo.toml
+cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
+PYO3_PYTHON=$(command -v python3) cargo +stable test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
+PYO3_PYTHON=$(command -v python3) cargo +stable clippy --locked --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
+
+scratch=$(mktemp -d)
+python3 -m pip wheel --no-deps --wheel-dir "$scratch/wheel" ./bindings/python
+python3 -EB dev/verify_wheel.py --wheel "$scratch"/wheel/*.whl --tests bindings/python/tests
+python3 -m pip install 'maturin>=1.7,<2.0'
+maturin sdist --out "$scratch/sdist" -m bindings/python/Cargo.toml
+python3 -m pip wheel --no-deps --wheel-dir "$scratch/from-sdist" "$scratch"/sdist/strfence-*.tar.gz
+python3 -EB dev/verify_wheel.py --wheel "$scratch"/from-sdist/*.whl --tests bindings/python/tests
+rm -rf -- "$scratch"
 ```
 
-On Windows, use `python` in place of `python3` and stage `_strfence.dll` as
-`"_strfence" + sysconfig.get_config_var("EXT_SUFFIX")` (`lib_strfence.so` on
-Linux, `lib_strfence.dylib` on macOS) before running
-`python -EB -m unittest discover -s bindings/python/tests -v`. Note that
-`bindings/python/Cargo.toml` references `strfence = { path = "../.." }`, so
-`maturin` / `pip install ./bindings/python` requires access to the repository
-root.
+On Windows, use `python` in place of `python3`. Keep compiled extension
+artifacts out of the checkout; `dev/verify_wheel.py` installs only into
+temporary directories and never stages files into `bindings/python/python`.
 
 ### Documentation, Python tests and repeatability
 

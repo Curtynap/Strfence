@@ -1,20 +1,69 @@
-//! Pull-based streaming classes and lossless chunk iterator.
+//! Pull-based streaming classes and lossless chunk iterators.
 
-use core::mem::ManuallyDrop;
-use core::ptr::NonNull;
+use core::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
+use std::sync::Once;
 
-use pyo3::exceptions::PyMemoryError;
+use pyo3::exceptions::{PyBufferError, PyMemoryError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyString};
+use pyo3::types::{PyBytes, PyList, PyString};
+use pyo3::{PyTraverseError, PyVisit};
+use strfence::stream::{StreamChunkError, clamp_prefix_end};
 
 use crate::error::{
     BufferTooSmallError, StreamFinishedError, chunk_error_to_py, stream_chunk_error_to_py,
     stream_utf8_error_to_py, utf8_error_to_py,
 };
-use crate::input::{SendBytes, acquire_1d_u8_buffer, extract_py_str_view, with_read_bytes};
-use crate::results::{ClampResult, RetainedText};
+use crate::input::{
+    SendBytes, SharedBytes, copy_str, extract_py_str_view, extract_suffix, keep_validated,
+    with_export, with_read_bytes, with_read_bytes_disjoint,
+};
+use crate::results::{ClampResult, RetainedText, new_py_bytes, new_py_str};
+use crate::scratch::ChunkStorage;
 
-/// Storage backing `ChunkIterator`.
+/// Output element type selected per call for chunk iterators and stream chunkers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChunkOutput {
+    Text,
+    Bytes,
+}
+
+impl ChunkOutput {
+    /// Parses the `output` keyword (`"str"` or `"bytes"`).
+    pub fn parse(output: &str) -> PyResult<Self> {
+        match output {
+            "str" => Ok(Self::Text),
+            "bytes" => Ok(Self::Bytes),
+            other => Err(PyValueError::new_err(format!(
+                "output must be 'str' or 'bytes', got '{other}'"
+            ))),
+        }
+    }
+
+    /// Copies one validated UTF-8 chunk into a new Python `str` or `bytes` object.
+    fn build(self, py: Python<'_>, raw: &[u8]) -> PyResult<Py<PyAny>> {
+        Ok(match self {
+            Self::Text => new_py_str(py, raw)?.unbind().into_any(),
+            Self::Bytes => new_py_bytes(py, raw)?.unbind().into_any(),
+        })
+    }
+}
+
+/// Builds a Python list of `str` or `bytes` chunks from the chunks collected while the GIL was
+/// released.
+pub fn chunks_to_pylist(
+    py: Python<'_>,
+    chunks: Vec<String>,
+    output: ChunkOutput,
+) -> PyResult<Bound<'_, PyList>> {
+    let list = PyList::empty(py);
+    for chunk in chunks {
+        list.append(output.build(py, chunk.as_bytes())?)?;
+    }
+    Ok(list)
+}
+
+/// Storage backing a complete-input chunk iterator.
 enum ChunkBacking {
     PyStr {
         keep: Py<PyString>,
@@ -35,13 +84,12 @@ enum ChunkBacking {
     },
 }
 
-/// Lossless iterator producing consecutive UTF-8 `str` chunks within `max_bytes`.
-#[pyclass(module = "strfence._strfence")]
-pub struct ChunkIterator {
+/// Shared lossless chunking cursor over a complete input.
+pub struct ChunkCore {
     backing: ChunkBacking,
 }
 
-impl ChunkIterator {
+impl ChunkCore {
     pub fn from_input(py: Python<'_>, data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<Self> {
         if let Ok(py_str) = data.cast::<PyString>() {
             let (keep, view, _is_ascii) = extract_py_str_view(py, py_str)?;
@@ -84,29 +132,22 @@ impl ChunkIterator {
             });
         }
 
-        let buf = acquire_1d_u8_buffer(py, data)?;
-        let len = buf.len_bytes();
-        let view = SendBytes::from_raw(buf.buf_ptr().cast::<u8>(), len);
-        let validate = py.detach(move || {
-            // SAFETY: `buf` pins the exporter until `buf.release(py)` below.
-            let bytes = unsafe { view.as_bytes() };
-            strfence::chunk_utf8(bytes, max_bytes).map(|_| ())
-        });
-        let backing_res = match validate {
-            Ok(()) => {
-                // SAFETY: `buf` is still pinned and `chunk_utf8` validated all `len` bytes.
-                let text = unsafe { view.as_str() };
-                Ok(ChunkBacking::Owned {
-                    text: Box::from(text),
-                    offset: 0,
-                    limit: max_bytes,
-                })
+        // The iterator outlives this call, so it keeps its own copy of any other exporter.
+        let text = with_export(py, data, None, usize::MAX, |bytes, _| {
+            if let Err(err) = strfence::chunk_utf8(&bytes, max_bytes) {
+                return Ok(Err(err));
             }
-            Err(err) => Err(chunk_error_to_py(py, err)),
-        };
-        buf.release(py);
+            let len = bytes.len();
+            // SAFETY: `chunk_utf8` validated all of `bytes`.
+            Ok(Ok(unsafe { keep_validated(bytes, len) }?))
+        })?
+        .map_err(|err| chunk_error_to_py(py, err))?;
         Ok(Self {
-            backing: backing_res?,
+            backing: ChunkBacking::Owned {
+                text: text.into_boxed_str(),
+                offset: 0,
+                limit: max_bytes,
+            },
         })
     }
 
@@ -126,15 +167,9 @@ impl ChunkIterator {
             | ChunkBacking::Owned { limit, .. } => *limit,
         }
     }
-}
 
-#[pymethods]
-impl ChunkIterator {
-    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyString>>> {
+    /// Yields the next lossless chunk (`str` or `bytes`), or `None` once exhausted.
+    fn next(&mut self, py: Python<'_>, output: ChunkOutput) -> PyResult<Option<Py<PyAny>>> {
         match &mut self.backing {
             ChunkBacking::PyStr {
                 keep,
@@ -148,7 +183,7 @@ impl ChunkIterator {
                 let s = keep.to_str(py)?;
                 let rest = &s[*offset..];
                 let end = strfence::floor_char_boundary(rest, *limit);
-                let out = PyString::new(py, &rest[..end]).unbind();
+                let out = output.build(py, &rest.as_bytes()[..end])?;
                 *offset += end;
                 Ok(Some(out))
             }
@@ -162,10 +197,9 @@ impl ChunkIterator {
                     return Ok(None);
                 }
                 let raw = keep.as_bytes(py);
-                // SAFETY: Validated UTF-8 at construction; `*offset` is on a scalar boundary.
-                let rest = unsafe { core::str::from_utf8_unchecked(&raw[*offset..]) };
-                let end = strfence::floor_char_boundary(rest, *limit);
-                let out = PyString::from_bytes(py, &rest.as_bytes()[..end])?.unbind();
+                let rest = &raw[*offset..];
+                let end = strfence::floor_char_boundary_utf8(rest, *limit);
+                let out = output.build(py, &rest[..end])?;
                 *offset += end;
                 Ok(Some(out))
             }
@@ -179,19 +213,62 @@ impl ChunkIterator {
                 }
                 let rest = &text[*offset..];
                 let end = strfence::floor_char_boundary(rest, *limit);
-                let out = PyString::new(py, &rest[..end]).unbind();
+                let out = output.build(py, &rest.as_bytes()[..end])?;
                 *offset += end;
                 Ok(Some(out))
             }
         }
     }
 
-    fn __repr__(&self) -> String {
+    fn repr(&self, class: &str) -> String {
         format!(
-            "ChunkIterator(remaining_bytes={}, limit={})",
+            "{}(remaining_bytes={}, limit={})",
+            class,
             self.remaining_bytes(),
             self.limit()
         )
+    }
+}
+
+/// Lossless iterator producing consecutive UTF-8 `str` chunks within `max_bytes`.
+#[pyclass(module = "strfence._strfence")]
+pub struct ChunkIterator {
+    pub(crate) core: ChunkCore,
+}
+
+#[pymethods]
+impl ChunkIterator {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.core.next(py, ChunkOutput::Text)
+    }
+
+    fn __repr__(&self) -> String {
+        self.core.repr("ChunkIterator")
+    }
+}
+
+/// Lossless iterator producing consecutive `bytes` chunks within `max_bytes`.
+#[pyclass(module = "strfence._strfence")]
+pub struct BytesChunkIterator {
+    pub(crate) core: ChunkCore,
+}
+
+#[pymethods]
+impl BytesChunkIterator {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.core.next(py, ChunkOutput::Bytes)
+    }
+
+    fn __repr__(&self) -> String {
+        self.core.repr("BytesChunkIterator")
     }
 }
 
@@ -277,12 +354,14 @@ impl Utf8StreamValidator {
     }
 }
 
-/// Fail-closed streaming UTF-8 validator and prefix clamper with `O(max_bytes)` memory.
+/// Fail-closed streaming UTF-8 validator and prefix clamper with `O(max_bytes)` memory and an
+/// optional truncation suffix.
 #[pyclass(module = "strfence._strfence")]
 pub struct StreamClamper {
     validator: strfence::stream::Utf8StreamValidator,
     prefix: Vec<u8>,
     max_bytes: usize,
+    suffix: Box<str>,
     first_dropped_byte: Option<u8>,
     latched_error: Option<strfence::stream::StreamUtf8Error>,
     finished: bool,
@@ -290,12 +369,22 @@ pub struct StreamClamper {
 
 #[pymethods]
 impl StreamClamper {
+    /// Creates a clamper retaining at most `max_bytes` leading bytes of the stream.
+    ///
+    /// `suffix` is appended verbatim to the result's `text` only when the stream is longer than
+    /// `max_bytes`, and only then is room reserved for it. A suffix longer than `max_bytes` is
+    /// never appended, and a truncated stream then retains nothing.
     #[new]
-    const fn new(max_bytes: usize) -> Self {
+    #[pyo3(
+        signature = (max_bytes, suffix = Box::default()),
+        text_signature = "(max_bytes, suffix='')"
+    )]
+    fn new(max_bytes: usize, #[pyo3(from_py_with = extract_suffix)] suffix: Box<str>) -> Self {
         Self {
             validator: strfence::stream::Utf8StreamValidator::new(),
             prefix: Vec::new(),
             max_bytes,
+            suffix,
             first_dropped_byte: None,
             latched_error: None,
             finished: false,
@@ -305,6 +394,12 @@ impl StreamClamper {
     #[getter]
     const fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    /// The configured truncation suffix (appended only when the stream exceeds `max_bytes`).
+    #[getter]
+    fn suffix(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        Ok(new_py_str(py, self.suffix.as_bytes())?.unbind())
     }
 
     #[getter]
@@ -362,6 +457,9 @@ impl StreamClamper {
     }
 
     /// Finalizes validation and returns a `ClampResult` for the retained prefix.
+    ///
+    /// Its `text` includes an appended suffix, which `suffix_applied` reports; `end`,
+    /// `dropped_bytes`, `was_truncated` and `slice(buf)` describe the retained prefix alone.
     fn finish(&mut self, py: Python<'_>) -> PyResult<ClampResult> {
         if let Some(err) = self.latched_error {
             return Err(stream_utf8_error_to_py(py, err, None));
@@ -380,30 +478,36 @@ impl StreamClamper {
             }
         };
 
-        let mut end = self.prefix.len();
-        if let Some(dropped) = self.first_dropped_byte {
-            if (dropped & 0xC0) == 0x80 {
-                while end > 0 && (self.prefix[end - 1] & 0xC0) == 0x80 {
-                    end -= 1;
-                }
-                end = end.saturating_sub(1);
+        let mut end = clamp_prefix_end(&self.prefix, self.prefix.len(), self.first_dropped_byte);
+        let mut suffix = "";
+        if (end as u64) < total_bytes {
+            // Like the core's `StreamClamper`, give up the suffix's room even if it cannot fit.
+            let room = self.max_bytes.saturating_sub(self.suffix.len());
+            end = strfence::floor_char_boundary_utf8(&self.prefix[..end], room);
+            if self.suffix.len() <= self.max_bytes {
+                suffix = &self.suffix;
             }
         }
 
-        let text = match core::str::from_utf8(&self.prefix[..end]) {
+        let retained = match core::str::from_utf8(&self.prefix[..end]) {
             Ok(text) => text,
             Err(err) => return Err(utf8_error_to_py(py, err)),
         };
+        let mut text = String::new();
+        text.try_reserve_exact(end + suffix.len())
+            .map_err(|_| PyMemoryError::new_err("failed to allocate the clamped text"))?;
+        text.push_str(retained);
+        text.push_str(suffix);
 
         self.finished = true;
         let original_len = usize::try_from(total_bytes).map_err(|_| {
             pyo3::exceptions::PyOverflowError::new_err("stream length exceeds usize::MAX")
         })?;
-        let retained = RetainedText::from_owned_string(text.to_owned());
         Ok(ClampResult {
-            retained,
+            retained: RetainedText::from_owned_string(text),
             end,
             original_len,
+            suffix_applied: !suffix.is_empty(),
         })
     }
 
@@ -430,164 +534,429 @@ enum PushFailure {
     OutOfMemory,
 }
 
-/// Pull-based lossless UTF-8 stream chunker backed by `strfence::stream::StreamChunker`.
-#[pyclass(module = "strfence._strfence")]
-pub struct StreamChunker {
-    chunker: ManuallyDrop<strfence::stream::StreamChunker<'static>>,
-    buf_ptr: NonNull<[u8]>,
-    max_bytes: usize,
-    total_bytes: u64,
-    state: ChunkerState,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ChunkerState {
+pub enum ChunkerState {
     Open,
     Failed,
     Finished,
 }
 
-// SAFETY: `StreamChunker` owns `buf_ptr` exclusively and PyO3 enforces exclusive `&mut`
-// access via `PyClassGuardMut` across Python threads.
-unsafe impl Send for StreamChunker {}
-// SAFETY: Shared `&StreamChunker` methods only read immutable/atomic metadata under GIL borrow guard.
-unsafe impl Sync for StreamChunker {}
-
-impl Drop for StreamChunker {
-    fn drop(&mut self) {
-        // SAFETY: Drop `chunker` first so it releases `&'static mut [u8]` before freeing `buf_ptr`.
-        unsafe {
-            ManuallyDrop::drop(&mut self.chunker);
-            drop(Box::from_raw(self.buf_ptr.as_ptr()));
+impl ChunkerState {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Failed => "failed",
+            Self::Finished => "finished",
         }
     }
 }
 
-#[pymethods]
-impl StreamChunker {
-    #[new]
-    fn new(py: Python<'_>, max_bytes: usize) -> PyResult<Self> {
+#[derive(Clone, Copy)]
+pub(crate) enum ChunkerOp {
+    Push,
+    Flush,
+    Finish,
+}
+
+/// What one chunker operation produced.
+pub(crate) struct ChunkerStep {
+    /// Chunks completed before the operation ended, even if it failed.
+    pub(crate) chunks: Vec<String>,
+    /// Input bytes consumed, or the core error.
+    pub(crate) result: Result<usize, StreamChunkError>,
+}
+
+/// Why a chunker lost buffered text. It can only report that from then on.
+#[derive(Clone, Copy)]
+enum ChunkerFault {
+    /// The lent `bytearray` no longer holds the characters that were buffered in it.
+    ScratchModified,
+    OutOfMemory,
+}
+
+impl ChunkerFault {
+    fn to_py(self) -> PyErr {
+        match self {
+            Self::ScratchModified => PyBufferError::new_err(
+                "the lent buffer was modified while the chunker was using it as scratch",
+            ),
+            Self::OutOfMemory => PyMemoryError::new_err("failed to allocate a chunk"),
+        }
+    }
+}
+
+/// A core chunker together with the scratch it borrows.
+struct LiveChunker {
+    // Declared first: fields drop in order, so the borrow ends before the storage is released.
+    chunker: strfence::stream::StreamChunker<'static>,
+    storage: ChunkStorage,
+}
+
+/// The chunker behind `StreamChunker` and `ChunkWriter`, with their shared bookkeeping.
+///
+/// Python code can write a lent `bytearray` at any time, although the contract forbids it. Text
+/// buffered there is therefore not trusted: every chunk is copied out before it is validated, and
+/// a chunk that is no longer UTF-8 ends the chunker with a `BufferError`.
+pub(crate) struct ChunkerCore {
+    /// `None` once the garbage collector has cleared the owner.
+    live: Option<LiveChunker>,
+    fault: Option<ChunkerFault>,
+    max_bytes: usize,
+    total_bytes: u64,
+    state: ChunkerState,
+}
+
+impl ChunkerCore {
+    pub(crate) fn new(
+        py: Python<'_>,
+        max_bytes: usize,
+        buffer: Option<&Bound<'_, PyAny>>,
+        what: &str,
+    ) -> PyResult<Self> {
         if max_bytes < 4 {
             let msg = format!("live UTF-8 chunking requires at least 4 bytes, got {max_bytes}");
             let err = BufferTooSmallError::new_err((msg,));
             let _ = err.value(py).setattr("provided", max_bytes);
             return Err(err);
         }
-        let mut backing = Vec::<u8>::new();
-        backing
-            .try_reserve_exact(max_bytes)
-            .map_err(|_| PyMemoryError::new_err("failed to allocate stream chunker buffer"))?;
-        backing.resize(max_bytes, 0);
-        let boxed = backing.into_boxed_slice();
-        let raw_ptr = Box::into_raw(boxed);
-        // SAFETY: `raw_ptr` came from `Box::into_raw` and is non-null and valid for `max_bytes` bytes.
-        let buf_ptr = unsafe { NonNull::new_unchecked(raw_ptr) };
-        // SAFETY: `buf_ptr` stays at a fixed heap address until `Drop` after `chunker` is dropped.
-        let buf_ref: &'static mut [u8] = unsafe { &mut *buf_ptr.as_ptr() };
-        let chunker = strfence::stream::StreamChunker::new(buf_ref)
+        // SAFETY: `LiveChunker` drops the chunker before the storage it borrows from.
+        let (scratch, storage) = unsafe { ChunkStorage::acquire(py, max_bytes, buffer, what) }?;
+        let chunker = strfence::stream::StreamChunker::new(scratch)
             .map_err(|err| stream_chunk_error_to_py(py, err, None))?;
         Ok(Self {
-            chunker: ManuallyDrop::new(chunker),
-            buf_ptr,
+            live: Some(LiveChunker { chunker, storage }),
+            fault: None,
             max_bytes,
             total_bytes: 0,
             state: ChunkerState::Open,
         })
     }
 
+    pub(crate) const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub(crate) const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub(crate) const fn state(&self) -> ChunkerState {
+        self.state
+    }
+
+    /// Marks the stream as failed for a reason outside the chunker.
+    pub(crate) const fn mark_failed(&mut self) {
+        self.state = ChunkerState::Failed;
+    }
+
+    pub(crate) fn borrows_buffer(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.storage.lent_range().is_some())
+    }
+
+    pub(crate) fn buffer_kind(&self) -> &'static str {
+        if self.borrows_buffer() {
+            "borrowed"
+        } else {
+            "owned"
+        }
+    }
+
+    /// Runs one operation with the GIL released. `input` is for [`ChunkerOp::Push`]; input
+    /// overlapping lent scratch is refused with `BufferError` before the operation runs.
+    pub(crate) fn run(
+        &mut self,
+        py: Python<'_>,
+        input: Option<&Bound<'_, PyAny>>,
+        op: ChunkerOp,
+    ) -> PyResult<ChunkerStep> {
+        if let Some(fault) = self.fault {
+            return Err(fault.to_py());
+        }
+        let Some(live) = self.live.as_mut() else {
+            return Err(stream_chunk_error_to_py(
+                py,
+                StreamChunkError::Finished,
+                None,
+            ));
+        };
+        let scratch = live.storage.lent_range();
+        let chunker = &mut live.chunker;
+        let mut step = move |bytes: &[u8]| run_step(chunker, bytes, op, scratch.is_some());
+        let outcome = match input {
+            Some(data) => with_read_bytes_disjoint(py, data, scratch, step)?,
+            None => py.detach(|| step(&[])),
+        };
+        let step = outcome.map_err(|fault| self.latch(fault))?;
+        self.record(op, &step.result);
+        Ok(step)
+    }
+
+    /// Returns any valid undelivered text once after a failure, or `None`.
+    pub(crate) fn recover(&mut self) -> PyResult<Option<String>> {
+        if let Some(fault) = self.fault {
+            return Err(fault.to_py());
+        }
+        let Some(live) = self.live.as_mut() else {
+            return Ok(None);
+        };
+        let lent = live.storage.lent_range().is_some();
+        let chunker = &mut live.chunker;
+        guard_scratch(lent, || {
+            chunker
+                .recover()
+                .map(|part| own_chunk(part, lent))
+                .transpose()
+        })
+        .map_err(|fault| self.latch(fault))
+    }
+
+    fn latch(&mut self, fault: ChunkerFault) -> PyErr {
+        self.fault = Some(fault);
+        self.state = ChunkerState::Failed;
+        fault.to_py()
+    }
+
+    fn record(&mut self, op: ChunkerOp, result: &Result<usize, StreamChunkError>) {
+        match (op, result) {
+            (ChunkerOp::Push, Ok(consumed)) => {
+                self.total_bytes = self.total_bytes.saturating_add(*consumed as u64);
+            }
+            (ChunkerOp::Push, Err(StreamChunkError::InvalidUtf8(err))) => {
+                self.state = ChunkerState::Failed;
+                self.total_bytes = self.total_bytes.max(err.valid_up_to());
+            }
+            (ChunkerOp::Push, Err(StreamChunkError::OffsetOverflow)) => {
+                self.state = ChunkerState::Failed;
+            }
+            (ChunkerOp::Finish, Ok(_)) => self.state = ChunkerState::Finished,
+            (ChunkerOp::Finish, Err(err)) if *err != StreamChunkError::Finished => {
+                self.state = ChunkerState::Failed;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match &self.live {
+            Some(live) => live.storage.traverse(visit),
+            None => Ok(()),
+        }
+    }
+
+    /// Releases the chunker and its scratch; the stream reads as finished from then on.
+    pub(crate) fn clear(&mut self) {
+        self.state = ChunkerState::Finished;
+        self.live = None;
+    }
+}
+
+fn run_step(
+    chunker: &mut strfence::stream::StreamChunker<'static>,
+    bytes: &[u8],
+    op: ChunkerOp,
+    lent: bool,
+) -> Result<ChunkerStep, ChunkerFault> {
+    guard_scratch(lent, || {
+        let mut chunks: Result<Vec<String>, ChunkerFault> = Ok(Vec::new());
+        let mut emit = |part: &str| {
+            if let Ok(out) = &mut chunks {
+                let pushed = own_chunk(part, lent).and_then(|chunk| {
+                    out.try_reserve(1).map_err(|_| ChunkerFault::OutOfMemory)?;
+                    out.push(chunk);
+                    Ok(())
+                });
+                if let Err(fault) = pushed {
+                    chunks = Err(fault);
+                }
+            }
+        };
+        let result = match op {
+            ChunkerOp::Push => chunker.push(bytes, &mut emit),
+            ChunkerOp::Flush => chunker.flush(&mut emit),
+            ChunkerOp::Finish => chunker.finish(&mut emit),
+        };
+        Ok(ChunkerStep {
+            chunks: chunks?,
+            result: result.map(|()| bytes.len()),
+        })
+    })
+}
+
+/// Copies an emitted chunk out of the chunker.
+///
+/// A chunk in lent scratch can change even after the core has validated it, so there the private
+/// copy is what gets validated.
+fn own_chunk(part: &str, lent: bool) -> Result<String, ChunkerFault> {
+    if !lent {
+        return copy_str(part).map_err(|_| ChunkerFault::OutOfMemory);
+    }
+    // SAFETY: `part` is valid for reads of its length and is only used right here.
+    let shared = unsafe { SharedBytes::new(part.as_ptr(), part.len()) };
+    let copy = shared.to_vec().map_err(|_| ChunkerFault::OutOfMemory)?;
+    String::from_utf8(copy).map_err(|_| ChunkerFault::ScratchModified)
+}
+
+thread_local! {
+    /// Set while a panic on this thread would only mean that lent scratch was modified.
+    static EXPECT_PANIC: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `step` on a core chunker, reporting modified lent scratch as a fault.
+///
+/// In safe Rust nothing can write scratch the core borrows exclusively, so the core treats text
+/// there that is no longer UTF-8 as a bug and panics. For a lent `bytearray` it is a caller's
+/// mistake. The chunker is never used again after a fault, so its state does not matter.
+fn guard_scratch<T>(
+    lent: bool,
+    step: impl FnOnce() -> Result<T, ChunkerFault>,
+) -> Result<T, ChunkerFault> {
+    if !lent {
+        return step();
+    }
+    // Keep the panic message off stderr. The extension links its own copy of `std`, so this hook
+    // sees only panics raised inside it, and it passes every other one on.
+    static QUIET_HOOK: Once = Once::new();
+    QUIET_HOOK.call_once(|| {
+        let previous = take_hook();
+        set_hook(Box::new(move |info| {
+            if !EXPECT_PANIC.get() {
+                previous(info);
+            }
+        }));
+    });
+    EXPECT_PANIC.set(true);
+    let outcome = catch_unwind(AssertUnwindSafe(step));
+    EXPECT_PANIC.set(false);
+    outcome.unwrap_or(Err(ChunkerFault::ScratchModified))
+}
+
+/// Pull-based lossless UTF-8 stream chunker backed by `strfence::stream::StreamChunker`.
+#[pyclass(module = "strfence._strfence")]
+pub struct StreamChunker {
+    core: ChunkerCore,
+}
+
+#[pymethods]
+impl StreamChunker {
+    /// Creates a lossless UTF-8 chunker emitting chunks of at most `max_bytes` bytes.
+    ///
+    /// By default a zeroed `max_bytes` working buffer is allocated. Pass a `bytearray` as
+    /// `buffer` (at least `max_bytes` bytes) to borrow caller-managed storage instead: no
+    /// allocation is made, the first `max_bytes` bytes are used as scratch (zeroed on
+    /// construction, unspecified afterwards), and the `bytearray` cannot be resized until
+    /// the chunker is garbage-collected (`BufferError`).
+    ///
+    /// Do not write to those bytes at all, from any thread, while the chunker is alive. Lending
+    /// them to a second chunker, passing them to a `write_*_into` function as the destination, or
+    /// passing them (or a view overlapping them) back as `push` input raises `BufferError` and
+    /// changes nothing. Any other write can garble the emitted text, or end the chunker: it then
+    /// raises `BufferError` from that call on.
+    #[new]
+    #[pyo3(signature = (max_bytes, buffer = None))]
+    fn new<'py>(
+        py: Python<'py>,
+        max_bytes: usize,
+        buffer: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            core: ChunkerCore::new(py, max_bytes, buffer, "stream chunker")?,
+        })
+    }
+
     #[getter]
     const fn max_bytes(&self) -> usize {
-        self.max_bytes
+        self.core.max_bytes()
+    }
+
+    /// Whether the working buffer is a caller-supplied `bytearray` rather than an owned allocation.
+    #[getter]
+    fn borrows_buffer(&self) -> bool {
+        self.core.borrows_buffer()
     }
 
     #[getter]
     const fn total_bytes(&self) -> u64 {
-        self.total_bytes
+        self.core.total_bytes()
     }
 
-    /// Processes `data` and returns a `list[str]` of completed UTF-8 chunks without per-chunk GIL callbacks.
-    fn push(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
-        let chunker = &mut *self.chunker;
-        let total = &mut self.total_bytes;
-        let state = &mut self.state;
-
-        let (chunks, res) = with_read_bytes(py, data, move |bytes| {
-            let mut out = Vec::new();
-            let res = chunker.push(bytes, |part| out.push(part.to_owned()));
-            match res {
-                Ok(()) => {
-                    *total = total.saturating_add(bytes.len() as u64);
-                }
-                Err(strfence::stream::StreamChunkError::InvalidUtf8(utf8_err)) => {
-                    *state = ChunkerState::Failed;
-                    *total = (*total).max(utf8_err.valid_up_to());
-                }
-                Err(strfence::stream::StreamChunkError::OffsetOverflow) => {
-                    *state = ChunkerState::Failed;
-                }
-                Err(
-                    strfence::stream::StreamChunkError::Finished
-                    | strfence::stream::StreamChunkError::BufferTooSmall { .. },
-                ) => {}
-            }
-            (out, res)
-        })?;
-
-        match res {
-            Ok(()) => Ok(chunks),
-            Err(err) => Err(stream_chunk_error_to_py(py, err, Some(&chunks))),
+    /// Processes `data` and returns a list of completed UTF-8 chunks (`str` or `bytes` per `output`)
+    /// without per-chunk GIL callbacks. Raises `BufferError` without consuming anything when
+    /// `data` overlaps the borrowed `buffer`.
+    #[pyo3(signature = (data, *, output = "str"))]
+    fn push(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        output: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let mode = ChunkOutput::parse(output)?;
+        let step = self.core.run(py, Some(data), ChunkerOp::Push)?;
+        let list = chunks_to_pylist(py, step.chunks, mode)?;
+        match step.result {
+            Ok(_) => Ok(list.unbind().into_any()),
+            Err(err) => Err(stream_chunk_error_to_py(py, err, Some(&list))),
         }
     }
 
-    /// Delivers any buffered complete characters immediately, returning a `list[str]`.
-    fn flush(&mut self, py: Python<'_>) -> PyResult<Vec<String>> {
-        let chunker = &mut *self.chunker;
-        let mut out = Vec::new();
-        chunker
-            .flush(|part| out.push(part.to_owned()))
-            .map_err(|err| stream_chunk_error_to_py(py, err, None))?;
-        Ok(out)
+    /// Delivers any buffered complete characters immediately as a `list[str]` or `list[bytes]`.
+    #[pyo3(signature = (*, output = "str"))]
+    fn flush(&mut self, py: Python<'_>, output: &str) -> PyResult<Py<PyAny>> {
+        self.drain(py, output, ChunkerOp::Flush)
     }
 
-    /// Closes the stream and delivers any final buffered chunk, returning a `list[str]`.
-    fn finish(&mut self, py: Python<'_>) -> PyResult<Vec<String>> {
-        let chunker = &mut *self.chunker;
-        let mut out = Vec::new();
-        match chunker.finish(|part| out.push(part.to_owned())) {
-            Ok(()) => {
-                self.state = ChunkerState::Finished;
-                Ok(out)
-            }
-            Err(err) => {
-                if !matches!(err, strfence::stream::StreamChunkError::Finished) {
-                    self.state = ChunkerState::Failed;
-                }
-                Err(stream_chunk_error_to_py(py, err, None))
-            }
-        }
+    /// Closes the stream and delivers any final buffered chunk as a `list[str]` or `list[bytes]`.
+    #[pyo3(signature = (*, output = "str"))]
+    fn finish(&mut self, py: Python<'_>, output: &str) -> PyResult<Py<PyAny>> {
+        self.drain(py, output, ChunkerOp::Finish)
     }
 
     /// Returns any valid undelivered buffered text once after a failure, or `None`.
-    fn recover(&mut self) -> Option<String> {
-        self.chunker.recover().map(str::to_owned)
+    #[pyo3(signature = (*, output = "str"))]
+    fn recover(&mut self, py: Python<'_>, output: &str) -> PyResult<Option<Py<PyAny>>> {
+        let mode = ChunkOutput::parse(output)?;
+        self.core
+            .recover()?
+            .map(|part| mode.build(py, part.as_bytes()))
+            .transpose()
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.core.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.core.clear();
     }
 
     fn __repr__(&self) -> String {
-        let state = match self.state {
-            ChunkerState::Open => "open",
-            ChunkerState::Failed => "failed",
-            ChunkerState::Finished => "finished",
-        };
         format!(
-            "StreamChunker(max_bytes={}, total_bytes={}, state='{}')",
-            self.max_bytes, self.total_bytes, state
+            "StreamChunker(max_bytes={}, total_bytes={}, state='{}', buffer='{}')",
+            self.core.max_bytes(),
+            self.core.total_bytes(),
+            self.core.state().name(),
+            self.core.buffer_kind()
         )
+    }
+}
+
+impl StreamChunker {
+    fn drain(&mut self, py: Python<'_>, output: &str, op: ChunkerOp) -> PyResult<Py<PyAny>> {
+        let mode = ChunkOutput::parse(output)?;
+        let step = self.core.run(py, None, op)?;
+        let list = chunks_to_pylist(py, step.chunks, mode)?;
+        match step.result {
+            Ok(_) => Ok(list.unbind().into_any()),
+            Err(err) => Err(stream_chunk_error_to_py(py, err, None)),
+        }
     }
 }
 
 /// Registers streaming classes on the Python module.
 pub fn register_stream(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ChunkIterator>()?;
+    m.add_class::<BytesChunkIterator>()?;
     m.add_class::<Utf8StreamValidator>()?;
     m.add_class::<StreamClamper>()?;
     m.add_class::<StreamChunker>()?;

@@ -142,6 +142,9 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/cargo_compatibility.py` | Pure in-memory reader attributing a crate's MSRV from `Cargo.toml`, workspace inheritance, or explicit `README.md` declarations (Python 3.11+). |
 | `dev/diagnostic-preview-trial.py` | Offline Cargo diagnostic trial measuring real compiler diagnostics and lockfile fallback behavior. |
 | `dev/step-summary-trial.py` | Compare fixed-cap and destination-aware Markdown step-summary policies using `diagnostic_preview` (`--batch` / `--batch-size-bound`). |
+| `dev/c_smoke.py` | Build the `bindings/c` release static library and compile, link, and run the smoke test on any host as strict C11 and then as every `STANDARDS` mode (strict C99, C17, C++17, and C++20; `cc`/`c++` on POSIX through `--compiler`/`--cxx`, MSVC through `vswhere` on Windows, which has no C99 mode so it runs C11, C17, C++17, and C++20). |
+| `dev/install_c_bindings.py` | Install the `bindings/c` header and static library into a prefix with pkg-config and CMake package metadata; `--verify` builds and runs the smoke test as a consumer of the fresh prefix. |
+| `dev/verify_wheel.py` | Inspect a built `strfence` wheel (extension module, `py.typed`, stub, `RECORD`, licenses, metadata), install it into a temporary directory, and run the `unittest` suite against the installed package. |
 
 ### Benchmarks, qualification, showcase and archive verification
 
@@ -165,6 +168,7 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/test_cargo_compatibility.py` | Tests for `cargo_compatibility.py` manifest, workspace, README, and conflict handling. |
 | `dev/test_cargo_diagnostic.py` | Tests for `cargo_diagnostic.py` selection and stderr dependency-resolution triage. |
 | `dev/test_clippy_json.py` | Tests for `clippy_json.py` strict duplicate-key rejection. |
+| `dev/test_docs.py` | Checks relative links and heading anchors in every Markdown file, keeps the AI contribution policy and pull request template in step, and pins the core-size, install, and `unsafe`-coverage claims. |
 | `dev/test_preview_captures.py` | Tests for `preview_captures.py` grouped preview, per-capture caps, and batch fallback. |
 | `dev/test_privacy.py` | Synthetic checks for private content, filenames, archive members and sanitized reports. |
 | `dev/test_qualify_grouped_previews.py` | Tests for `qualify_grouped_previews.py` qualification and `--rehearse`. |
@@ -172,6 +176,16 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/test_step_summary_trial.py` | Tests for `step-summary-trial.py` budget reservation and export modes. |
 | `dev/test_verification_entrypoints.py` | Verification commands, CI workflow, package link integrity and repository privacy checks. |
 | `dev/test_verify_benchmark_archive.py` | Tests for `verify_benchmark_archive.py` receipt validation, header memory release, and tamper rejection. |
+| `dev/test_c_abi.py` | Compares every struct field, status code, and prototype in `strfence.h` with the Rust definitions in `bindings/c/src/lib.rs`, in both directions. |
+| `dev/test_c_smoke.py` | Tests for `c_smoke.py` platform commands, the C99/C11/C17/C++17/C++20 standards matrix (builders, MSVC batch generation, and a mocked `main()` that pins the five build-and-run invocations), `native-static-libs` parsing, the header contract that every `strfence_*` declaration and every struct field carries its own `/** */` doc comment and that the doc of every `*_len` / `max_*` parameter states its unit, and the CI C-FFI, installer, and sanitizer wiring. |
+| `dev/test_install_c_bindings.py` | Tests for `install_c_bindings.py` metadata rendering, consumer verification, CI wiring, and a real install into a temporary prefix (requires Cargo). |
+| `dev/test_verify_wheel.py` | Tests for `verify_wheel.py` archive inspection plus the `bindings/python` packaging contract (license copies, `license-files`, committed lockfile, wheel-verifying CI job). |
+
+### C FFI consumer fixture
+
+| File | Purpose |
+| --- | --- |
+| `dev/c-consumer/CMakeLists.txt` | Reference CMake consumer doing `find_package(strfence CONFIG REQUIRED)` and linking `strfence::strfence` into the C smoke test; used by `dev/install_c_bindings.py --verify`. |
 
 ### Separate path-consumer Cargo fixture
 

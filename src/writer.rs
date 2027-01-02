@@ -43,19 +43,7 @@
 
 use core::fmt;
 
-use crate::floor_char_boundary;
-
-#[inline]
-const fn floor_char_boundary_bytes(valid_utf8: &[u8], index: usize) -> usize {
-    if index >= valid_utf8.len() {
-        return valid_utf8.len();
-    }
-    let mut end = index;
-    while end > 0 && (valid_utf8[end] & 0xC0) == 0x80 {
-        end -= 1;
-    }
-    end
-}
+use crate::{floor_char_boundary, floor_char_boundary_utf8};
 
 /// The finalized result of bounded UTF-8 formatting into a caller-owned buffer.
 ///
@@ -114,6 +102,13 @@ impl<'a> BoundedWriteResult<'a> {
     /// [`Self::text`] before any appended truncation suffix.
     #[must_use]
     pub const fn retained_prefix_bytes(&self) -> usize {
+        self.retained_prefix_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_prefix_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
         self.retained_prefix_bytes
     }
 
@@ -275,6 +270,14 @@ impl<'buf, 'suf> BoundedWriter<'buf, 'suf> {
         self.buf.len()
     }
 
+    /// Returns the number of formatted input bytes retained in the buffer so far,
+    /// under the name every write and streaming result shares. Once output
+    /// overflows, this is the prefix left beside the reserved suffix.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
+        self.filled
+    }
+
     /// Returns the total number of formatted UTF-8 bytes passed to this writer
     /// so far (including bytes discarded after truncation), saturating at
     /// `usize::MAX`.
@@ -339,7 +342,7 @@ impl fmt::Write for BoundedWriter<'_, '_> {
         self.truncated = true;
         let prefix_cap = self.buf.len().saturating_sub(self.suffix.len());
         if self.filled > prefix_cap {
-            self.filled = floor_char_boundary_bytes(&self.buf[..self.filled], prefix_cap);
+            self.filled = floor_char_boundary_utf8(&self.buf[..self.filled], prefix_cap);
         } else {
             let take = floor_char_boundary(s, prefix_cap - self.filled);
             if take > 0 {
@@ -356,7 +359,7 @@ impl fmt::Write for BoundedWriter<'_, '_> {
 mod tests {
     use core::fmt::Write as _;
 
-    use super::{BoundedWriter, floor_char_boundary_bytes};
+    use super::BoundedWriter;
 
     #[test]
     fn original_len_saturates_without_overflow_or_underflow() {
@@ -384,17 +387,5 @@ mod tests {
         assert_eq!(result.dropped_bytes(), usize::MAX - 3);
         assert!(result.was_truncated());
         assert!(result.suffix_applied());
-    }
-
-    #[test]
-    fn floor_char_boundary_bytes_matches_str_boundaries() {
-        let sample = "aé€🦀";
-        let bytes = sample.as_bytes();
-        for idx in 0..=bytes.len() + 2 {
-            let expected = crate::floor_char_boundary(sample, idx);
-            assert_eq!(floor_char_boundary_bytes(bytes, idx), expected);
-        }
-        assert_eq!(floor_char_boundary_bytes(b"", 0), 0);
-        assert_eq!(floor_char_boundary_bytes(b"", 5), 0);
     }
 }

@@ -33,6 +33,30 @@
 //! `usize::MAX`). Empty writes (`""`) never trigger truncation, even at exact
 //! capacity.
 //!
+//! # Truncation suffix
+//!
+//! Every writer has a `with_suffix` constructor ([`BoundedCStrWriter`] has one
+//! per policy) that marks truncated output with a suffix such as `"..."`. The
+//! rule is the one of [`crate::writer::BoundedWriter::with_suffix`] and of the
+//! `*_for_suffix` planners:
+//!
+//! - Output that fits the whole capacity is never shortened and gains no
+//!   suffix. Room is reserved only once output overflows: the retained output
+//!   then backs off to the last scalar or escape boundary within
+//!   `capacity - suffix.len()` bytes.
+//! - `finish` appends the suffix when capacity truncated the input, the suffix
+//!   is non-empty, and it fits the capacity. An interior `\0` that stops
+//!   [`BoundedCStrWriter::until_nul_with_suffix`] never gains one.
+//! - A suffix longer than the capacity leaves the retained output empty and is
+//!   omitted (`suffix_applied() == false`). An empty suffix changes nothing.
+//! - The suffix is copied verbatim and **not** encoded, so pass text that is
+//!   already valid in the target format (for a URL, `%E2%80%A6` rather than
+//!   `\u{2026}`). Its `len()` is the `suffix_*_bytes` a planner takes.
+//! - `text()` and `written_bytes()` include an appended suffix, while
+//!   `retained_raw_bytes()`, `dropped_bytes()`, and `was_truncated()` describe
+//!   the formatted input alone. Buffer bytes past the returned text may hold
+//!   output written before the back-off.
+//!
 //! # Examples
 //!
 //! ```
@@ -140,34 +164,171 @@ const fn utf8_scalar_len(lead: u8) -> usize {
     }
 }
 
-/// Copies a contiguous run of verbatim UTF-8 bytes into `buf[..limit]`,
-/// backing off to a Unicode scalar boundary when `run` exceeds remaining
-/// capacity. Returns `true` if the entire run fit, or `false` if truncated.
-#[inline]
-fn copy_plain_utf8_run(
-    buf: &mut [u8],
-    limit: usize,
-    filled: &mut usize,
-    retained_raw_bytes: &mut usize,
-    run: &str,
-) -> bool {
-    let remaining = limit - *filled;
-    let bytes = run.as_bytes();
-    if bytes.len() <= remaining {
-        let end = *filled + bytes.len();
-        buf[*filled..end].copy_from_slice(bytes);
-        *filled = end;
-        *retained_raw_bytes += bytes.len();
-        true
-    } else {
-        let take = floor_char_boundary(run, remaining);
-        if take > 0 {
-            let end = *filled + take;
-            buf[*filled..end].copy_from_slice(&bytes[..take]);
-            *filled = end;
-            *retained_raw_bytes += take;
+/// Output cursor shared by every writer in this module: the caller's buffer, the
+/// optional truncation suffix, and the mark that delays reserving the suffix until
+/// output overflows.
+///
+/// `TERMINATOR` is the number of trailing buffer bytes kept free for a C-string
+/// `\0`: 1 for [`BoundedCStrWriter`], 0 for the encoded writers.
+struct Payload<'buf, 'suf, const TERMINATOR: usize> {
+    buf: &'buf mut [u8],
+    suffix: &'suf str,
+    filled: usize,
+    retained_raw_bytes: usize,
+    /// Payload and raw position of the last scalar or escape boundary at or before
+    /// `prefix_cap()`. Recorded when output first grows past that cap and restored if
+    /// it later overflows; until then the current position is that boundary.
+    mark_filled: usize,
+    mark_raw: usize,
+}
+
+// The copy helpers are inlined into each writer's escape loop so that the position stays in
+// registers there: one out-of-line call would reload it from memory for every escape.
+#[allow(clippy::inline_always)]
+impl<'buf, 'suf, const TERMINATOR: usize> Payload<'buf, 'suf, TERMINATOR> {
+    const fn new(buf: &'buf mut [u8], suffix: &'suf str) -> Self {
+        Self {
+            buf,
+            suffix,
+            filled: 0,
+            retained_raw_bytes: 0,
+            mark_filled: 0,
+            mark_raw: 0,
         }
-        false
+    }
+
+    /// Returns the buffer bytes usable for the payload and its suffix.
+    const fn capacity(&self) -> usize {
+        self.buf.len().saturating_sub(TERMINATOR)
+    }
+
+    /// Returns the payload boundary the truncation suffix keeps free: the prefix
+    /// retained after a capacity overflow ends at or before it.
+    const fn prefix_cap(&self) -> usize {
+        self.capacity().saturating_sub(self.suffix.len())
+    }
+
+    /// Copies `run`, unescaped text whose scalars are the smallest units, and returns
+    /// whether all of it fit before [`Self::capacity`].
+    ///
+    /// A run that does not fit is the capacity overflow: the payload then ends at the
+    /// longest scalar boundary at or before [`Self::prefix_cap`], within `run` when it
+    /// starts there and otherwise at the mark, so nothing beyond the retained prefix is
+    /// written for it.
+    #[inline(always)]
+    fn push_run(&mut self, run: &str) -> bool {
+        let start = self.filled;
+        let prefix_cap = self.prefix_cap();
+        if run.len() > self.capacity() - start {
+            if start <= prefix_cap {
+                let take = floor_char_boundary(run, prefix_cap - start);
+                self.advance(take, take)
+                    .copy_from_slice(&run.as_bytes()[..take]);
+            } else {
+                self.restore_mark();
+            }
+            return false;
+        }
+        if start <= prefix_cap && start + run.len() > prefix_cap {
+            let take = floor_char_boundary(run, prefix_cap - start);
+            self.mark_filled = start + take;
+            self.mark_raw = self.retained_raw_bytes + take;
+        }
+        self.advance(run.len(), run.len())
+            .copy_from_slice(run.as_bytes());
+        true
+    }
+
+    /// Claims `len` payload bytes for the indivisible encoding of `raw_len` input bytes
+    /// (an escape, an entity, a percent-encoded scalar, or a U+FFFD replacement), which
+    /// the caller must fill. Returns `None` when it does not fit: that is the capacity
+    /// overflow, and the payload has backed off to the suffix reservation.
+    #[inline(always)]
+    fn claim_unit(&mut self, len: usize, raw_len: usize) -> Option<&mut [u8]> {
+        // A unit that ends by `prefix_cap` neither overflows nor moves the mark, so the
+        // escape loops make one test per unit, as they would without a suffix.
+        if self.filled + len > self.prefix_cap() && !self.pass_prefix_cap(len) {
+            return None;
+        }
+        Some(self.advance(len, raw_len))
+    }
+
+    /// Handles a unit of `len` bytes that ends past [`Self::prefix_cap`]: records the mark
+    /// if it is the first to do so, and returns whether it fits before
+    /// [`Self::capacity`], restoring the mark if it does not. Inlined although cold: a call
+    /// here would make the escape loop reload the position from memory for every unit.
+    #[cold]
+    #[inline(always)]
+    fn pass_prefix_cap(&mut self, len: usize) -> bool {
+        let start = self.filled;
+        let prefix_cap = self.prefix_cap();
+        if len > self.capacity() - start {
+            if start > prefix_cap {
+                self.restore_mark();
+            }
+            return false;
+        }
+        if start <= prefix_cap {
+            self.mark_filled = start;
+            self.mark_raw = self.retained_raw_bytes;
+        }
+        true
+    }
+
+    /// Copies the indivisible encoding `unit` of `raw_len` input bytes and returns whether
+    /// it fit, as [`Self::claim_unit`] does.
+    #[inline(always)]
+    fn push_unit(&mut self, unit: &[u8], raw_len: usize) -> bool {
+        match self.claim_unit(unit.len(), raw_len) {
+            Some(slot) => {
+                slot.copy_from_slice(unit);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Extends the payload by `len` bytes standing for `raw_len` input bytes and returns
+    /// them to be filled.
+    #[inline]
+    fn advance(&mut self, len: usize, raw_len: usize) -> &mut [u8] {
+        let start = self.filled;
+        self.filled = start + len;
+        self.retained_raw_bytes += raw_len;
+        &mut self.buf[start..self.filled]
+    }
+
+    /// Ends the payload at the mark after an overflow past the suffix reservation.
+    const fn restore_mark(&mut self) {
+        self.filled = self.mark_filled;
+        self.retained_raw_bytes = self.mark_raw;
+    }
+
+    /// Appends the suffix after a capacity overflow and returns whether it was applied,
+    /// which requires a non-empty suffix no longer than [`Self::capacity`].
+    fn append_suffix(&mut self) -> bool {
+        let suffix = self.suffix;
+        if suffix.is_empty() || suffix.len() > self.capacity() {
+            return false;
+        }
+        self.advance(suffix.len(), 0)
+            .copy_from_slice(suffix.as_bytes());
+        true
+    }
+}
+
+impl<'buf> Payload<'buf, '_, 0> {
+    /// Finalizes the output of an encoded writer, appending the suffix on truncation.
+    fn finish(mut self, original_len: usize, was_truncated: bool) -> EncodedWriteResult<'buf> {
+        let suffix_applied = was_truncated && self.append_suffix();
+        let text = core::str::from_utf8(&self.buf[..self.filled]).unwrap_or("");
+        EncodedWriteResult {
+            text,
+            retained_raw_bytes: self.retained_raw_bytes,
+            original_len,
+            was_truncated,
+            suffix_applied,
+        }
     }
 }
 
@@ -175,7 +336,10 @@ fn copy_plain_utf8_run(
 /// caller-owned buffer via [`BoundedJsonWriter`], [`BoundedUrlWriter`], or
 /// [`BoundedXmlWriter`].
 ///
-/// The result borrows the caller's byte buffer and cannot outlive it.
+/// The result borrows the caller's byte buffer and cannot outlive it. When a
+/// truncation suffix was appended, [`Self::text`] and [`Self::written_bytes`]
+/// include it while [`Self::retained_raw_bytes`], [`Self::dropped_bytes`], and
+/// [`Self::was_truncated`] describe the formatted input alone.
 ///
 /// ```compile_fail
 /// use core::fmt::Write as _;
@@ -195,6 +359,7 @@ pub struct EncodedWriteResult<'a> {
     retained_raw_bytes: usize,
     original_len: usize,
     was_truncated: bool,
+    suffix_applied: bool,
 }
 
 impl fmt::Debug for EncodedWriteResult<'_> {
@@ -204,28 +369,38 @@ impl fmt::Debug for EncodedWriteResult<'_> {
             .field("retained_raw_bytes", &self.retained_raw_bytes)
             .field("original_len", &self.original_len)
             .field("was_truncated", &self.was_truncated)
+            .field("suffix_applied", &self.suffix_applied)
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> EncodedWriteResult<'a> {
-    /// Returns the valid encoded UTF-8 output written into the caller's buffer.
+    /// Returns the valid encoded UTF-8 output written into the caller's buffer,
+    /// including any appended truncation suffix.
     #[must_use]
     pub const fn text(&self) -> &'a str {
         self.text
     }
 
     /// Returns the number of encoded UTF-8 bytes written into the caller's
-    /// buffer, equal to `self.text().len()`.
+    /// buffer, equal to `self.text().len()` and including any appended
+    /// truncation suffix.
     #[must_use]
     pub const fn written_bytes(&self) -> usize {
         self.text.len()
     }
 
     /// Returns the number of raw unencoded formatted input bytes represented by
-    /// [`Self::text`].
+    /// [`Self::text`] before any appended truncation suffix.
     #[must_use]
     pub const fn retained_raw_bytes(&self) -> usize {
+        self.retained_raw_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_raw_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
         self.retained_raw_bytes
     }
 
@@ -244,10 +419,19 @@ impl<'a> EncodedWriteResult<'a> {
     }
 
     /// Returns the number of raw unencoded input bytes omitted from
-    /// [`Self::text`] (`original_len().saturating_sub(retained_raw_bytes())`).
+    /// [`Self::text`] (`original_len().saturating_sub(retained_raw_bytes())`);
+    /// an appended truncation suffix is not counted.
     #[must_use]
     pub const fn dropped_bytes(&self) -> usize {
         self.original_len.saturating_sub(self.retained_raw_bytes)
+    }
+
+    /// Returns whether a non-empty truncation suffix was appended to
+    /// [`Self::text`]. That happens only when the formatted input was truncated
+    /// and the suffix fits within the buffer capacity.
+    #[must_use]
+    pub const fn suffix_applied(&self) -> bool {
+        self.suffix_applied
     }
 }
 
@@ -301,34 +485,71 @@ impl fmt::Display for EncodedWriteResult<'_> {
 /// assert_eq!(res.dropped_bytes(), 2);
 /// assert!(res.was_truncated());
 /// ```
-pub struct BoundedJsonWriter<'buf> {
-    buf: &'buf mut [u8],
-    filled: usize,
-    retained_raw_bytes: usize,
+pub struct BoundedJsonWriter<'buf, 'suf> {
+    payload: Payload<'buf, 'suf, 0>,
     original_len: usize,
     truncated: bool,
 }
 
-impl fmt::Debug for BoundedJsonWriter<'_> {
+impl fmt::Debug for BoundedJsonWriter<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BoundedJsonWriter")
-            .field("capacity", &self.buf.len())
-            .field("written_bytes", &self.filled)
-            .field("retained_raw_bytes", &self.retained_raw_bytes)
+            .field("capacity", &self.capacity())
+            .field("written_bytes", &self.payload.filled)
+            .field("retained_raw_bytes", &self.payload.retained_raw_bytes)
             .field("original_len", &self.original_len)
             .field("was_truncated", &self.truncated)
+            .field("suffix_len", &self.payload.suffix.len())
             .finish_non_exhaustive()
     }
 }
 
-impl<'buf> BoundedJsonWriter<'buf> {
+impl<'buf> BoundedJsonWriter<'buf, 'static> {
     /// Creates a bounded JSON-escaping writer targeting `buf`.
     #[must_use]
     pub fn new(buf: &'buf mut [u8]) -> Self {
+        Self::with_suffix(buf, "")
+    }
+}
+
+impl<'buf, 'suf> BoundedJsonWriter<'buf, 'suf> {
+    /// Creates a bounded JSON-escaping writer targeting `buf` with an optional
+    /// truncation `suffix`, reserved only once JSON-escaped output overflows `buf`
+    /// and then appended by [`Self::finish`]. See the
+    /// [module documentation](self#truncation-suffix) for the full rule.
+    ///
+    /// `suffix` is copied verbatim, not escaped. For the same input, the retained
+    /// prefix is the one [`crate::json::clamp_str_json_escaped_for_suffix`] plans
+    /// with `suffix.len()` reserved bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::fmt::Write as _;
+    /// use strfence::stream_encode::BoundedJsonWriter;
+    ///
+    /// // `a"b` escapes to 4 bytes and fits, so no room is given to the suffix.
+    /// let mut buf = [0_u8; 4];
+    /// let mut writer = BoundedJsonWriter::with_suffix(&mut buf, "...");
+    /// write!(writer, "a\"b").unwrap();
+    /// let res = writer.finish();
+    /// assert_eq!(res.text(), "a\\\"b");
+    /// assert!(!res.suffix_applied());
+    ///
+    /// // One more byte overflows: the 2-byte `\"` is dropped whole to fit "...".
+    /// let mut buf = [0_u8; 4];
+    /// let mut writer = BoundedJsonWriter::with_suffix(&mut buf, "...");
+    /// write!(writer, "a\"bc").unwrap();
+    /// let res = writer.finish();
+    /// assert_eq!(res.text(), "a...");
+    /// assert_eq!(res.retained_raw_bytes(), 1);
+    /// assert_eq!(res.dropped_bytes(), 3);
+    /// assert!(res.suffix_applied());
+    /// ```
+    #[must_use]
+    pub fn with_suffix(buf: &'buf mut [u8], suffix: &'suf str) -> Self {
         Self {
-            buf,
-            filled: 0,
-            retained_raw_bytes: 0,
+            payload: Payload::new(buf, suffix),
             original_len: 0,
             truncated: false,
         }
@@ -337,21 +558,28 @@ impl<'buf> BoundedJsonWriter<'buf> {
     /// Returns the total encoded byte capacity of the underlying buffer.
     #[must_use]
     pub const fn capacity(&self) -> usize {
-        self.buf.len()
+        self.payload.capacity()
     }
 
     /// Returns the number of JSON-escaped UTF-8 bytes written into the buffer
     /// so far.
     #[must_use]
     pub const fn written_bytes(&self) -> usize {
-        self.filled
+        self.payload.filled
     }
 
     /// Returns the number of raw unencoded input bytes represented by the
     /// bytes written so far.
     #[must_use]
     pub const fn retained_raw_bytes(&self) -> usize {
-        self.retained_raw_bytes
+        self.payload.retained_raw_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_raw_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
+        self.payload.retained_raw_bytes
     }
 
     /// Returns the total number of raw unencoded formatted bytes passed to this
@@ -368,21 +596,15 @@ impl<'buf> BoundedJsonWriter<'buf> {
         self.truncated
     }
 
-    /// Finalizes the JSON-escaped output and returns an [`EncodedWriteResult`]
-    /// borrowing from `buf`.
+    /// Finalizes the JSON-escaped output, appending the truncation suffix when
+    /// it applies, and returns an [`EncodedWriteResult`] borrowing from `buf`.
     #[must_use]
     pub fn finish(self) -> EncodedWriteResult<'buf> {
-        let text = core::str::from_utf8(&self.buf[..self.filled]).unwrap_or("");
-        EncodedWriteResult {
-            text,
-            retained_raw_bytes: self.retained_raw_bytes,
-            original_len: self.original_len,
-            was_truncated: self.truncated,
-        }
+        self.payload.finish(self.original_len, self.truncated)
     }
 }
 
-impl fmt::Write for BoundedJsonWriter<'_> {
+impl fmt::Write for BoundedJsonWriter<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if s.is_empty() {
             return Ok(());
@@ -392,7 +614,6 @@ impl fmt::Write for BoundedJsonWriter<'_> {
             return Ok(());
         }
 
-        let limit = self.buf.len();
         let bytes = s.as_bytes();
         let mut i = 0_usize;
 
@@ -401,41 +622,21 @@ impl fmt::Write for BoundedJsonWriter<'_> {
             while i < bytes.len() && is_plain_json_byte(bytes[i]) {
                 i += 1;
             }
-            if i > plain_start
-                && !copy_plain_utf8_run(
-                    self.buf,
-                    limit,
-                    &mut self.filled,
-                    &mut self.retained_raw_bytes,
-                    &s[plain_start..i],
-                )
-            {
+            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
                 self.truncated = true;
                 return Ok(());
             }
             let Some(&b) = bytes.get(i) else {
                 break;
             };
-            let remaining = limit - self.filled;
-            if let Some(esc) = json_short_escape(b) {
-                if remaining < esc.len() {
-                    self.truncated = true;
-                    return Ok(());
-                }
-                let end = self.filled + esc.len();
-                self.buf[self.filled..end].copy_from_slice(esc);
-                self.filled = end;
-            } else {
-                let esc = json_control_escape(b);
-                if remaining < esc.len() {
-                    self.truncated = true;
-                    return Ok(());
-                }
-                let end = self.filled + esc.len();
-                self.buf[self.filled..end].copy_from_slice(&esc);
-                self.filled = end;
+            let fits = match json_short_escape(b) {
+                Some(escape) => self.payload.push_unit(escape, 1),
+                None => self.payload.push_unit(&json_control_escape(b), 1),
+            };
+            if !fits {
+                self.truncated = true;
+                return Ok(());
             }
-            self.retained_raw_bytes += 1;
             i += 1;
         }
         Ok(())
@@ -470,34 +671,65 @@ impl fmt::Write for BoundedJsonWriter<'_> {
 /// assert_eq!(res.dropped_bytes(), 2);
 /// assert!(res.was_truncated());
 /// ```
-pub struct BoundedUrlWriter<'buf> {
-    buf: &'buf mut [u8],
-    filled: usize,
-    retained_raw_bytes: usize,
+pub struct BoundedUrlWriter<'buf, 'suf> {
+    payload: Payload<'buf, 'suf, 0>,
     original_len: usize,
     truncated: bool,
 }
 
-impl fmt::Debug for BoundedUrlWriter<'_> {
+impl fmt::Debug for BoundedUrlWriter<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BoundedUrlWriter")
-            .field("capacity", &self.buf.len())
-            .field("written_bytes", &self.filled)
-            .field("retained_raw_bytes", &self.retained_raw_bytes)
+            .field("capacity", &self.capacity())
+            .field("written_bytes", &self.payload.filled)
+            .field("retained_raw_bytes", &self.payload.retained_raw_bytes)
             .field("original_len", &self.original_len)
             .field("was_truncated", &self.truncated)
+            .field("suffix_len", &self.payload.suffix.len())
             .finish_non_exhaustive()
     }
 }
 
-impl<'buf> BoundedUrlWriter<'buf> {
+impl<'buf> BoundedUrlWriter<'buf, 'static> {
     /// Creates a bounded RFC 3986 percent-encoding writer targeting `buf`.
     #[must_use]
     pub fn new(buf: &'buf mut [u8]) -> Self {
+        Self::with_suffix(buf, "")
+    }
+}
+
+impl<'buf, 'suf> BoundedUrlWriter<'buf, 'suf> {
+    /// Creates a bounded RFC 3986 percent-encoding writer targeting `buf` with an
+    /// optional truncation `suffix`, reserved only once percent-encoded output
+    /// overflows `buf` and then appended by [`Self::finish`]. See the
+    /// [module documentation](self#truncation-suffix) for the full rule.
+    ///
+    /// `suffix` is copied verbatim, not encoded. For the same input, the retained
+    /// prefix is the one [`crate::url::clamp_str_percent_encoded_for_suffix`] plans
+    /// with `suffix.len()` reserved bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::fmt::Write as _;
+    /// use strfence::stream_encode::BoundedUrlWriter;
+    ///
+    /// // "a%C3%A9%20" fills all 10 bytes; 'b' overflows, and 'é' is dropped whole to
+    /// // make room for the ellipsis, which is passed already percent-encoded.
+    /// let mut buf = [0_u8; 10];
+    /// let mut writer = BoundedUrlWriter::with_suffix(&mut buf, "%E2%80%A6");
+    /// write!(writer, "aé b").unwrap();
+    /// let res = writer.finish();
+    /// assert_eq!(res.text(), "a%E2%80%A6");
+    /// assert_eq!(res.written_bytes(), 10);
+    /// assert_eq!(res.retained_raw_bytes(), 1);
+    /// assert_eq!(res.dropped_bytes(), 4);
+    /// assert!(res.suffix_applied());
+    /// ```
+    #[must_use]
+    pub fn with_suffix(buf: &'buf mut [u8], suffix: &'suf str) -> Self {
         Self {
-            buf,
-            filled: 0,
-            retained_raw_bytes: 0,
+            payload: Payload::new(buf, suffix),
             original_len: 0,
             truncated: false,
         }
@@ -506,21 +738,28 @@ impl<'buf> BoundedUrlWriter<'buf> {
     /// Returns the total encoded byte capacity of the underlying buffer.
     #[must_use]
     pub const fn capacity(&self) -> usize {
-        self.buf.len()
+        self.payload.capacity()
     }
 
     /// Returns the number of percent-encoded ASCII bytes written into the
     /// buffer so far.
     #[must_use]
     pub const fn written_bytes(&self) -> usize {
-        self.filled
+        self.payload.filled
     }
 
     /// Returns the number of raw unencoded input bytes represented by the
     /// bytes written so far.
     #[must_use]
     pub const fn retained_raw_bytes(&self) -> usize {
-        self.retained_raw_bytes
+        self.payload.retained_raw_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_raw_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
+        self.payload.retained_raw_bytes
     }
 
     /// Returns the total number of raw unencoded formatted bytes passed to this
@@ -537,21 +776,15 @@ impl<'buf> BoundedUrlWriter<'buf> {
         self.truncated
     }
 
-    /// Finalizes the percent-encoded output and returns an
-    /// [`EncodedWriteResult`] borrowing from `buf`.
+    /// Finalizes the percent-encoded output, appending the truncation suffix when
+    /// it applies, and returns an [`EncodedWriteResult`] borrowing from `buf`.
     #[must_use]
     pub fn finish(self) -> EncodedWriteResult<'buf> {
-        let text = core::str::from_utf8(&self.buf[..self.filled]).unwrap_or("");
-        EncodedWriteResult {
-            text,
-            retained_raw_bytes: self.retained_raw_bytes,
-            original_len: self.original_len,
-            was_truncated: self.truncated,
-        }
+        self.payload.finish(self.original_len, self.truncated)
     }
 }
 
-impl fmt::Write for BoundedUrlWriter<'_> {
+impl fmt::Write for BoundedUrlWriter<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if s.is_empty() {
             return Ok(());
@@ -561,7 +794,6 @@ impl fmt::Write for BoundedUrlWriter<'_> {
             return Ok(());
         }
 
-        let limit = self.buf.len();
         let bytes = s.as_bytes();
         let mut i = 0_usize;
 
@@ -570,15 +802,7 @@ impl fmt::Write for BoundedUrlWriter<'_> {
             while i < bytes.len() && is_unreserved_url_byte(bytes[i]) {
                 i += 1;
             }
-            if i > plain_start
-                && !copy_plain_utf8_run(
-                    self.buf,
-                    limit,
-                    &mut self.filled,
-                    &mut self.retained_raw_bytes,
-                    &s[plain_start..i],
-                )
-            {
+            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
                 self.truncated = true;
                 return Ok(());
             }
@@ -586,23 +810,13 @@ impl fmt::Write for BoundedUrlWriter<'_> {
                 break;
             };
             let raw_len = utf8_scalar_len(lead);
-            let enc_len = raw_len * 3;
-            let remaining = limit - self.filled;
-            if remaining < enc_len {
-                self.truncated = true;
-                return Ok(());
-            }
-            let Some(scalar_bytes) = bytes.get(i..i + raw_len) else {
+            let Some(triplets) = self.payload.claim_unit(raw_len * 3, raw_len) else {
                 self.truncated = true;
                 return Ok(());
             };
-            for &byte in scalar_bytes {
-                let enc = percent_encode_byte(byte);
-                let end = self.filled + 3;
-                self.buf[self.filled..end].copy_from_slice(&enc);
-                self.filled = end;
+            for (triplet, &byte) in triplets.chunks_exact_mut(3).zip(&bytes[i..]) {
+                triplet.copy_from_slice(&percent_encode_byte(byte));
             }
-            self.retained_raw_bytes += raw_len;
             i += raw_len;
         }
         Ok(())
@@ -636,34 +850,64 @@ impl fmt::Write for BoundedUrlWriter<'_> {
 /// assert_eq!(res.dropped_bytes(), 4);
 /// assert!(res.was_truncated());
 /// ```
-pub struct BoundedXmlWriter<'buf> {
-    buf: &'buf mut [u8],
-    filled: usize,
-    retained_raw_bytes: usize,
+pub struct BoundedXmlWriter<'buf, 'suf> {
+    payload: Payload<'buf, 'suf, 0>,
     original_len: usize,
     truncated: bool,
 }
 
-impl fmt::Debug for BoundedXmlWriter<'_> {
+impl fmt::Debug for BoundedXmlWriter<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BoundedXmlWriter")
-            .field("capacity", &self.buf.len())
-            .field("written_bytes", &self.filled)
-            .field("retained_raw_bytes", &self.retained_raw_bytes)
+            .field("capacity", &self.capacity())
+            .field("written_bytes", &self.payload.filled)
+            .field("retained_raw_bytes", &self.payload.retained_raw_bytes)
             .field("original_len", &self.original_len)
             .field("was_truncated", &self.truncated)
+            .field("suffix_len", &self.payload.suffix.len())
             .finish_non_exhaustive()
     }
 }
 
-impl<'buf> BoundedXmlWriter<'buf> {
+impl<'buf> BoundedXmlWriter<'buf, 'static> {
     /// Creates a bounded XML/HTML-escaping writer targeting `buf`.
     #[must_use]
     pub fn new(buf: &'buf mut [u8]) -> Self {
+        Self::with_suffix(buf, "")
+    }
+}
+
+impl<'buf, 'suf> BoundedXmlWriter<'buf, 'suf> {
+    /// Creates a bounded XML/HTML-escaping writer targeting `buf` with an optional
+    /// truncation `suffix`, reserved only once XML/HTML-escaped output overflows
+    /// `buf` and then appended by [`Self::finish`]. See the
+    /// [module documentation](self#truncation-suffix) for the full rule.
+    ///
+    /// `suffix` is copied verbatim, not escaped. For the same input, the retained
+    /// prefix is the one [`crate::xml::clamp_str_xml_escaped_for_suffix`] plans with
+    /// `suffix.len()` reserved bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::fmt::Write as _;
+    /// use strfence::stream_encode::BoundedXmlWriter;
+    ///
+    /// // 'a' (1 B) + "&lt;" (4 B) fits; "bcd" overflows, and the entity is dropped
+    /// // whole because only 4 of the 7 bytes are left beside "...".
+    /// let mut buf = [0_u8; 7];
+    /// let mut writer = BoundedXmlWriter::with_suffix(&mut buf, "...");
+    /// write!(writer, "a<bcd").unwrap();
+    /// let res = writer.finish();
+    /// assert_eq!(res.text(), "a...");
+    /// assert_eq!(res.retained_raw_bytes(), 1);
+    /// assert_eq!(res.dropped_bytes(), 4);
+    /// assert!(res.suffix_applied());
+    /// ```
+    #[must_use]
+    pub fn with_suffix(buf: &'buf mut [u8], suffix: &'suf str) -> Self {
         Self {
-            buf,
-            filled: 0,
-            retained_raw_bytes: 0,
+            payload: Payload::new(buf, suffix),
             original_len: 0,
             truncated: false,
         }
@@ -672,21 +916,28 @@ impl<'buf> BoundedXmlWriter<'buf> {
     /// Returns the total encoded byte capacity of the underlying buffer.
     #[must_use]
     pub const fn capacity(&self) -> usize {
-        self.buf.len()
+        self.payload.capacity()
     }
 
     /// Returns the number of XML/HTML-escaped UTF-8 bytes written into the
     /// buffer so far.
     #[must_use]
     pub const fn written_bytes(&self) -> usize {
-        self.filled
+        self.payload.filled
     }
 
     /// Returns the number of raw unencoded input bytes represented by the
     /// bytes written so far.
     #[must_use]
     pub const fn retained_raw_bytes(&self) -> usize {
-        self.retained_raw_bytes
+        self.payload.retained_raw_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_raw_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
+        self.payload.retained_raw_bytes
     }
 
     /// Returns the total number of raw unencoded formatted bytes passed to this
@@ -703,21 +954,15 @@ impl<'buf> BoundedXmlWriter<'buf> {
         self.truncated
     }
 
-    /// Finalizes the XML/HTML-escaped output and returns an
-    /// [`EncodedWriteResult`] borrowing from `buf`.
+    /// Finalizes the XML/HTML-escaped output, appending the truncation suffix when
+    /// it applies, and returns an [`EncodedWriteResult`] borrowing from `buf`.
     #[must_use]
     pub fn finish(self) -> EncodedWriteResult<'buf> {
-        let text = core::str::from_utf8(&self.buf[..self.filled]).unwrap_or("");
-        EncodedWriteResult {
-            text,
-            retained_raw_bytes: self.retained_raw_bytes,
-            original_len: self.original_len,
-            was_truncated: self.truncated,
-        }
+        self.payload.finish(self.original_len, self.truncated)
     }
 }
 
-impl fmt::Write for BoundedXmlWriter<'_> {
+impl fmt::Write for BoundedXmlWriter<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if s.is_empty() {
             return Ok(());
@@ -727,7 +972,6 @@ impl fmt::Write for BoundedXmlWriter<'_> {
             return Ok(());
         }
 
-        let limit = self.buf.len();
         let bytes = s.as_bytes();
         let mut i = 0_usize;
 
@@ -736,30 +980,17 @@ impl fmt::Write for BoundedXmlWriter<'_> {
             while i < bytes.len() && xml_escape_entity(bytes[i]).is_none() {
                 i += 1;
             }
-            if i > plain_start
-                && !copy_plain_utf8_run(
-                    self.buf,
-                    limit,
-                    &mut self.filled,
-                    &mut self.retained_raw_bytes,
-                    &s[plain_start..i],
-                )
-            {
+            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
                 self.truncated = true;
                 return Ok(());
             }
             let Some(entity) = bytes.get(i).copied().and_then(xml_escape_entity) else {
                 break;
             };
-            let remaining = limit - self.filled;
-            if remaining < entity.len() {
+            if !self.payload.push_unit(entity, 1) {
                 self.truncated = true;
                 return Ok(());
             }
-            let end = self.filled + entity.len();
-            self.buf[self.filled..end].copy_from_slice(entity);
-            self.filled = end;
-            self.retained_raw_bytes += 1;
             i += 1;
         }
         Ok(())
@@ -773,7 +1004,10 @@ impl fmt::Write for BoundedXmlWriter<'_> {
 /// `AsRef<str>`, `AsRef<[u8]>`, and [`core::fmt::Display`] view [`Self::text`]
 /// (the valid UTF-8 payload without the trailing `\0`); use
 /// [`Self::bytes_with_nul`] when passing a NUL-terminated byte slice across
-/// C-FFI.
+/// C-FFI. When a truncation suffix was appended, [`Self::text`] and
+/// [`Self::written_bytes`] include it while [`Self::retained_raw_bytes`],
+/// [`Self::dropped_bytes`], and [`Self::was_truncated`] describe the formatted
+/// input alone.
 ///
 /// ```compile_fail
 /// use core::fmt::Write as _;
@@ -794,8 +1028,8 @@ pub struct BoundedCStrResult<'a> {
     retained_raw_bytes: usize,
     original_len: usize,
     was_truncated: bool,
-    nul_terminated: bool,
     had_nul: bool,
+    suffix_applied: bool,
 }
 
 impl fmt::Debug for BoundedCStrResult<'_> {
@@ -806,15 +1040,17 @@ impl fmt::Debug for BoundedCStrResult<'_> {
             .field("retained_raw_bytes", &self.retained_raw_bytes)
             .field("original_len", &self.original_len)
             .field("was_truncated", &self.was_truncated)
-            .field("nul_terminated", &self.nul_terminated)
+            .field("nul_terminated", &self.nul_terminated())
             .field("had_nul", &self.had_nul)
+            .field("suffix_applied", &self.suffix_applied)
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> BoundedCStrResult<'a> {
     /// Returns the valid NUL-free UTF-8 payload written into the caller's
-    /// buffer, excluding the trailing `\0` terminator.
+    /// buffer, excluding the trailing `\0` terminator and including any appended
+    /// truncation suffix.
     #[must_use]
     pub const fn text(&self) -> &'a str {
         self.text
@@ -828,16 +1064,24 @@ impl<'a> BoundedCStrResult<'a> {
     }
 
     /// Returns the number of UTF-8 payload bytes written into the caller's
-    /// buffer (excluding the trailing `\0`), equal to `self.text().len()`.
+    /// buffer (excluding the trailing `\0`), equal to `self.text().len()` and
+    /// including any appended truncation suffix.
     #[must_use]
     pub const fn written_bytes(&self) -> usize {
         self.text.len()
     }
 
-    /// Returns the number of raw formatted input bytes represented by
-    /// [`Self::text`].
+    /// Returns the number of raw formatted input bytes represented by the
+    /// payload before any appended truncation suffix.
     #[must_use]
     pub const fn retained_raw_bytes(&self) -> usize {
+        self.retained_raw_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_raw_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
         self.retained_raw_bytes
     }
 
@@ -855,8 +1099,9 @@ impl<'a> BoundedCStrResult<'a> {
         self.was_truncated
     }
 
-    /// Returns the number of raw formatted input bytes omitted from
-    /// [`Self::text`] (`original_len().saturating_sub(retained_raw_bytes())`).
+    /// Returns the number of raw formatted input bytes omitted from the payload
+    /// (`original_len().saturating_sub(retained_raw_bytes())`); an appended
+    /// truncation suffix is not counted.
     #[must_use]
     pub const fn dropped_bytes(&self) -> usize {
         self.original_len.saturating_sub(self.retained_raw_bytes)
@@ -866,16 +1111,25 @@ impl<'a> BoundedCStrResult<'a> {
     /// when the caller's buffer was empty).
     #[must_use]
     pub const fn nul_terminated(&self) -> bool {
-        self.nul_terminated
+        // A non-empty buffer always yields `payload + \0`; an empty one yields `&[]`.
+        !self.bytes_with_nul.is_empty()
     }
 
-    /// Returns whether an interior `\0` byte was encountered within the
-    /// processed prefix — either triggering truncation in
-    /// [`BoundedCStrWriter::until_nul`] or replaced with U+FFFD in
-    /// [`BoundedCStrWriter::nul_sanitized`].
+    /// Returns whether an interior `\0` stopped the output under
+    /// [`BoundedCStrWriter::until_nul`], or whether the retained output contains a
+    /// U+FFFD that replaced one under [`BoundedCStrWriter::nul_sanitized`].
     #[must_use]
     pub const fn had_nul(&self) -> bool {
         self.had_nul
+    }
+
+    /// Returns whether a non-empty truncation suffix was appended to [`Self::text`].
+    /// That happens only when payload capacity (never an interior `\0` under
+    /// [`BoundedCStrWriter::until_nul`]) truncated the formatted input and the
+    /// suffix fits within the payload capacity.
+    #[must_use]
+    pub const fn suffix_applied(&self) -> bool {
+        self.suffix_applied
     }
 }
 
@@ -924,6 +1178,28 @@ enum CStrPolicy {
 /// On [`Self::finish`], writes a trailing `\0` byte immediately after the
 /// payload whenever `!buf.is_empty()`.
 ///
+/// [`Self::until_nul_with_suffix`] and [`Self::nul_sanitized_with_suffix`] add an
+/// optional truncation `suffix`, mirroring [`crate::writer::BoundedWriter::with_suffix`]:
+///
+/// - The suffix is not reserved up front. The moment formatted output overflows
+///   the payload capacity, the retained prefix backs off to the longest Unicode
+///   scalar boundary fitting within `payload_capacity() - suffix.len()` (the
+///   position tracked before the overflow, so U+FFFD replacements are never
+///   split either) and later payload is ignored.
+/// - [`Self::finish`] appends `suffix` directly before the `\0` when payload
+///   capacity truncated the formatted input, `suffix` is non-empty, and
+///   `suffix.len() <= payload_capacity()` (`suffix_applied() == true` on the
+///   result). Under `until_nul` an interior `\0` stop keeps the whole
+///   NUL-fenced prefix and never gains a suffix.
+/// - When `suffix.len() > payload_capacity()`, the retained prefix is empty and
+///   the suffix is omitted (`suffix_applied() == false`), exactly as
+///   [`crate::writer::BoundedWriter::finish`] does. No panic occurs.
+/// - Passing an empty suffix (`""`) behaves identically to the plain
+///   constructors. `suffix` is copied verbatim and must not contain `\0`.
+/// - Because the reservation is made only once output overflows, bytes past the
+///   `\0` may hold payload written before the prefix backed off; only
+///   [`BoundedCStrResult::bytes_with_nul`] is meaningful.
+///
 /// # Examples
 ///
 /// ```
@@ -946,47 +1222,49 @@ enum CStrPolicy {
 /// assert!(res.nul_terminated());
 /// assert!(res.had_nul());
 /// assert!(res.was_truncated());
+/// assert!(!res.suffix_applied());
+///
+/// let mut buf = [0xAA_u8; 8];
+/// let mut writer = BoundedCStrWriter::until_nul_with_suffix(&mut buf, "...");
+/// write!(writer, "caf\u{E9} world").unwrap();
+/// // Payload cap is 7 B and "..." takes 3 of it once "é" does not fit: "caf" + "...".
+/// let res = writer.finish();
+/// assert_eq!(res.bytes_with_nul(), b"caf...\0");
+/// assert_eq!(res.written_bytes(), 6);
+/// assert_eq!(res.retained_raw_bytes(), 3);
+/// assert!(res.suffix_applied());
 /// ```
-pub struct BoundedCStrWriter<'buf> {
-    buf: &'buf mut [u8],
+pub struct BoundedCStrWriter<'buf, 'suf> {
+    payload: Payload<'buf, 'suf, 1>,
     policy: CStrPolicy,
-    filled: usize,
-    retained_raw_bytes: usize,
     original_len: usize,
     truncated: bool,
     had_nul: bool,
 }
 
-impl fmt::Debug for BoundedCStrWriter<'_> {
+impl fmt::Debug for BoundedCStrWriter<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BoundedCStrWriter")
             .field("policy", &self.policy)
-            .field("capacity", &self.buf.len())
+            .field("capacity", &self.capacity())
             .field("payload_capacity", &self.payload_capacity())
-            .field("written_bytes", &self.filled)
-            .field("retained_raw_bytes", &self.retained_raw_bytes)
+            .field("written_bytes", &self.payload.filled)
+            .field("retained_raw_bytes", &self.payload.retained_raw_bytes)
             .field("original_len", &self.original_len)
             .field("was_truncated", &self.truncated)
             .field("had_nul", &self.had_nul)
+            .field("suffix_len", &self.payload.suffix.len())
             .finish_non_exhaustive()
     }
 }
 
-impl<'buf> BoundedCStrWriter<'buf> {
+impl<'buf> BoundedCStrWriter<'buf, 'static> {
     /// Creates a bounded C-FFI writer that stops immediately before the first
     /// interior `\0` byte or when the next scalar exceeds payload capacity
     /// (`buf.len().saturating_sub(1)`).
     #[must_use]
     pub fn until_nul(buf: &'buf mut [u8]) -> Self {
-        Self {
-            buf,
-            policy: CStrPolicy::UntilNul,
-            filled: 0,
-            retained_raw_bytes: 0,
-            original_len: 0,
-            truncated: false,
-            had_nul: false,
-        }
+        Self::with_policy(buf, CStrPolicy::UntilNul, "")
     }
 
     /// Creates a bounded C-FFI writer that replaces each interior `\0` byte
@@ -994,43 +1272,74 @@ impl<'buf> BoundedCStrWriter<'buf> {
     /// (`buf.len().saturating_sub(1)`).
     #[must_use]
     pub fn nul_sanitized(buf: &'buf mut [u8]) -> Self {
+        Self::with_policy(buf, CStrPolicy::NulSanitized, "")
+    }
+}
+
+impl<'buf, 'suf> BoundedCStrWriter<'buf, 'suf> {
+    fn with_policy(buf: &'buf mut [u8], policy: CStrPolicy, suffix: &'suf str) -> Self {
         Self {
-            buf,
-            policy: CStrPolicy::NulSanitized,
-            filled: 0,
-            retained_raw_bytes: 0,
+            payload: Payload::new(buf, suffix),
+            policy,
             original_len: 0,
             truncated: false,
             had_nul: false,
         }
     }
 
+    /// Creates a bounded C-FFI writer with the [`Self::until_nul`] policy and an
+    /// optional truncation `suffix` appended before the `\0` when payload
+    /// capacity truncates the formatted input. An interior `\0` stop never
+    /// gains the suffix. See the type documentation for the reservation rule.
+    #[must_use]
+    pub fn until_nul_with_suffix(buf: &'buf mut [u8], suffix: &'suf str) -> Self {
+        Self::with_policy(buf, CStrPolicy::UntilNul, suffix)
+    }
+
+    /// Creates a bounded C-FFI writer with the [`Self::nul_sanitized`] policy and
+    /// an optional truncation `suffix` appended before the `\0` when payload
+    /// capacity truncates the formatted input. See the type documentation for
+    /// the reservation rule.
+    #[must_use]
+    pub fn nul_sanitized_with_suffix(buf: &'buf mut [u8], suffix: &'suf str) -> Self {
+        Self::with_policy(buf, CStrPolicy::NulSanitized, suffix)
+    }
+
     /// Returns the total byte capacity of the underlying buffer, including the
     /// reserved trailing `\0` byte (if any).
     #[must_use]
     pub const fn capacity(&self) -> usize {
-        self.buf.len()
+        self.payload.buf.len()
     }
 
     /// Returns the maximum number of UTF-8 payload bytes that can fit before
-    /// the trailing `\0` terminator (`capacity().saturating_sub(1)`).
+    /// the trailing `\0` terminator (`capacity().saturating_sub(1)`). A
+    /// truncation suffix is carved out of this capacity only once output
+    /// overflows, so it is not subtracted here.
     #[must_use]
     pub const fn payload_capacity(&self) -> usize {
-        self.buf.len().saturating_sub(1)
+        self.payload.capacity()
     }
 
     /// Returns the number of UTF-8 payload bytes written into the buffer so
     /// far, excluding the trailing `\0`.
     #[must_use]
     pub const fn written_bytes(&self) -> usize {
-        self.filled
+        self.payload.filled
     }
 
     /// Returns the number of raw formatted input bytes represented by the
     /// payload written so far.
     #[must_use]
     pub const fn retained_raw_bytes(&self) -> usize {
-        self.retained_raw_bytes
+        self.payload.retained_raw_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_raw_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
+        self.payload.retained_raw_bytes
     }
 
     /// Returns the total number of raw formatted bytes passed to this writer so
@@ -1047,85 +1356,89 @@ impl<'buf> BoundedCStrWriter<'buf> {
         self.truncated
     }
 
-    /// Returns whether an interior `\0` byte has been encountered within the
-    /// processed prefix (either triggering truncation in [`Self::until_nul`]
-    /// or replaced with U+FFFD in [`Self::nul_sanitized`]).
+    /// Returns whether an interior `\0` stopped the output under
+    /// [`Self::until_nul`], or whether the retained output contains a U+FFFD that
+    /// replaced one under [`Self::nul_sanitized`]. A replacement that reserving
+    /// the suffix dropped no longer counts, so this can return to `false`.
     #[must_use]
     pub const fn had_nul(&self) -> bool {
         self.had_nul
     }
 
-    /// Finalizes the formatted output, writing a trailing `\0` terminator
-    /// whenever `!buf.is_empty()`, and returns a [`BoundedCStrResult`]
+    /// Returns whether truncation of this writer came from payload capacity
+    /// rather than from an interior `\0` stop, which is the only case that
+    /// appends the suffix.
+    fn truncated_by_capacity(&self) -> bool {
+        self.truncated && !(self.policy == CStrPolicy::UntilNul && self.had_nul)
+    }
+
+    /// Finalizes the formatted output, appending the truncation suffix when
+    /// payload capacity truncated the input, writing a trailing `\0` terminator
+    /// whenever `!buf.is_empty()`, and returning a [`BoundedCStrResult`]
     /// borrowing from `buf`.
     #[must_use]
-    pub fn finish(self) -> BoundedCStrResult<'buf> {
-        if self.buf.is_empty() {
+    pub fn finish(mut self) -> BoundedCStrResult<'buf> {
+        if self.payload.buf.is_empty() {
             return BoundedCStrResult {
                 text: "",
                 bytes_with_nul: &[],
                 retained_raw_bytes: 0,
                 original_len: self.original_len,
                 was_truncated: self.truncated,
-                nul_terminated: false,
                 had_nul: false,
+                suffix_applied: false,
             };
         }
-        self.buf[self.filled] = 0;
-        let buf: &'buf [u8] = self.buf;
-        let bytes_with_nul = &buf[..=self.filled];
-        let text = core::str::from_utf8(&buf[..self.filled]).unwrap_or("");
+        let suffix_applied = self.truncated_by_capacity() && self.payload.append_suffix();
+        let written = self.payload.filled;
+        self.payload.buf[written] = 0;
+        let buf: &'buf [u8] = self.payload.buf;
+        let bytes_with_nul = &buf[..=written];
+        let text = core::str::from_utf8(&buf[..written]).unwrap_or("");
         BoundedCStrResult {
             text,
             bytes_with_nul,
-            retained_raw_bytes: self.retained_raw_bytes,
+            retained_raw_bytes: self.payload.retained_raw_bytes,
             original_len: self.original_len,
             was_truncated: self.truncated,
-            nul_terminated: true,
             had_nul: self.had_nul,
+            suffix_applied,
         }
     }
 
     fn write_str_until_nul(&mut self, s: &str) {
-        if self.buf.is_empty() {
+        if self.payload.buf.is_empty() {
             self.truncated = true;
             return;
         }
-        let payload_cap = self.buf.len() - 1;
-        let remaining = payload_cap - self.filled;
+        let remaining = self.payload_capacity() - self.payload.filled;
         let bytes = s.as_bytes();
         // Scan up to `remaining + 1` bytes so a `\0` sitting immediately at the
         // payload boundary (`pos == remaining`) is still classified as
         // truncated-at-NUL, matching `crate::cstr::write_cstr_prefix`.
         let scan_end = bytes.len().min(remaining.saturating_add(1));
         if let Some(nul_pos) = bytes[..scan_end].iter().position(|&b| b == 0) {
-            if nul_pos > 0 {
-                let end = self.filled + nul_pos;
-                self.buf[self.filled..end].copy_from_slice(&bytes[..nul_pos]);
-                self.filled = end;
-                self.retained_raw_bytes += nul_pos;
-            }
+            // `nul_pos <= remaining`, so the run always fits, and a `\0` stop keeps the
+            // whole NUL-fenced prefix: no suffix is reserved.
+            self.payload.push_run(&s[..nul_pos]);
             self.had_nul = true;
             self.truncated = true;
             return;
         }
-        if !copy_plain_utf8_run(
-            self.buf,
-            payload_cap,
-            &mut self.filled,
-            &mut self.retained_raw_bytes,
-            s,
-        ) {
+        if !self.payload.push_run(s) {
             self.truncated = true;
         }
     }
 
+    /// Records a capacity overflow under the sanitizing policy. The back-off can drop the
+    /// only U+FFFD, so `had_nul` is read from what is retained: a replacement is the one
+    /// unit that fills more payload bytes than the input bytes it stands for.
+    fn truncate_nul_sanitized(&mut self) {
+        self.truncated = true;
+        self.had_nul = self.payload.filled > self.payload.retained_raw_bytes;
+    }
+
     fn write_str_nul_sanitized(&mut self, s: &str) {
-        if self.buf.is_empty() {
-            self.truncated = true;
-            return;
-        }
-        let payload_cap = self.buf.len() - 1;
         let bytes = s.as_bytes();
         let mut i = 0_usize;
 
@@ -1134,28 +1447,15 @@ impl<'buf> BoundedCStrWriter<'buf> {
             while i < bytes.len() && bytes[i] != 0 {
                 i += 1;
             }
-            if i > plain_start
-                && !copy_plain_utf8_run(
-                    self.buf,
-                    payload_cap,
-                    &mut self.filled,
-                    &mut self.retained_raw_bytes,
-                    &s[plain_start..i],
-                )
-            {
-                self.truncated = true;
+            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
+                self.truncate_nul_sanitized();
                 return;
             }
             if i < bytes.len() {
-                let remaining = payload_cap - self.filled;
-                if remaining < REPLACEMENT_UTF8.len() {
-                    self.truncated = true;
+                if !self.payload.push_unit(&REPLACEMENT_UTF8, 1) {
+                    self.truncate_nul_sanitized();
                     return;
                 }
-                let end = self.filled + REPLACEMENT_UTF8.len();
-                self.buf[self.filled..end].copy_from_slice(&REPLACEMENT_UTF8);
-                self.filled = end;
-                self.retained_raw_bytes += 1;
                 self.had_nul = true;
                 i += 1;
             }
@@ -1163,7 +1463,7 @@ impl<'buf> BoundedCStrWriter<'buf> {
     }
 }
 
-impl fmt::Write for BoundedCStrWriter<'_> {
+impl fmt::Write for BoundedCStrWriter<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if s.is_empty() {
             return Ok(());

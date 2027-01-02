@@ -215,18 +215,23 @@ jobs:
         run: |
           cargo +${{ matrix.rust }} test --offline --manifest-path bindings/c/Cargo.toml
           cargo +${{ matrix.rust }} test --release --offline --manifest-path bindings/c/Cargo.toml
-          if [[ "$RUNNER_OS" != Windows ]]; then
-            cargo +${{ matrix.rust }} build --release --offline --manifest-path bindings/c/Cargo.toml
-            scratch=$(mktemp -d)
-            trap 'rm -r -- "$scratch"' EXIT
-            cc -std=c11 -Wall -Wextra -Wpedantic -Werror \
-              -I bindings/c/include \
-              bindings/c/tests/c_smoke.c \
-              bindings/c/target/release/libstrfence_ffi.a \
-              -lpthread -ldl -lm \
-              -o "$scratch/c_smoke"
-            "$scratch/c_smoke"
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=python
           fi
+          "$py" -EB dev/c_smoke.py --toolchain '${{ matrix.rust }}'
+      - name: Install the C bindings and consume them through pkg-config and CMake
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=python
+          fi
+          requirements=--require-cmake
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            requirements="$requirements --require-pkg-config"
+          fi
+          # shellcheck disable=SC2086
+          "$py" -EB dev/install_c_bindings.py --prefix "$RUNNER_TEMP/strfence-install" --toolchain '${{ matrix.rust }}' --skip-build --verify $requirements
       - name: Verify the Windows benchmark with LF inputs
         if: runner.os == 'Windows'
         shell: pwsh
@@ -279,6 +284,7 @@ jobs:
           for path in README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/architecture.md docs/diagnostics.md \
             src/lib.rs src/chunk.rs src/stream.rs src/json.rs src/csv.rs src/cstr.rs src/hygiene.rs src/preview.rs src/stream_encode.rs src/utf16.rs src/writer.rs src/url.rs src/xml.rs \
             tests/clamp_utf8.rs tests/clamp_str_and_suffix.rs tests/chunks.rs tests/stream_chunks.rs tests/stream_utf8.rs tests/stream_io_writer.rs tests/json_cstr_hygiene.rs tests/csv.rs tests/preview.rs tests/stream_encode.rs tests/utf16.rs tests/writer.rs tests/url.rs tests/xml.rs tests/property_invariants.rs \
+            tests/vectors.rs tests/support/vectors.rs tests/support/corpus.rs tests/support/strfence-vectors.tsv \
             examples/diagnostic_preview.rs; do
             if ! grep -Fxq "$path" <<< "$archive_paths"; then
               echo "Missing package file $path"
@@ -412,7 +418,7 @@ jobs:
 
   bindings-python:
     needs: privacy
-    name: Python bindings (${{ matrix.os }})
+    name: Python bindings (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -420,81 +426,153 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+        include:
+          # CPython 3.9 is end of life: setup-python v7 dropped it and the newest Ubuntu
+          # image ships no 3.9 build, so this entry pins the last v6 action and Ubuntu 24.04.
+          - os: ubuntu-24.04
+            python: "3.9"
+          - os: macos-latest
+            python: "3.14"
+          - os: windows-latest
+            python: "3.14"
+          # Free-threaded builds on every platform the READMEs claim: actions/python-versions
+          # publishes darwin (arm64, x64) and win32 (arm64, x64) 3.14t builds.
+          - os: macos-latest
+            python: "3.14t"
+          - os: windows-latest
+            python: "3.14t"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The end-of-life 3.9 entry uses the last setup-python v6 release
+      # (ece7cb06 = v6.3.0; 6d4fd22b = v7.1.0); see the matrix comment above.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.python != '3.9'
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: matrix.python == '3.9'
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Configure PYO3_PYTHON
+        run: |
+          py_exe=$(python -c "import sys; print(sys.executable)")
+          printf 'PYO3_PYTHON=%s\n' "${py_exe%$'\r'}" >> "$GITHUB_ENV"
+      - name: Fetch the locked PyO3 dependency set
+        run: cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
+      - name: Run Rust unit tests for Python bindings
+        run: cargo +stable test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
+      - name: Run Clippy on Python bindings
+        run: |
+          trap 'echo "Python bindings Clippy failed. Reproduce locally with: cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings" >&2' ERR
+          cargo +stable clippy --locked --offline --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings >/dev/null 2>&1
+      # bindings/python/Cargo.toml declares rust-version = "1.85", but every other step here
+      # runs on stable. PYO3_PYTHON is already exported and the fetch cache is shared across
+      # rustup toolchains, so --offline resolves.
+      - name: Test the Python crate on its declared MSRV (Rust 1.85)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 test --locked --offline --no-default-features --manifest-path bindings/python/Cargo.toml
+      - name: Build a wheel from the checkout, install it, and test the installed package
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/wheel"
+          python -m pip wheel --no-deps --wheel-dir "$dist" ./bindings/python
+          python -EB dev/verify_wheel.py --wheel "$dist"/*.whl --tests bindings/python/tests
+      - name: Build an sdist and verify a wheel built from it installs standalone
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sdist"
+          python -m pip install 'maturin>=1.7,<2.0'
+          maturin sdist --out "$out" -m bindings/python/Cargo.toml
+          python -m pip wheel --no-deps --wheel-dir "$out/from-sdist" "$out"/strfence-*.tar.gz
+          python -EB dev/verify_wheel.py --wheel "$out"/from-sdist/*.whl --tests bindings/python/tests
+      - name: Check that verification left the checkout clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Wheel verification created untracked files or changed sources." >&2
+            git status --porcelain >&2
+            exit 1
+          fi
+
+  sanitizers:
+    needs: privacy
+    name: Sanitizers (Miri and ASan on the C FFI crate, UBSan on the C smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and a pinned nightly with Miri
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly-2026-12-30 --profile minimal --component miri --component rust-src
+      - name: Run Miri over the C FFI tests
+        run: cargo +nightly-2026-12-30 miri test --offline --manifest-path bindings/c/Cargo.toml --target-dir target/miri
+      - name: Run AddressSanitizer over the C FFI tests
+        run: |
+          RUSTFLAGS="-Zsanitizer=address" cargo +nightly-2026-12-30 test --offline --manifest-path bindings/c/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir target/asan
+      - name: Run the C smoke test under UndefinedBehaviorSanitizer
+        run: |
+          cargo +stable build --release --offline --manifest-path bindings/c/Cargo.toml
+          python3 -EB dev/c_smoke.py --toolchain stable --compiler clang --extra-flags "-fsanitize=undefined,float-divide-by-zero -fno-sanitize-recover=all" --skip-build --cxx clang++
+      - name: Check that the sanitizer runs left the checkout clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Sanitizer runs created untracked files or changed sources." >&2
+            git status --porcelain >&2
+            exit 1
+          fi
+
+  bindings-python-pypy:
+    needs: privacy
+    name: Python bindings refuse PyPy (ubuntu-latest, PyPy 3.11)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: pypy-3.11
       - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
-      - name: Configure PYO3_PYTHON
+        run: rustup toolchain install stable --profile minimal
+      - name: Check that a PyPy build stops with the one documented message
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            py_exe=$(python -c "import sys; print(sys.executable)")
-          else
-            py_exe=$(python3 -c "import sys; print(sys.executable)")
+          set -euo pipefail
+          python -c "import platform, sys; assert platform.python_implementation() == 'PyPy', sys.version"
+          py_exe=$(python -c "import sys; print(sys.executable)")
+          cargo +stable fetch --locked --manifest-path bindings/python/Cargo.toml
+          log="$RUNNER_TEMP/pypy-build.log"
+          if PYO3_PYTHON="${py_exe%$'\r'}" cargo +stable build --locked --offline --manifest-path bindings/python/Cargo.toml >"$log" 2>&1; then
+            echo "The bindings built under PyPy; build.rs should have refused it." >&2
+            exit 1
           fi
-          printf 'PYO3_PYTHON=%s\n' "${py_exe%$'\r'}" >> "$GITHUB_ENV"
-      - name: Run Rust unit tests for Python bindings
-        run: cargo +stable test --no-default-features --manifest-path bindings/python/Cargo.toml
-      - name: Run Clippy on Python bindings
-        run: |
-          trap 'echo "Python bindings Clippy failed. Reproduce locally with: cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings" >&2' ERR
-          cargo +stable clippy --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings >/dev/null 2>&1
-      - name: Build and test Python extension
-        run: |
-          cargo +stable build --release --manifest-path bindings/python/Cargo.toml
-          py=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            py=python
+          message="strfence's Python bindings target CPython 3.9-3.14 (including free-threaded builds); PyPy lacks the PEP 393 and buffer-protocol C APIs they rely on"
+          if ! grep -q -F -- "$message" "$log"; then
+            echo "The PyPy build failed without printing the documented refusal:" >&2
+            grep '^error' "$log" >&2 || true
+            exit 1
           fi
-          "$py" -EB - <<'PY'
-          from pathlib import Path
-          import shutil
-          import subprocess
-          import sys
-          import sysconfig
-          import tempfile
-
-          repo = Path.cwd()
-          release_dir = repo / "bindings" / "python" / "target" / "release"
-          lib_names = {
-              "linux": "lib_strfence.so",
-              "darwin": "lib_strfence.dylib",
-              "win32": "_strfence.dll",
-          }
-          lib_name = lib_names.get(sys.platform)
-          if lib_name is None:
-              raise SystemExit(f"Unsupported platform: {sys.platform}")
-          built_lib = release_dir / lib_name
-          if not built_lib.is_file():
-              raise SystemExit(f"Missing built Python extension library: {built_lib}")
-
-          ext_suffix = sysconfig.get_config_var("EXT_SUFFIX")
-          if not ext_suffix:
-              raise SystemExit("sysconfig.get_config_var('EXT_SUFFIX') returned empty value")
-
-          with tempfile.TemporaryDirectory() as tmp:
-              stage = Path(tmp)
-              pkg_dir = stage / "strfence"
-              shutil.copytree(repo / "bindings" / "python" / "python" / "strfence", pkg_dir)
-              shutil.copy2(built_lib, pkg_dir / ("_strfence" + ext_suffix))
-              tests_dir = repo / "bindings" / "python" / "tests"
-              subprocess.run(
-                  [
-                      sys.executable,
-                      "-EB",
-                      "-m",
-                      "unittest",
-                      "discover",
-                      "-s",
-                      str(tests_dir),
-                      "-v",
-                  ],
-                  cwd=stage,
-                  check=True,
-              )
-          PY
+          # The refusal must be the whole output. build.rs has to stop cargo before
+          # rustc compiles the crate and reports missing-method errors behind the
+          # message; the only other error line is cargo's fixed build-script summary.
+          other=$(grep '^error' "$log" | grep -v -F -- "$message" | grep -v -x -F 'error: build script logged errors' || true)
+          if [ -n "$other" ]; then
+            printf 'The PyPy build printed errors beyond the documented refusal:\n%s\n' "$other" >&2
+            exit 1
+          fi
+      - name: Check that the refusal left the checkout clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "The PyPy build created untracked files or changed sources." >&2
+            git status --porcelain >&2
+            exit 1
+          fi

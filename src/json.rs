@@ -24,6 +24,11 @@ use core::str::Utf8Error;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// The result of clamping a UTF-8 string against an RFC 8259 JSON-escaped byte cap.
+///
+/// `AsRef<str>`, `AsRef<[u8]>`, and [`core::fmt::Display`] view [`Self::text`]
+/// (the unescaped raw prefix, control characters included); use
+/// [`write_json_escaped`] or [`write_json_escaped_into`] to emit JSON-escaped
+/// output.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EscapedClampResult<'a> {
     raw_prefix: &'a str,
@@ -71,6 +76,27 @@ impl<'a> EscapedClampResult<'a> {
     #[must_use]
     pub const fn dropped_bytes(&self) -> usize {
         self.original_len - self.raw_prefix.len()
+    }
+}
+
+impl AsRef<str> for EscapedClampResult<'_> {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.raw_prefix
+    }
+}
+
+impl AsRef<[u8]> for EscapedClampResult<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.raw_prefix.as_bytes()
+    }
+}
+
+impl fmt::Display for EscapedClampResult<'_> {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.raw_prefix)
     }
 }
 

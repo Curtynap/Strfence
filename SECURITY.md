@@ -1,6 +1,6 @@
 # Security policy
 
-The supported private release is `V0.0.004` (Cargo version `0.0.4`), which
+The supported release is `V0.0.004` (Cargo version `0.0.4`), which
 continues to use metadata-only `Debug` formatting (introduced in `V0.0.002`)
 for values containing application text, suffixes, or reused buffers. Earlier
 release `V0.0.001` predates metadata-only `Debug` formatting; avoid logging its
@@ -8,13 +8,17 @@ debug output for data-bearing values.
 
 ## Report a vulnerability
 
-While access is restricted, contact the repository owner through the private
-channel you already use for collaboration. At public launch, use **Security →
-Report a vulnerability** on GitHub. The form will be enabled at launch.
+On GitHub, open the repository's **Security** tab and choose **Report a
+vulnerability**. Only the maintainers can see that report.
 
-Keep sensitive details out of issues, pull requests, discussions and CI logs.
-Include the affected revision, toolchain, platform, impact and an example
-made from synthetic data. The owner will coordinate investigation, fixes
-and disclosure with you privately.
+If the button is not there, open an issue titled "Private security report" that
+says only that you have something to report. Leave out the affected API, the
+impact and any example. The owner will add you to a private draft advisory,
+where you can share the details.
+
+In the private report, include the affected revision, toolchain, platform,
+impact and an example made from synthetic data. Keep those details out of
+issues, pull requests and CI logs. The owner will work with you privately on
+the investigation, the fix and the disclosure.
 
 For conduct concerns, see the [code of conduct](CODE_OF_CONDUCT.md#enforcement).

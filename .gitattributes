@@ -6,3 +6,6 @@ dev/** linguist-vendored
 
 # Git executes the hook directly, including on Windows.
 .githooks/pre-push text eol=lf
+
+# The shared test-vector golden file is compared byte for byte against an LF render.
+tests/support/strfence-vectors.tsv text eol=lf
