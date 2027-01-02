@@ -220,6 +220,11 @@ jobs:
             py=python
           fi
           "$py" -EB dev/c_smoke.py --toolchain '${{ matrix.rust }}'
+      - name: Test the command line, MCP server and plugin interface
+        shell: bash
+        run: |
+          cargo +${{ matrix.rust }} fetch --locked --manifest-path cli/Cargo.toml
+          cargo +${{ matrix.rust }} test --offline --locked --manifest-path cli/Cargo.toml
       - name: Install the C bindings and consume them through pkg-config and CMake
         run: |
           py=python3
@@ -282,8 +287,8 @@ jobs:
           python3 -EB dev/privacy.py --rev HEAD --archive "$package_dir/$package_name.crate"
           archive_paths=$(tar -tzf "$package_dir/$package_name.crate" | cut -d/ -f2-)
           for path in README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/architecture.md docs/diagnostics.md \
-            src/lib.rs src/chunk.rs src/stream.rs src/json.rs src/csv.rs src/cstr.rs src/hygiene.rs src/markdown.rs src/markdown/chunk.rs src/preview.rs src/stream_encode.rs src/utf16.rs src/writer.rs src/url.rs src/xml.rs \
-            tests/clamp_utf8.rs tests/clamp_str_and_suffix.rs tests/chunks.rs tests/stream_chunks.rs tests/stream_utf8.rs tests/stream_io_writer.rs tests/json_cstr_hygiene.rs tests/csv.rs tests/markdown.rs tests/markdown_chunks.rs tests/preview.rs tests/stream_encode.rs tests/utf16.rs tests/writer.rs tests/url.rs tests/xml.rs tests/property_invariants.rs \
+            src/lib.rs src/chunk.rs src/stream.rs src/json.rs src/csv.rs src/cstr.rs src/hygiene.rs src/markdown.rs src/markdown/chunk.rs src/markdown/segment.rs src/preview.rs src/stream_encode.rs src/utf16.rs src/writer.rs src/url.rs src/xml.rs \
+            tests/clamp_utf8.rs tests/clamp_str_and_suffix.rs tests/chunks.rs tests/stream_chunks.rs tests/stream_utf8.rs tests/stream_io_writer.rs tests/json_cstr_hygiene.rs tests/csv.rs tests/markdown.rs tests/markdown_chunks.rs tests/markdown_segments.rs tests/preview.rs tests/stream_encode.rs tests/utf16.rs tests/writer.rs tests/url.rs tests/xml.rs tests/property_invariants.rs \
             tests/vectors.rs tests/support/vectors.rs tests/support/corpus.rs tests/support/strfence-vectors.tsv \
             examples/diagnostic_preview.rs; do
             if ! grep -Fxq "$path" <<< "$archive_paths"; then
@@ -364,6 +369,7 @@ jobs:
           cargo +stable fmt --manifest-path dev/path-consumer/Cargo.toml --check
           cargo +stable fmt --manifest-path bindings/c/Cargo.toml --check
           cargo +stable fmt --manifest-path bindings/python/Cargo.toml --check
+          cargo +stable fmt --manifest-path cli/Cargo.toml --check
       - name: Test repository Python tools
         run: python3 -W error::ResourceWarning -W error::DeprecationWarning -EB dev/run_tests.py --ci-jobs 2
       - name: Run Clippy
@@ -396,6 +402,12 @@ jobs:
         run: |
           trap 'echo "C FFI Clippy failed. Reproduce locally with: cargo +stable clippy --offline --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings" >&2' ERR
           cargo +stable clippy --offline --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings >/dev/null 2>&1
+      - name: Run pedantic Clippy on the command line
+        shell: bash
+        run: |
+          trap 'echo "Command line Clippy failed. Reproduce locally with the command in this step." >&2' ERR
+          cargo +stable fetch --locked --manifest-path cli/Cargo.toml
+          cargo +stable clippy --offline --locked --manifest-path cli/Cargo.toml --all-targets -- -D warnings -D clippy::pedantic >/dev/null 2>&1
       - name: Check that contributor tools keep the working tree clean
         run: |
           python3 -EB dev/privacy.py --worktree

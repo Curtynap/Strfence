@@ -1106,6 +1106,12 @@ fn markdown_apis_make_no_allocation_request() {
 
     let (shown, allocated) = observe(|| {
         let mut w = strfence::writer::BoundedWriter::new(&mut dst);
+        for segment in markdown::markdown_segments(black_box(text)) {
+            if let markdown::MarkdownSegment::Code(block) = segment {
+                black_box(block.language(&[("rust", 1)]));
+                black_box(block.lines().map(|line| line.text().len()).sum::<usize>());
+            }
+        }
         for chunk in markdown::chunk_str_markdown(black_box(text), black_box(64)).unwrap() {
             write!(w, "{chunk}").unwrap();
         }

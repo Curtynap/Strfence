@@ -63,7 +63,7 @@ demand much more:
   on Unicode whitespace word boundaries (`clamp_str_words`, `clamp_utf8_words`)
   with clean scalar fallback, optional suffix reservation, and full-slice SIMD
   UTF-8 validation.
-- **Markdown that still renders:** `markdown::chunk_str_markdown` splits a
+- **Markdown with intact code blocks:** `markdown::chunk_str_markdown` splits a
   document into messages, such as a long LLM answer for a chat app. It breaks
   between blocks or lines where it can. A code block that has to be split is
   closed in one message and reopened in the next, inside the same list item or
@@ -266,8 +266,8 @@ assert_eq!(
 
 ## Split Markdown into messages
 
-`chunk_str_markdown` returns pieces that each render on their own. Here the limit
-falls inside a code block:
+`chunk_str_markdown` splits a document into pieces that keep code as code and text
+as text. Here the limit falls inside a code block:
 
 ```rust
 use strfence::markdown::chunk_str_markdown;
@@ -296,11 +296,36 @@ that counts those.
 `clamp_str_markdown_for_suffix` and start the suffix with a line break: a closing
 fence has to be alone on its line.
 
+`markdown_segments` separates prose from code instead. To support another
+language, add a row to your own table:
+
+```rust
+use strfence::markdown::{MarkdownSegment, markdown_segments};
+
+const LANGUAGES: &[(&str, &str)] = &[("py", "Python"), ("rs", "Rust"), ("rust", "Rust")];
+
+for segment in markdown_segments("Run:\n\n> ```py\n> print(1)\n> ```\n") {
+    if let MarkdownSegment::Code(block) = segment {
+        assert_eq!(block.language(LANGUAGES), Some("Python"));
+        assert_eq!(block.to_string(), "print(1)\n");
+    }
+}
+```
+
 The scanner follows the CommonMark rules for blocks. A chunk that starts inside
 a list item repeats the list marker when its text would otherwise read as
-something else, such as code. Emphasis, links and inline code are not repaired
-when a long paragraph has to be cut, and neither is an HTML block longer than a
-chunk. The function's documentation lists these exceptions.
+something else, such as code.
+
+Some things still change when a split falls inside them:
+
+- The rest of a table has no header, so it shows as plain text.
+- Text from a list item can show outside the list or at a higher level.
+- A reference link such as `[guide]` shows as plain text if its address is in
+  another chunk.
+- Emphasis, links and inline code are not repaired when a long paragraph has to be
+  cut, and neither is an HTML block longer than a chunk.
+
+The function's documentation has the details.
 
 ## Chunk a live stream
 

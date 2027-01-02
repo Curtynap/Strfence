@@ -24,9 +24,10 @@
 //!   budgets (`clamp_str_max_lines`), and breaks on Unicode whitespace word
 //!   boundaries with clean scalar fallback, each with optional suffix
 //!   reservation.
-//! - **Markdown previews & chunks:** [`markdown`] breaks at block or line
-//!   boundaries, closes an open fenced code block within the byte budget, and can
-//!   split a whole document into chunks that reopen it.
+//! - **Markdown previews, chunks & code blocks:** [`markdown`] breaks at block or
+//!   line boundaries, closes an open fenced code block within the byte budget, can
+//!   split a whole document into chunks that reopen it, and can separate prose from
+//!   fenced code and report each block's language tag.
 //! - **Wire & FFI byte budgets:** [`json`] fits RFC 8259 JSON-escaped output
 //!   within an escaped byte cap; [`csv`] fits RFC 4180 CSV fields (tracking
 //!   surrounding `"..."` transitions and doubled `""` quotes) within an encoded

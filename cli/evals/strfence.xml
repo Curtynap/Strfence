@@ -1,0 +1,205 @@
+<evaluation>
+  <qa_pair>
+    <question>A Windows app stores titles of at most 52 UTF-16 units. Which of these titles are too long? Answer with their letters in order, without spaces.
+
+A. Spring picnic 🧺🌷 bring your whole family to the lake!
+B. Team standup moved to 9:45 — please be on time ⏰
+C. Frühlingspicknick am See, bring die ganze Familie mit
+D. Picnic 👨‍👩‍👧‍👦🧺🌷☀️ at the lake with all of us, rain or shine
+E. Quarterly numbers 📈📉 are in, read them before Monday
+F. La réunion de jeudi est déplacée à vendredi, merci à tous
+G. Server maintenance tonight 🔧🔧🔧 from 22:00 to 23:30
+H. Новый график работы офиса с первого февраля
+I. 本日の会議は三階の大会議室で行います。資料を忘れずに持参してください。
+J. Flag day 🇫🇷🇩🇪🇯🇵🇧🇷 parade starts at the old town hall
+K. Happy birthday Zoë 🎂🎉🎈🎁 from everybody in the office
+L. Reminder: submit your expense reports by Friday evening
+M. Final call 📣 for the photo contest, closes on Sunday 📷
+N. Nhắc nhở: cuộc họp bắt đầu lúc tám giờ sáng thứ Hai</question>
+    <answer>ACDEFGJKLM</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Shorten this notice so that it takes at most 240 bytes in UTF-8, keeps as many whole words as possible, and ends with the one character … as part of those 240 bytes. Answer with the shortened notice only.
+
+Café réservé — naïve façade, crème brûlée à la carte: the kitchen closes early on Sunday, so please order before eight o'clock. Señor Muñoz and Frau Größler will gladly seat late guests in the jardin d'hiver, where piñatas, smørrebrød and jalapeño poppers are served until the last guest has gone home, whatever the hour may be.</question>
+    <answer>Café réservé — naïve façade, crème brûlée à la carte: the kitchen closes early on Sunday, so please order before eight o'clock. Señor Muñoz and Frau Größler will gladly seat late guests in the jardin d'hiver, where…</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>A message service accepts at most 90 bytes of UTF-8 per message and never cuts a character in half. This text is sent as the smallest possible number of messages, each filled as far as possible. How many bytes does the final message have? Answer with the number only.
+
+이번 주 금요일 오후 세 시에 회의가 있습니다. 자료를 미리 읽고 질문을 준비해 주세요. 회의실은 본관 오층입니다. 늦지 않게 와 주시면 감사하겠습니다. 회의가 끝난 뒤에는 근처 식당에서 저녁을 함께 먹을 예정이니, 못 드시는 음식이 있으면 수요일까지 알려 주세요 🍚. 주차장은 공사 중이라 대중교통(지하철 2호선 3번 출구)을 이용해 주시기 바랍니다. 발표 자료는 PDF 파일로 보내 주시고, 파일 이름에는 부서와 이름을 꼭 적어 주세요 📎.</question>
+    <answer>53</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Here is a Markdown document between the lines of equal signs. Counting the tags python and py (in capitals or not) as one language, how many bytes of Python code do its fenced code blocks hold in total, after removing list and quote markers and with every line ended by one line feed? Answer with the number only.
+
+=====
+# Setup
+
+Install first:
+
+```sh
+make deps
+make build
+```
+
+&gt; Then run this:
+&gt;
+&gt; ```python
+&gt; import app
+&gt;
+&gt; app.start()
+&gt; ```
+
+1. Or this:
+
+   ```py
+   import app
+   app.start(debug=True)
+   app.wait()
+   ```
+
+~~~bash
+```
+echo not a fence
+```
+~~~
+
+    indented = "not fenced"
+
+- Notes
+  - Deeper
+
+    ````Python title="report.py"
+    def total(rows):
+        """Sum the third column."""
+        text = "```"
+        return sum(row[2] for row in rows if row[0] != text)
+    ````
+
+  &gt; ```py
+  &gt; for name in ("α", "β", "γ"):
+  &gt;     print(f"{name}: größer")
+  &gt; ```
+
+```pycon
+&gt;&gt;&gt; app.start()
+```
+=====</question>
+    <answer>254</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>One of these file names contains an invisible character that changes the order in which the text is displayed. What is that character's code point? Answer in the form U+XXXX.
+
+A. report_2024_final.pdf
+B. invoice_‮fdp.exe
+C. naïve_plan_v2.docx
+D. 日本語_資料.txt</question>
+    <answer>U+202E</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Each of these search terms is percent-encoded for a URL (spaces become %20). Which one becomes the longest? Answer with its letter, a space, and its encoded length in bytes.
+
+A. summer sale: 50% off!
+B. größe &amp; farbe
+C. 東京 ホテル
+D. cheap flights to Oslo</question>
+    <answer>C 48</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>A chat preview of this Markdown may take at most 90 bytes. It must cut only at the end of a line, and a code block that is cut must be closed again inside the limit. What is the last line of code that still fits? Answer with that line only.
+
+=====
+Release notes
+
+Run the upgrade:
+
+```sh
+sudo systemctl stop app
+sudo apt upgrade app
+sudo systemctl start app
+```
+
+Then check the log.
+=====</question>
+    <answer>sudo apt upgrade app</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>By how many bytes in total do these five texts grow when each is escaped for a JSON string (UTF-8, without the surrounding quotes, and escaping only what JSON requires)? Texts C and E have real line breaks. Answer with the number only.
+
+Text A:
+She said "no" twice.
+
+Text B:
+C:\temp\new\report
+
+Text C:
+line one
+line two
+line three
+end
+
+Text D:
+{"path": "C:\\Music\\Zoë", "note": "5 € / 6 £"}
+
+Text E:
+say "\"hi\""; then
+"bye"
+
+\\server\share\"new"
+</question>
+    <answer>37</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>A database column holds at most 30 bytes of UTF-8. Which of these names fit without being cut? Answer with the letters in order, without spaces.
+
+A. Αλέξανδρος Παπαδόπουλος
+B. Christopher Montgomery-Smith
+C. Nguyễn Thị Minh Khai
+D. Владимир Константинов</question>
+    <answer>BC</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>This Markdown is sent as chat messages of at most 150 bytes each. Code blocks that are split are closed at the end of one message and reopened with the same language in the next. Split it with the available tools. Which step number is printed last in the fourth message? Answer with the number only.
+
+=====
+Steps:
+
+```python
+print('éstep 1 of the long job!')
+print('ééstep 2 of the long job!!')
+print('éééstep 3 of the long job!!!')
+print('ééééstep 4 of the long job!!!!')
+print('step 5 of the long job!!!!!')
+print('éstep 6 of the long job!!!!!!')
+print('ééstep 7 of the long job')
+print('éééstep 8 of the long job!')
+print('ééééstep 9 of the long job!!')
+print('step 10 of the long job!!!')
+print('éstep 11 of the long job!!!!')
+print('ééstep 12 of the long job!!!!!')
+print('éééstep 13 of the long job!!!!!!')
+print('ééééstep 14 of the long job')
+print('step 15 of the long job!')
+print('éstep 16 of the long job!!')
+print('ééstep 17 of the long job!!!')
+print('éééstep 18 of the long job!!!!')
+print('ééééstep 19 of the long job!!!!!')
+print('step 20 of the long job!!!!!!')
+print('éstep 21 of the long job')
+print('ééstep 22 of the long job!')
+print('éééstep 23 of the long job!!')
+print('ééééstep 24 of the long job!!!')
+print('step 25 of the long job!!!!')
+print('éstep 26 of the long job!!!!!')
+print('ééstep 27 of the long job!!!!!!')
+print('éééstep 28 of the long job')
+print('ééééstep 29 of the long job!')
+print('step 30 of the long job!!')
+```
+
+Done.
+=====</question>
+    <answer>12</answer>
+  </qa_pair>
+</evaluation>

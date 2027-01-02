@@ -52,7 +52,7 @@ are responsible for every line you submit. Read
 | `src/chunk.rs` | Lossless complete-input chunking (`chunk_str`, `chunk_utf8`, `Chunks`, `ChunkError`) |
 | `src/stream.rs` | `StreamChunker`, `StreamClamper` with optional truncation suffix, `Utf8StreamValidator`, `clamp_prefix_end`, plus optional `std` `ChunkWriter` and reader adapters |
 | `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews, each with a suffix form |
-| `src/markdown.rs`, `src/markdown/chunk.rs` | CommonMark block scanner with previews that close an open code fence (`clamp_str_markdown`), and lossless chunks that close and reopen one (`chunk_str_markdown`) |
+| `src/markdown.rs`, `src/markdown/chunk.rs`, `src/markdown/segment.rs` | CommonMark block scanner with previews that close an open code fence (`clamp_str_markdown`), and lossless chunks that close and reopen one (`chunk_str_markdown`), and code blocks with their language tags (`markdown_segments`) |
 | `src/utf16.rs` | Zero-allocation UTF-16 code-unit counting (`utf16_len`) and clamping (`clamp_str_utf16`, `clamp_utf8_utf16`, `*_for_suffix`) |
 | `src/writer.rs` | Infallible zero-allocation bounded `core::fmt::Write` (`BoundedWriter`, `BoundedWriteResult`) with optional truncation suffix |
 | `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`), all with an optional truncation suffix |
@@ -67,6 +67,7 @@ are responsible for every line you submit. Read
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
 | [`bindings/c/`](bindings/c/README.md) | Standalone zero-dependency C99/C11 FFI crate (`strfence-ffi`), header [`bindings/c/include/strfence.h`](bindings/c/include/strfence.h), Rust FFI tests, and C smoke suite |
 | [`bindings/python/`](bindings/python/README.md) | Standalone PyO3 Python bindings (`strfence-py` / `strfence`), `.pyi` type stubs, and `unittest` suite |
+| [`cli/`](cli/README.md) | Standalone `strfence` program: a small kernel with one module per command, terminal, `batch` and MCP modes, and the strict plugin interface. Its only dependency besides the core is `serde_json` |
 | `dev/` | Offline showcase, Cargo/Clippy capture helpers, `path-consumer` zero-alloc fixture, and privacy scanner |
 
 ## Design constraints

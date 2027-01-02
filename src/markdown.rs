@@ -8,7 +8,12 @@
 //!
 //! [`chunk_str_markdown`] splits a whole document instead, for example into chat
 //! messages. Each [`MarkdownChunk`] closes the code block it splits, and the next one
-//! reopens it. The rest of this page describes both, except where it says otherwise.
+//! reopens it.
+//!
+//! [`markdown_segments`] separates prose from fenced code, and gives each [`CodeBlock`]
+//! its language tag. It follows the block structure rules below and never breaks text.
+//!
+//! The rest of this page describes previews and chunks, except where it says otherwise.
 //!
 //! Breaks are chosen in this order:
 //!
@@ -36,8 +41,8 @@
 //!
 //! An inline `<!--` counts as an open comment until its paragraph ends, unless it is
 //! escaped or in a code span that closes on the same line. An underlined heading is
-//! recognized only when its underline fits. A `===` line always ends the paragraph
-//! before it, even one made up only of link reference definitions.
+//! recognized only when its underline fits. An underline such as `===` or `--` always
+//! ends the paragraph before it, even one made up only of link reference definitions.
 //!
 //! Inline code, emphasis, links and inline HTML tags are not repaired when a line
 //! has to be cut. A preview ends before the first line nested more than 32 containers
@@ -58,9 +63,13 @@ use core::str::Utf8Error;
 use crate::{clamp_utf8, floor_char_boundary};
 
 mod chunk;
+mod segment;
 
 pub use chunk::{
     MarkdownChunk, MarkdownChunkError, MarkdownChunks, chunk_str_markdown, chunk_utf8_markdown,
+};
+pub use segment::{
+    CodeBlock, CodeLine, CodeLines, MarkdownSegment, MarkdownSegments, markdown_segments,
 };
 
 /// An open fence: its marker run and the text before the run on its own line.

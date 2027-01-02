@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### New features
+
+- **Command line, MCP server and plugins (`cli/`):** the `strfence` program offers
+  `clamp`, `chunk`, `code-blocks`, `measure` and `inspect` in a terminal, to other
+  programs as JSON lines (`batch`) and to AI assistants (`mcp`). Plugins in Rust or
+  any other language add commands through one interface that checks their
+  description, arguments and results.
+- **Code blocks by language:** `markdown_segments` separates prose from fenced
+  code. Each `CodeBlock` gives its language tag as written, looks it up in a
+  table that the caller owns, and writes its exact code without list or quote
+  markers. There is no built-in list of languages.
+
 ### Markdown chunks keep links whole
 
 - `chunk_str_markdown` no longer splits a word that would fit whole in the next
