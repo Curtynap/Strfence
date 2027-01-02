@@ -173,6 +173,103 @@ fn a_cut_line_never_turns_into_a_fence() {
 }
 
 #[test]
+fn fences_in_lists_and_quotes_close_inside_their_container() {
+    let list = "- ```sh\n  ls\n  pwd\n  ```\n\nFirst line.\nSecond line.\nThird line.";
+    assert_eq!(rendered(list, 20), "- ```sh\n  ls\n  ```");
+    // After the block, no stray closing fence is added to ordinary text.
+    assert_eq!(
+        rendered(list, 60),
+        "- ```sh\n  ls\n  pwd\n  ```\n\nFirst line.\nSecond line."
+    );
+    assert_eq!(
+        rendered("1. item\n\n    ~~~\n    one\n    two\n    ~~~\n", 36),
+        "1. item\n\n    ~~~\n    one\n    ~~~"
+    );
+    assert_eq!(
+        rendered("> ```\n> one\n> two\n> ```", 20),
+        "> ```\n> one\n> ```"
+    );
+    assert_eq!(
+        rendered("> 1. ```\n>    one\n>    two\n>    ```", 30),
+        "> 1. ```\n>    one\n>    ```"
+    );
+    assert_eq!(
+        rendered("-\t```\n\tone\n\ttwo\n\t```", 18),
+        "-\t```\n\tone\n    ```"
+    );
+    // Leaving the item or the quote ends its block, so nothing is left to close.
+    assert_eq!(
+        rendered("- ```\n  one\nout\nmore text", 18),
+        "- ```\n  one\nout"
+    );
+    assert_eq!(
+        rendered("> ```\n> one\nout\nmore text", 18),
+        "> ```\n> one\nout"
+    );
+}
+
+#[test]
+fn only_real_fences_count() {
+    for text in [
+        // Indented code, a paragraph continuation, and a list that cannot start here.
+        "text\n\n    ```\nplain line\nlast",
+        "text\n    ```\nplain line\nlast",
+        "text\n2. ```\nplain line\nlast",
+        // Raw HTML shows its fences as text.
+        "<div>\n```\n</div>\n\nplain line\nlast",
+        "<!-- a\n```\n-->\nplain line\nlast",
+    ] {
+        let piece = clamp_str_markdown(text, text.len() - 1);
+        assert!(piece.body().len() >= text.len() / 2, "{text:?}");
+        assert!(!piece.closes_fence(), "{text:?}");
+    }
+}
+
+#[test]
+fn cuts_never_leave_html_open_or_show_a_comment() {
+    for (open, close) in [
+        ("<!-- hidden", "-->"),
+        ("<pre>", "</PRE>"),
+        ("<script>", "</script>"),
+        ("<?php", "?>"),
+        ("<![CDATA[", "]]>"),
+    ] {
+        let text = format!("Intro.\n{open}\nhidden\n{close}\nafter\nlast");
+        let closed = text.find("\nafter").unwrap();
+        for cap in 7..closed {
+            assert_eq!(rendered(&text, cap), "Intro.", "cap {cap}");
+        }
+        assert_eq!(rendered(&text, closed), text[..closed]);
+        assert_eq!(rendered(&text[7..], open.len() + 3), "");
+    }
+    for text in [
+        "Seen words <!-- hidden --> after",
+        "Seen words <!-- hidden\n--> after",
+        "Seen words <!-- hidden\nhidden\n- -->",
+    ] {
+        for cap in 11..text.find("-->").unwrap() + 3 {
+            assert_eq!(rendered(text, cap), "Seen words", "{text:?}, cap {cap}");
+        }
+    }
+    assert_eq!(rendered("# Seen <!-- hidden --> after", 20), "# Seen");
+}
+
+#[test]
+fn a_cut_never_leaves_part_of_a_fence_marker() {
+    assert_eq!(rendered("````rust\ncode\n````", 3), "");
+    assert_eq!(rendered("```\n\n`````\nafter", 9), "");
+}
+
+#[test]
+fn nesting_past_the_limit_breaks_before_it() {
+    let quotes = |depth| format!("Intro.\n{} deep text\nlast", ">".repeat(depth));
+    let text = quotes(32);
+    assert_eq!(rendered(&text, text.len() - 1), text[..text.len() - 5]);
+    let text = quotes(33);
+    assert_eq!(rendered(&text, text.len() - 1), "Intro.");
+}
+
+#[test]
 fn utf8_errors_match_the_standard_library_at_every_cap() {
     for input in [
         &b"```\na\xff"[..],
@@ -196,4 +293,213 @@ fn short_destinations_are_untouched_and_debug_hides_text() {
     assert_eq!(piece.write_into(&mut short), None);
     assert_eq!(short, [7; 13]);
     assert!(!format!("{piece:?}").contains("secret"));
+}
+
+#[test]
+fn break_choice() {
+    // Which boundary wins, and what a cut line may keep.
+    for (input, cap, expected) in [
+        ("> a\n-\nb\nc", 6, "> a"),
+        ("hello\n\nabcd\nef", 11, "hello\n\nabcd"),
+        ("hello\n\nabc\nef", 10, "hello"),
+        ("abcdefghijkl\n```\nb\nc\nd\ne", 22, "abcdefghijkl"),
+        ("abcdef\n# b\nc\nd", 12, "abcdef"),
+        ("```\na\n```\t\nb\nc", 12, "```\na\n```\t"),
+        ("```\nabcd\n\nef\ngh\n```", 16, "```\nabcd\n\nef\n```"),
+        ("```\n\na b c\n```", 10, "```\n\na\n```"),
+        ("ab  cd", 3, "ab"),
+        ("ab  cd", 4, "ab"),
+        ("> <pre>\nb\nc", 6, ""),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
+}
+
+#[test]
+fn headings_are_kept_only_with_what_follows_them() {
+    // A heading ends a preview only if another heading follows it.
+    for (input, cap, expected) in [
+        (
+            "# Log\n\n## One\n\n## Two\n\n## Three\n",
+            24,
+            "# Log\n\n## One",
+        ),
+        ("# Log\n\n## One\n\ntext text text", 16, "# Log"),
+        (
+            "Intro.\n\nInstall\n-------\n\nRun the installer.",
+            28,
+            "Intro.",
+        ),
+        ("Title\n=====\nbody text", 14, "Title\n====="),
+        ("a\n####### b\nc d e", 11, "a\n####### b"),
+        ("a\n###### b\nc d e", 10, "a"),
+        ("a\n#\nb c d", 3, "a"),
+        ("a\n#\tb\nc d e", 5, "a"),
+        ("Intro.\n\nLong\ntitle\n-----\n\nbody body", 26, "Intro."),
+        ("# A\n## B\ntt\n## C\nlong long", 17, "# A\n## B\ntt"),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
+}
+
+#[test]
+fn cuts_drop_partial_fence_and_comment_openers() {
+    // No part of an opener is left behind as text.
+    for (input, cap, expected) in [
+        ("```\na\nb", 1, ""),
+        ("```\n``````\nb", 9, ""),
+        ("`````\n````` x\nb", 13, ""),
+        ("- - -  ```\nb", 7, ""),
+        ("Hello<!-- x --> y", 6, "Hello"),
+        ("Hello<!-- x --> y", 8, "Hello"),
+        ("<!-- x -->\ny", 2, ""),
+        // Inside a code block `<!--` is plain text.
+        ("```\na<!-- bcd\n```", 11, "```\na<!\n```"),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
+}
+
+#[test]
+fn literal_comment_openers_do_not_hide_text() {
+    // Escapes, code spans and ended paragraphs make `<!--` plain text.
+    for (input, cap, expected) in [
+        (
+            "Use `<!--` here.\nmore text\nlast",
+            27,
+            "Use `<!--` here.\nmore text",
+        ),
+        (
+            "Use ``a ` <!--`` here.\nmore\nlast",
+            28,
+            "Use ``a ` <!--`` here.\nmore",
+        ),
+        ("Use \\<!-- here.\nmore\nlast", 21, "Use \\<!-- here.\nmore"),
+        ("Use ` and <!-- x\ny --> z", 20, "Use ` and"),
+        (
+            "Use <!-- here.\n\nlong last paragraph",
+            20,
+            "Use <!-- here.",
+        ),
+        ("Use <!-- here.\n# Next\nlast", 23, "Use <!-- here."),
+        ("- Use <!-- x\n- long last item", 18, "- Use <!-- x\n- lon"),
+        ("a <!-->x\nb\nc", 8, "a <!-->x"),
+        ("a <!--->x\nb\nc", 9, "a <!--->x"),
+        ("# <!-- b\nc d", 8, "# <!-- b"),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
+}
+
+#[test]
+fn container_rules() {
+    // Each case places a fence line where one list or quote rule decides its meaning.
+    for (input, cap, expected) in [
+        (
+            ">- ```\n>   one\n>   two\n>   ```",
+            22,
+            ">- ```\n>   one\n>   ```",
+        ),
+        (
+            ">1. ```\n>    one\n>    two\n>    ```",
+            25,
+            ">1. ```\n>    one\n>    ```",
+        ),
+        (
+            ">-\t```\n>    one\n>    two\n>    ```",
+            24,
+            ">-\t```\n>    one\n>    ```",
+        ),
+        (
+            ">>- ```\n>>   one\n>>   two\n>>   ```",
+            25,
+            ">>- ```\n>>   one\n>>   ```",
+        ),
+        ("> a\n    > ```\nb\nc", 13, "> a\n    > ```"),
+        ("> ```\n> a\n>    ```\nb\nc", 18, "> ```\n> a\n>    ```"),
+        ("-\n\n  ```\nb\nc", 10, ""),
+        ("-\n  a\n\n  ```\nb\nc", 14, "-\n  a\n\n  ```\nb"),
+        (
+            "-\n  - ```\n\n    a\n    b\n    ```\n",
+            24,
+            "-\n  - ```\n\n    a\n    ```",
+        ),
+        (
+            "1.\n    \n      ```\n      a\n      b",
+            26,
+            "1.\n    \n      ```\n      a",
+        ),
+        ("-   \n  ```\nb\nc", 12, "-   \n  ```\nb"),
+        ("a\n-     ```\n  b\n  c", 11, "a\n-     ```"),
+        ("-    a\n\n  ```\nb\nc", 15, "-    a"),
+        (" - a\n\n  ```\nb\nc", 13, " - a"),
+        ("+ ```\n  a\n  b", 9, ""),
+        ("* ```\n  a\n  b", 9, ""),
+        ("1) ```\n   a\n   b\n", 11, ""),
+        ("123456789. ```\n           a\n           b\n", 27, ""),
+        ("1234567890. ```\na\nb", 11, "1234567890."),
+        ("a\n1.```\nb\nc", 7, "a\n1.```"),
+        ("a\n*\n  ```\nb\nc", 11, "a\n*"),
+        ("a\n21. ```\nb\nc", 9, "a\n21. ```"),
+        ("a\n01. ```\n    b\n    c", 15, "a"),
+        ("- a\n\nb\n  ```\nc\nd", 14, "- a\n\nb"),
+        ("a\n- b\n\n  ```\nc\nd", 14, "a\n- b\n\n  ```\nc"),
+        ("- a\nb\n    ```\nc\nd", 13, "- a\nb"),
+        ("a\n>     x\n> -\nb", 13, "a\n>     x"),
+        ("> a\n<b>\n```\nb\nc", 11, "> a\n<b>"),
+        ("a\n    ```\n<b>\n```\nb\nc", 17, "a\n    ```\n<b>"),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
+}
+
+#[test]
+fn paragraph_ends() {
+    // `2.` starts a list, and its fence, only when the line above ended the paragraph.
+    for (input, cap, expected) in [
+        ("b\n--\n2. ```\na\nb", 11, "b\n--"),
+        ("b\n===\n2. ```\na\nb\n", 12, "b\n==="),
+        ("b\n==x\n2. ```\na\nb\n", 12, "b\n==x\n2. ```"),
+        ("a\n___\n2. ```\nc\nd\n", 12, "a\n___"),
+        ("a\n***\n2. ```\nc\nd\n", 12, "a\n***"),
+        ("a\n**\n2. ```\nc\nd\n", 11, "a\n**\n2. ```"),
+        ("a\n***b\n2. ```\nc\nd\n", 13, "a\n***b\n2. ```"),
+        ("a\n*\t*\t*\n2. ```\nc\nd\n", 7, "a\n*\t*\t*"),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
+}
+
+#[test]
+fn html_block_rules() {
+    // A fence line directly after a tag is raw text only if the tag opened a block.
+    for (input, cap, expected) in [
+        ("> <pre>\nb\nc", 9, "> <pre>\nb"),
+        ("a\n<!X\n\nb\n>\nc", 8, "a"),
+        ("a\n<!x\n\nb\n>\nc", 5, "a"),
+        ("<div>\n\n```\na\nb\n```", 10, "<div>"),
+        ("<!X>\na\nb", 4, "<!X>"),
+        ("<pre><pre>\nx", 10, ""),
+        ("a\n<pre></prex\nb\nc", 13, "a"),
+        ("a\n<textarea>\n\n```\nb\n</textarea>\nc\nd", 12, "a"),
+        ("a\n<style>\n\n```\nb\n</style>\nc\nd", 9, "a"),
+        ("</pre>\n```\na\nb", 5, "</pre"),
+        ("<pre.x\n\nb\nc", 5, "<pre."),
+        ("a\n<pre\n\nb\nc", 6, "a"),
+        ("a\n<DIV>\n```\nb\nc", 11, "a\n<DIV>\n```"),
+        ("a\n<hr/>\n```\nb\nc", 11, "a\n<hr/>\n```"),
+        ("a\n<div.x>\n```\nb\nc", 13, "a\n<div.x>"),
+        ("<b> x\n```\na\nb\n", 9, "<b> x"),
+        ("a\n<b>\n```\nb\nc\n", 9, "a\n<b>"),
+        ("<b/>\n```\na\nb\n", 8, "<b/>\n```"),
+        ("</b a>\n```\nb\nc", 10, "</b a>"),
+        ("<b a=\"x\"c>\n```\na\nb\n", 14, "<b a=\"x\"c>"),
+        ("<b _a :b>\n```\na\nb\n", 13, "<b _a :b>\n```"),
+        ("<b a.b>\n```\na\nb\n", 11, "<b a.b>\n```"),
+        ("<b a = x>\n```\na\nb\n", 13, "<b a = x>\n```"),
+        ("<b a='>'>\n```\na\nb\n", 13, "<b a='>'>\n```"),
+        ("<b a=>\n```\na\nb\n", 10, "<b a=>"),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
 }
