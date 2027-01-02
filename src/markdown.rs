@@ -8,7 +8,12 @@
 //!
 //! [`chunk_str_markdown`] splits a whole document instead, for example into chat
 //! messages. Each [`MarkdownChunk`] closes the code block it splits, and the next one
-//! reopens it. The rest of this page describes both, except where it says otherwise.
+//! reopens it.
+//!
+//! [`markdown_segments`] separates prose from fenced code, and gives each [`CodeBlock`]
+//! its language tag. It follows the block structure rules below and never breaks text.
+//!
+//! The rest of this page describes previews and chunks, except where it says otherwise.
 //!
 //! Breaks are chosen in this order:
 //!
@@ -57,9 +62,13 @@ use core::str::Utf8Error;
 use crate::{clamp_utf8, floor_char_boundary};
 
 mod chunk;
+mod segment;
 
 pub use chunk::{
     MarkdownChunk, MarkdownChunkError, MarkdownChunks, chunk_str_markdown, chunk_utf8_markdown,
+};
+pub use segment::{
+    CodeBlock, CodeLine, CodeLines, MarkdownSegment, MarkdownSegments, markdown_segments,
 };
 
 /// An open fence: its marker run and the text before the run on its own line.

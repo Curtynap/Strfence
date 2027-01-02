@@ -296,6 +296,22 @@ that counts those.
 `clamp_str_markdown_for_suffix` and start the suffix with a line break: a closing
 fence has to be alone on its line.
 
+`markdown_segments` separates prose from code instead. To support another
+language, add a row to your own table:
+
+```rust
+use strfence::markdown::{MarkdownSegment, markdown_segments};
+
+const LANGUAGES: &[(&str, &str)] = &[("py", "Python"), ("rs", "Rust"), ("rust", "Rust")];
+
+for segment in markdown_segments("Run:\n\n> ```py\n> print(1)\n> ```\n") {
+    if let MarkdownSegment::Code(block) = segment {
+        assert_eq!(block.language(LANGUAGES), Some("Python"));
+        assert_eq!(block.to_string(), "print(1)\n");
+    }
+}
+```
+
 The scanner follows the CommonMark rules for blocks. It does not repair
 emphasis, links or inline code when a long paragraph has to be cut.
 

@@ -52,7 +52,7 @@ are responsible for every line you submit. Read
 | `src/chunk.rs` | Lossless complete-input chunking (`chunk_str`, `chunk_utf8`, `Chunks`, `ChunkError`) |
 | `src/stream.rs` | `StreamChunker`, `StreamClamper` with optional truncation suffix, `Utf8StreamValidator`, `clamp_prefix_end`, plus optional `std` `ChunkWriter` and reader adapters |
 | `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews, each with a suffix form |
-| `src/markdown.rs`, `src/markdown/chunk.rs` | CommonMark block scanner with previews that close an open code fence (`clamp_str_markdown`), and lossless chunks that close and reopen one (`chunk_str_markdown`) |
+| `src/markdown.rs`, `src/markdown/chunk.rs`, `src/markdown/segment.rs` | CommonMark block scanner with previews that close an open code fence (`clamp_str_markdown`), and lossless chunks that close and reopen one (`chunk_str_markdown`), and code blocks with their language tags (`markdown_segments`) |
 | `src/utf16.rs` | Zero-allocation UTF-16 code-unit counting (`utf16_len`) and clamping (`clamp_str_utf16`, `clamp_utf8_utf16`, `*_for_suffix`) |
 | `src/writer.rs` | Infallible zero-allocation bounded `core::fmt::Write` (`BoundedWriter`, `BoundedWriteResult`) with optional truncation suffix |
 | `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`), all with an optional truncation suffix |

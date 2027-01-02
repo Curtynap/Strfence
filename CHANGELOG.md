@@ -16,6 +16,10 @@
   next, with its info string and inside the same list item or quote. The bodies
   of all chunks joined are the input. Every error comes before the first chunk,
   and `MarkdownChunkError::LimitTooSmall` names the smallest limit that works.
+- **Code blocks by language:** `markdown_segments` separates prose from fenced
+  code. Each `CodeBlock` gives its language tag as written, looks it up in a
+  table that the caller owns, and writes its exact code without list or quote
+  markers. There is no built-in list of languages.
 - **`bindings/c/`:** `strfence_markdown_clamp` and
   `strfence_markdown_clamp_for_suffix` plan a preview, and
   `strfence_markdown_write_into` and `strfence_markdown_write_into_for_suffix`
