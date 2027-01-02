@@ -5,7 +5,7 @@ truncating to a byte, line, or word preview, splitting into lossless chunks, or
 formatting directly via `core::fmt::Write` across strings, raw bytes, live
 streams, JSON, CSV, URL, XML/HTML, and C FFI — in one dependency-free,
 `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation crate. The current
-release tag is `V0.0.004`.
+release tag is `V0.0.00401`.
 
 Strfence is open source under the [MIT](LICENSE-MIT) and
 [Apache 2.0](LICENSE-APACHE) licenses, and outside contributions are welcome.
@@ -291,17 +291,17 @@ archive. Use `python` in place of `python3` on Windows.
 ```sh
 cargo +1.85.0 package --offline
 git archive --format=zip -o target/strfence-source.zip HEAD
-python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.4.crate --archive target/strfence-source.zip
+python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.401.crate --archive target/strfence-source.zip
 ```
 
 Target `develop` with focused changes and regression tests. Update the
 [README](README.md), [architecture guide](docs/architecture.md) and
 [changelog](CHANGELOG.md) when behavior or verification changes. Integrate
 verified changes through `develop` into `main`. Run checks on a pull request
-or a `review/` branch before advancing a protected branch. Preserve
-`V0.0.004`, `V0.0.003`, `V0.0.002`, `V0.0.001`, and the historical `v0.1.0`
-tag. Keep registry publication disabled unless a separate release decision
-changes it. See the [launch checklist](docs/launch.md).
+or a `review/` branch before advancing a protected branch. Preserve the
+released `V0.0` tags and the historical `v0.1.0` tag. Keep registry publication
+disabled unless a separate release decision changes it. See the
+[launch checklist](docs/launch.md).
 
 ## Licensing
 

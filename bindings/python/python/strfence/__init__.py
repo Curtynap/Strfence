@@ -52,7 +52,7 @@ from ._strfence import (
     xml,
 )
 
-__version__ = "0.0.4"
+__version__ = "0.0.401"
 
 _SUBMODULES = {
     "preview": preview,

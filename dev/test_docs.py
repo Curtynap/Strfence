@@ -126,7 +126,24 @@ class DocumentationTests(unittest.TestCase):
         first = install.partition("```toml\n")[2].partition("```")[0]
         self.assertIn('branch = "main"', first)
         self.assertNotIn("tag =", first)
-        self.assertIn("It is older than this README", " ".join(install.split()))
+
+    def test_documents_name_the_current_release(self):
+        manifest = (REPO / "Cargo.toml").read_text(encoding="utf-8")
+        version = re.search(r'^version = "(.+)"$', manifest, re.MULTILINE)[1]
+        changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+        tag = re.search(r"^## (V\d\S+)", changelog, re.MULTILINE)[1]
+        # A tag pads its last number with zeros, which Cargo does not accept.
+        self.assertEqual(".".join(str(int(number)) for number in tag[1:].split(".")), version)
+        for name, stated in (
+            ("README.md", f'tag = "{tag}"'),
+            ("README.md", f"`{tag}` (Cargo `{version}`)"),
+            ("CONTRIBUTING.md", f"release tag is `{tag}`"),
+            ("SECURITY.md", f"supported release is `{tag}` (Cargo version `{version}`)"),
+            ("dev/README.md", f"`{tag}` release uses Cargo version `{version}`"),
+            ("docs/pitch.md", f"`{tag}` / Cargo `{version}`"),
+        ):
+            with self.subTest(document=name):
+                self.assertIn(stated, " ".join((REPO / name).read_text(encoding="utf-8").split()))
 
     def test_unsafe_code_claims_name_both_bindings(self):
         guide = (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")

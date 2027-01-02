@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## V0.0.00401 · 2027-01-01
+
+Fifth official GitHub release, and the first with C and Python bindings. The
+Cargo package version is `0.0.401`, because Cargo does not accept leading zeros.
+Registry publishing remains disabled.
 
 ### Project policy and documentation
 
@@ -24,6 +28,9 @@
 - **Install instructions that match the documented API:** the README's Cargo
   snippet now uses `branch = "main"`. The `V0.0.004` tag it used before lacks
   APIs that the README's own example calls, and it has no `bindings/`.
+- **Documents and manifests name the same release:** `dev/test_docs.py` compares
+  the release that the documents name with the newest one in this file and with
+  the Cargo version.
 
 ### Core
 
@@ -144,6 +151,10 @@
   function, or passed back as input to `push` or `write`. Each raises
   `BufferError` and changes nothing. If other code overwrites it with bytes that
   are not UTF-8, the chunker raises `BufferError` from then on.
+- **`bindings/python/` a push that runs out of memory counts nothing:**
+  `StreamClamper.push` reserves memory before it counts the chunk, so the caller
+  can push the same chunk again. The extension installs its panic hook when it is
+  imported; installing it later could leave a forked child process stuck.
 - **`bindings/python/` objects behave as Python expects:** `ChunkWriter` and
   `StreamChunker` take part in garbage collection. `EncodedWriteResult`,
   `BoundedWriteResult`, and `BoundedCStrResult` compare and hash their output
@@ -636,9 +647,12 @@ Registry publishing remains disabled.
 ## Version ordering
 
 `v0.1.0` marks an older development snapshot. It was never an official
-GitHub release. Git version sorting puts it ahead of `V0.0.001`, `V0.0.002`,
-`V0.0.003`, and `V0.0.004`, so pin the exact release tag. Future public
-versions should sort above all existing tags. None of these tags will move.
+GitHub release. Git version sorting puts it ahead of every `V0.0` release, so
+pin the exact release tag. None of these tags will move.
+
+Cargo reads `0.0.401` as patch number 401. That sorts above `0.0.4`, and it
+would also sort above a `0.0.5`, so the Cargo versions after it continue from
+`0.0.402`. A first registry version should sort above all existing tags.
 
 ## V0.0.001 · 2026-12-19
 

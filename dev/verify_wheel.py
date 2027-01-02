@@ -8,8 +8,8 @@ copy. Nothing is written into the repository.
 
 Usage (from the repository root):
 
-    python3 -EB dev/verify_wheel.py --wheel dist/strfence-0.0.4-cp314-*.whl --tests bindings/python/tests
-    python3 -EB dev/verify_wheel.py --wheel dist/strfence-0.0.4-cp39-*.whl --tests bindings/python/tests --python python3.9
+    python3 -EB dev/verify_wheel.py --wheel dist/strfence-*-cp314-*.whl --tests bindings/python/tests
+    python3 -EB dev/verify_wheel.py --wheel dist/strfence-*-cp39-*.whl --tests bindings/python/tests --python python3.9
 """
 
 import argparse

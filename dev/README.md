@@ -2,7 +2,7 @@
 
 Use these tools to check UTF-8 truncation, lossless chunking and optional
 diagnostic workflows. Run commands from the repository root. The
-`V0.0.004` release uses Cargo version `0.0.4`. The Cargo package excludes
+`V0.0.00401` release uses Cargo version `0.0.401`. The Cargo package excludes
 `dev/`. The Git source archive includes this directory.
 
 See [contributing](../CONTRIBUTING.md) for the Rust 1.85 and stable test
