@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### The `strfence` program, and code blocks by language
+### New features
 
 - **Command line, MCP server and plugins (`cli/`):** the `strfence` program offers
   `clamp`, `chunk`, `code-blocks`, `measure` and `inspect` in a terminal, to other
