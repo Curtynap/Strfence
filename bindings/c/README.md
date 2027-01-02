@@ -5,6 +5,7 @@ strict UTF-8 truncation, suffix-reserved and scalar-count clamping,
 `floor_char_boundary`, lossless chunking, incremental streaming
 validation/clamping/chunking, bounded and encoded `Write` adapters
 (`BoundedWriter`, JSON, URL, XML, NUL-fenced C strings), line/word previews,
+Markdown previews and chunks that close their fenced code blocks,
 UTF-16 code-unit budgets, RFC 8259 JSON / RFC 4180 CSV / RFC 3986 URL /
 XML/HTML budgets, C-FFI NUL handling, and display hygiene inspection
 (whole-string scans; the per-scalar `strfence_hygiene_is_bidi_control`,
@@ -105,7 +106,8 @@ caller-provided storage, so callers that avoid heap-allocated handles never
 need the `*_new`/`*_free` pairs. (The FFI crate itself needs a target with Rust
 `std`; only the core `strfence` crate is `no_std`.) Declare storage with the
 matching macro and initialize it in place. Release a streaming handle with
-`*_deinit`; a writer needs no release after its `*_finish`:
+`*_deinit`; a writer needs no release after its `*_finish`, and a Markdown
+chunker, which exists only in place, needs none at all:
 
 ```c
 #include "strfence.h"
@@ -140,6 +142,7 @@ strfence_json_writer_finish(json, &json_result);
 | `StrfenceJsonWriter`, `StrfenceUrlWriter`, `StrfenceXmlWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_<kind>_writer_init(writer, dst, dst_len)` or `strfence_<kind>_writer_init_with_suffix(writer, dst, dst_len, suffix, suffix_len, out_error)` | none needed |
 | `StrfenceCStrWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_cstr_writer_init(writer, dst, dst_len, nul_sanitized)` or `strfence_cstr_writer_init_with_suffix(writer, dst, dst_len, nul_sanitized, suffix, suffix_len, out_error)` | none needed |
 | `StrfenceBoundedWriter` | `STRFENCE_WRITER_STORAGE` | `strfence_bounded_writer_init(writer, dst, dst_len, suffix, suffix_len, out_error)` | none needed |
+| `StrfenceMarkdownChunker` | `STRFENCE_MARKDOWN_CHUNKER_STORAGE` | `strfence_markdown_chunker_init(storage, input, input_len, max_bytes, out_error)` (borrows `input`) | none needed |
 
 The `STRFENCE_*_SIZE` / `STRFENCE_*_ALIGN` constants are upper bounds on the
 handle size and alignment on every supported target, so storage of that size
@@ -156,7 +159,9 @@ A buffer handed to an in-place constructor must outlive the handle and must be
 neither read nor written by the caller while it is borrowed: until `finish` for
 a writer's `dst`, until `finish` for a clamper's `prefix_buf` (which may then be
 read, but not modified before `deinit`), and until `deinit` for a chunker's
-`chunk_buf`. A `suffix` is borrowed until `finish`.
+`chunk_buf`. A `suffix` is borrowed until `finish`. The `input` of a Markdown
+chunker is borrowed until the last `strfence_markdown_chunker_next` call; the
+caller may read it, but not modify it.
 
 A finished writer must not be used again before a new `*_init` on its storage.
 While the storage is untouched, every such call returns
@@ -174,18 +179,20 @@ been reused or released, calling is undefined behaviour.
   the address space return `STRFENCE_STATUS_LENGTH_OVERFLOW`. Overlapping
   non-empty `dst` and `input` buffers in `*_write_*` functions return
   `STRFENCE_STATUS_INVALID_ARGUMENT`. So does a `chunk` or `input` that overlaps
-  the buffer an in-place handle still borrows, and a `suffix` that overlaps the
-  buffer passed to the same constructor; a rejected chunk or input leaves the
-  handle unchanged and usable.
+  the buffer an in-place handle still borrows, a `dst` that overlaps the `input`
+  a Markdown chunker borrows, and a `suffix` that overlaps the buffer passed to
+  the same constructor; a rejected chunk, input, or `dst` leaves the handle
+  unchanged and usable.
 - **Validation and `*_trusted` variants:** Every function taking
   `(input, input_len)` validates all `input_len` bytes as strict UTF-8 before
   computing anything, whatever `max_bytes`, `max_chars`, or `index` say. A
   malformed byte anywhere (past the cap, or past an interior `\0`) returns
   `STRFENCE_STATUS_INVALID_UTF8` and writes no result, and the validation
   costs `O(input_len)` even for a tiny cap, so bound the input itself to bound
-  the work. One function checks its limit first: `strfence_chunk_utf8_init` with
-  `max_bytes == 0` returns `STRFENCE_STATUS_ZERO_LIMIT` without validating
-  `input`. A runtime that already guarantees UTF-8 (CPython `str`, the JVM,
+  the work. Two functions check their limit first: `strfence_chunk_utf8_init` or
+  `strfence_markdown_chunker_init` with `max_bytes == 0` returns
+  `STRFENCE_STATUS_ZERO_LIMIT` without validating `input`.
+  A runtime that already guarantees UTF-8 (CPython `str`, the JVM,
   .NET, JavaScript) opts out through six byte-level `*_trusted` entry points:
   `strfence_truncate_utf8_trusted`, `strfence_clamp_utf8_for_suffix_trusted`,
   and `strfence_floor_char_boundary_trusted` (`O(1)`; the last backs up at
@@ -199,8 +206,8 @@ been reused or released, calling is undefined behaviour.
   from raw bytes and never build a `&str`. The suffix is `_trusted` rather
   than the core's `_str`, which in a C header reads as a NUL-terminated string.
   No `*_trusted` form exists for the encoded (`json`, `csv`, `url`, `xml`),
-  `preview`, `utf16`, `chunk`, or `nul_sanitized` entry points: they need a
-  real `&str`, and a sound prefix-validating design needs per-function
+  `preview`, `markdown`, `utf16`, `chunk`, or `nul_sanitized` entry points: they
+  need a real `&str`, and a sound prefix-validating design needs per-function
   lookahead analysis.
 - **Unwind & privacy safety:** All FFI entrypoints catch unexpected Rust panics
   at the `extern "C"` boundary (`STRFENCE_STATUS_INTERNAL_ERROR`) and never
@@ -246,11 +253,29 @@ been reused or released, calling is undefined behaviour.
   `dropped_bytes`, and `was_truncated` describe the input alone, matching the
   Rust accessors. `had_nul` of a `nul_sanitized` writer describes the retained
   output: it is false when making room for the suffix dropped the only U+FFFD.
+- **Markdown previews and chunks:** `strfence_markdown_clamp` plans a preview
+  whose body is `input[0..retained_len]`; `rendered_len` also counts the closing
+  fence that is added when `closes_fence` is true. `strfence_markdown_write_into`
+  writes the rendered preview to `dst`. `strfence_markdown_clamp_for_suffix` and
+  `strfence_markdown_write_into_for_suffix` also reserve `suffix_bytes` when
+  `input` does not fit whole. The caller appends the suffix: when
+  `was_truncated` is true and `suffix_bytes <= dst_len`, copy it to
+  `dst + rendered_len`. It must start with a line break when `closes_fence` is
+  true, because text on the same line as the closing fence stops it from closing
+  the block.
+  `strfence_markdown_chunker_init` splits a whole document into chunks of at most
+  `max_bytes` and reports every error before the first chunk.
+  `STRFENCE_STATUS_LIMIT_TOO_SMALL` means that the scalar or code block at
+  `StrfenceChunkError.offset` needs a limit of `StrfenceChunkError.required`.
+  `strfence_markdown_chunker_next` writes one rendered chunk to `dst`, for which
+  `max_bytes` bytes are always enough. If `dst` is too short, it returns
+  `STRFENCE_STATUS_BUFFER_TOO_SMALL` with `out_chunk` filled, and a call with
+  `rendered_len` bytes then writes the same chunk.
 - **Status and version diagnostics:** `strfence_status_name` takes a plain
   `uint32_t` and returns `"UNKNOWN"` for codes outside `StrfenceStatus`
   instead of undefined behaviour, and `STRFENCE_VERSION_MAJOR`/`_MINOR`/`_PATCH`
   and `STRFENCE_VERSION_STRING` let a consumer compare its header with
-  `strfence_version()`. The eleven status codes share one vocabulary with
+  `strfence_version()`. The twelve status codes share one vocabulary with
   the Rust core and the Python binding: the
   [status and exception vocabulary](../../docs/architecture.md#status-and-exception-vocabulary)
   table in the architecture guide maps every `StrfenceStatus` value to its

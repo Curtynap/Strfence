@@ -467,7 +467,7 @@ class HeaderContractTests(unittest.TestCase):
         defines = {}
         for name, body in re.findall(r"^#define\s+(\w+)(?:\([^)]*\))?\s*(.*)$", joined, re.MULTILINE):
             defines[name] = body.strip()
-        for kind in ("UTF8_VALIDATOR", "STREAM_CLAMPER", "STREAM_CHUNKER", "WRITER"):
+        for kind in ("UTF8_VALIDATOR", "STREAM_CLAMPER", "STREAM_CHUNKER", "WRITER", "MARKDOWN_CHUNKER"):
             size = defines[f"STRFENCE_{kind}_SIZE_LITERAL"]
             alignment = defines[f"STRFENCE_{kind}_ALIGN_LITERAL"]
             with self.subTest(kind=kind):
@@ -498,12 +498,12 @@ class HeaderContractTests(unittest.TestCase):
             len(re.findall(r"\bstrfence_\w+\s*\(", without_comments)),
             len(declaration_indices(self.HEADER)),
         )
-        self.assertGreaterEqual(len(declaration_indices(self.HEADER)), 156)
+        self.assertGreaterEqual(len(declaration_indices(self.HEADER)), 164)
 
     def test_every_struct_field_has_a_doc_comment(self):
         self.assertEqual(fields_without_doc(self.HEADER), [])
         structs = [line for line in self.HEADER.split("\n") if STRUCT_START_RE.match(line)]
-        self.assertGreaterEqual(len(structs), 25, "the field scan must still see every struct")
+        self.assertGreaterEqual(len(structs), 27, "the field scan must still see every struct")
 
     def test_guard_rejects_banner_and_plain_comments(self):
         lines = SYNTHETIC_HEADER.split("\n")
@@ -543,7 +543,7 @@ class HeaderContractTests(unittest.TestCase):
             for parameter in parameter_names(" ".join(lines[index:close + 1]))
             if UNIT_PARAMETER_RE.search(parameter)
         ]
-        self.assertGreaterEqual(len(checked), 141)
+        self.assertGreaterEqual(len(checked), 152)
         self.assertIn("input_len", checked)
         self.assertIn("max_bytes", checked)
         self.assertIn("chunk_len", checked)

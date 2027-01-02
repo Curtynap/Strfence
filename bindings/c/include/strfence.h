@@ -52,10 +52,14 @@ extern "C" {
  *   must not overlap the `suffix` of the same constructor nor any `chunk` or
  *   `input` passed to the handle: such an overlap returns
  *   STRFENCE_STATUS_INVALID_ARGUMENT, and a handle already initialized stays
- *   unchanged and usable.
+ *   unchanged and usable. A Markdown chunker borrows its `input` only for
+ *   reading: the caller may read it too, but not modify it before the last
+ *   `strfence_markdown_chunker_next` call, and a `dst` that overlaps it is
+ *   refused in the same way.
  * - Short destination: only `strfence_stream_clamper_copy` with
- *   `dst_len < retained_len` and the stream chunker constructors with a buffer
- *   under 4 bytes return STRFENCE_STATUS_BUFFER_TOO_SMALL. `*_write_into`,
+ *   `dst_len < retained_len`, `strfence_markdown_chunker_next` with
+ *   `dst_len < rendered_len`, and the stream chunker constructors with a buffer
+ *   under 4 bytes return STRFENCE_STATUS_BUFFER_TOO_SMALL. `*_write_into*`,
  *   `strfence_cstr_write_*`, and the in-place writers never do: a `dst` too
  *   short for the whole encoded output, even `dst_len == 0`, is not an error
  *   but truncation -- STRFENCE_STATUS_OK with `was_truncated = true`, after
@@ -72,9 +76,9 @@ extern "C" {
  *   `strfence_clamp_chars_trusted`, `strfence_clamp_chars_for_suffix_trusted`,
  *   `strfence_cstr_clamp_until_nul_trusted`) never validate, never return
  *   STRFENCE_STATUS_INVALID_UTF8, and take no `out_error`.
- *   `strfence_chunk_utf8_init` is the other exception: it checks its limit first,
- *   so `max_bytes == 0` returns STRFENCE_STATUS_ZERO_LIMIT without validating
- *   `input`.
+ *   `strfence_chunk_utf8_init` and `strfence_markdown_chunker_init` are the other
+ *   exceptions: they check their limit first, so `max_bytes == 0` returns
+ *   STRFENCE_STATUS_ZERO_LIMIT without validating `input`.
  * - Threading contract: the library does no locking. The caller must serialise
  *   all calls on one handle, including those taking a `const` pointer. A handle
  *   may move between threads, and different handles may be used concurrently.
@@ -87,7 +91,8 @@ extern "C" {
  *   and the `STRFENCE_*_STORAGE(name)` macros below, performing no heap
  *   allocation when the caller also supplies the working buffer. In-place
  *   streaming handles are released with the matching `*_deinit` function (never
- *   `*_free`); a writer needs no release after its `*_writer_finish`.
+ *   `*_free`); a writer needs no release after its `*_writer_finish`. A Markdown
+ *   chunker exists only in place, never allocates, and needs no release.
  *   Caller-supplied buffers must outlive the handle (see Borrowed buffers). The
  *   `STRFENCE_*_SIZE` / `STRFENCE_*_ALIGN` constants are upper bounds on the real
  *   size and alignment on every supported target, so storage declared with them
@@ -106,6 +111,8 @@ extern "C" {
 #define STRFENCE_STREAM_CHUNKER_ALIGN_LITERAL 8
 #define STRFENCE_WRITER_SIZE_LITERAL 96
 #define STRFENCE_WRITER_ALIGN_LITERAL 8
+#define STRFENCE_MARKDOWN_CHUNKER_SIZE_LITERAL 1280
+#define STRFENCE_MARKDOWN_CHUNKER_ALIGN_LITERAL 8
 
 #define STRFENCE_UTF8_VALIDATOR_SIZE ((size_t)STRFENCE_UTF8_VALIDATOR_SIZE_LITERAL)
 #define STRFENCE_UTF8_VALIDATOR_ALIGN ((size_t)STRFENCE_UTF8_VALIDATOR_ALIGN_LITERAL)
@@ -115,6 +122,8 @@ extern "C" {
 #define STRFENCE_STREAM_CHUNKER_ALIGN ((size_t)STRFENCE_STREAM_CHUNKER_ALIGN_LITERAL)
 #define STRFENCE_WRITER_SIZE ((size_t)STRFENCE_WRITER_SIZE_LITERAL)
 #define STRFENCE_WRITER_ALIGN ((size_t)STRFENCE_WRITER_ALIGN_LITERAL)
+#define STRFENCE_MARKDOWN_CHUNKER_SIZE ((size_t)STRFENCE_MARKDOWN_CHUNKER_SIZE_LITERAL)
+#define STRFENCE_MARKDOWN_CHUNKER_ALIGN ((size_t)STRFENCE_MARKDOWN_CHUNKER_ALIGN_LITERAL)
 
 /** Declares aligned, uninitialized in-place storage for an opaque handle or writer. */
 #define STRFENCE_ALIGNED_STORAGE(name, size, alignment) \
@@ -133,6 +142,8 @@ extern "C" {
     STRFENCE_ALIGNED_STORAGE(name, STRFENCE_STREAM_CHUNKER_SIZE_LITERAL, STRFENCE_STREAM_CHUNKER_ALIGN_LITERAL)
 #define STRFENCE_WRITER_STORAGE(name) \
     STRFENCE_ALIGNED_STORAGE(name, STRFENCE_WRITER_SIZE_LITERAL, STRFENCE_WRITER_ALIGN_LITERAL)
+#define STRFENCE_MARKDOWN_CHUNKER_STORAGE(name) \
+    STRFENCE_ALIGNED_STORAGE(name, STRFENCE_MARKDOWN_CHUNKER_SIZE_LITERAL, STRFENCE_MARKDOWN_CHUNKER_ALIGN_LITERAL)
 
 /** Status codes returned by every fallible entrypoint. */
 typedef enum StrfenceStatus {
@@ -153,9 +164,10 @@ typedef enum StrfenceStatus {
     /**
      * A supplied buffer was smaller than required. Returned by the chunker constructors
      * (`strfence_stream_chunker_new`, `_init`, `_init_alloc`) when the chunk buffer is below
-     * the 4-byte scalar width (its size is in `StrfenceStreamChunkError.provided_bytes`) and by
-     * `strfence_stream_clamper_copy` when `dst_len < retained_len` (no payload is written).
-     * Never returned by `*_write_into`, `*_writer_*`, or `strfence_cstr_write_*`: an
+     * the 4-byte scalar width (its size is in `StrfenceStreamChunkError.provided_bytes`), by
+     * `strfence_stream_clamper_copy` when `dst_len < retained_len`, and by
+     * `strfence_markdown_chunker_next` when `dst_len < rendered_len` (no payload is written).
+     * Never returned by `*_write_into*`, `*_writer_*`, or `strfence_cstr_write_*`: an
      * undersized `dst` returns STRFENCE_STATUS_OK with `was_truncated = true`.
      */
     STRFENCE_STATUS_BUFFER_TOO_SMALL = 7,
@@ -165,7 +177,10 @@ typedef enum StrfenceStatus {
      * by its `*_writer_finish`. */
     STRFENCE_STATUS_STREAM_FINISHED = 9,
     /** Unexpected internal failure caught before crossing FFI boundary. */
-    STRFENCE_STATUS_INTERNAL_ERROR = 10
+    STRFENCE_STATUS_INTERNAL_ERROR = 10,
+    /** A scalar, or a fenced code block that may have to be split, needs a larger Markdown chunk
+     * limit (`StrfenceChunkError.required`). */
+    STRFENCE_STATUS_LIMIT_TOO_SMALL = 11
 } StrfenceStatus;
 
 /** Strict UTF-8 validation failure details for finite byte slices. */
@@ -200,13 +215,16 @@ typedef struct StrfenceClampResult {
     bool was_truncated;
 } StrfenceClampResult;
 
-/** Upfront error details from `strfence_chunk_utf8_init`. */
+/** Upfront error details from `strfence_chunk_utf8_init` and `strfence_markdown_chunker_init`. */
 typedef struct StrfenceChunkError {
     /** Populated when status == STRFENCE_STATUS_INVALID_UTF8. */
     StrfenceUtf8Error utf8;
-    /** Byte offset of oversized scalar when status == STRFENCE_STATUS_CHARACTER_TOO_WIDE. */
+    /** Byte offset of oversized scalar when status == STRFENCE_STATUS_CHARACTER_TOO_WIDE; of that
+     * scalar, or of the line that opens the code block, when status ==
+     * STRFENCE_STATUS_LIMIT_TOO_SMALL. */
     size_t offset;
-    /** UTF-8 byte width needed by that scalar (2..=4). */
+    /** UTF-8 byte width needed by that scalar (2..=4), or the smallest limit that works for that
+     * code block. */
     size_t required;
     /** Requested chunk byte limit. */
     size_t limit;
@@ -269,6 +287,37 @@ typedef struct StrfenceStreamClampResult {
     /** True when a truncation suffix was appended after the retained prefix. */
     bool suffix_applied;
 } StrfenceStreamClampResult;
+
+/** Result of clamping Markdown to a preview that closes its fenced code block. */
+typedef struct StrfenceMarkdownClampResult {
+    /** Byte length of the body, the retained `input` prefix (`input[0..retained_len]`). */
+    size_t retained_len;
+    /** Byte length of the rendered preview: the body plus an added closing fence. */
+    size_t rendered_len;
+    /** Length of the whole `input` in bytes. */
+    size_t original_len;
+    /** Input bytes omitted from the body (`original_len - retained_len`). */
+    size_t dropped_bytes;
+    /** True when the budget removed any input bytes. */
+    bool was_truncated;
+    /** True when the rendered preview adds a closing fence after the body. */
+    bool closes_fence;
+} StrfenceMarkdownClampResult;
+
+/** A rendered Markdown chunk written by `strfence_markdown_chunker_next`. */
+typedef struct StrfenceMarkdownChunk {
+    /** Byte offset of the body within `input`. */
+    size_t offset;
+    /** Byte length of the body (`input[offset..offset + body_len]`). */
+    size_t body_len;
+    /** Byte length of the rendered chunk (`<= max_bytes`): the body plus the reopened fence, list
+     * marker, `>` prefixes, and closing fence added to it. Equal to `body_len` when nothing was. */
+    size_t rendered_len;
+    /** True when the rendered chunk reopens a code block before the body. */
+    bool reopens_fence;
+    /** True when the rendered chunk adds a closing fence after the body. */
+    bool closes_fence;
+} StrfenceMarkdownChunk;
 
 /** Result of clamping UTF-8 text to a UTF-16 code-unit budget. */
 typedef struct StrfenceUtf16ClampResult {
@@ -581,6 +630,9 @@ typedef struct StrfenceStreamClamper StrfenceStreamClamper;
 
 /** Opaque handle for lossless streaming UTF-8 chunking. */
 typedef struct StrfenceStreamChunker StrfenceStreamChunker;
+
+/** In-place lossless Markdown chunker (caller storage, borrowed `input`). */
+typedef struct StrfenceMarkdownChunker StrfenceMarkdownChunker;
 
 /**
  * Callback invoked for each nonempty valid UTF-8 chunk emitted by `StrfenceStreamChunker`.
@@ -1276,6 +1328,129 @@ StrfenceStatus strfence_preview_clamp_words_for_suffix(
     size_t suffix_bytes,
     StrfenceClampResult *out_result,
     StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/* -------------------------------------------------------------------------- */
+/* Markdown Previews & Chunks                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it to a Markdown
+ * prefix, the body, whose rendered form fits within `max_bytes`. The rendered form is the body
+ * plus, when `closes_fence` is true, a line that closes the fenced code block the body ends in.
+ * Input of at most `max_bytes` is kept whole and unchanged, even if it leaves a fence open.
+ * Longer input is cut at a block boundary, a line end, or whitespace where possible, and the
+ * body is empty when nothing useful fits. This function only plans the preview;
+ * `strfence_markdown_write_into` writes it. `input_len` and `max_bytes` are UTF-8 bytes.
+ */
+StrfenceStatus strfence_markdown_clamp(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceMarkdownClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Validates the whole of `input` (see the Validation contract) and clamps it like
+ * `strfence_markdown_clamp`, reserving `suffix_bytes` of `max_bytes` only when truncation occurs
+ * (`was_truncated`), so the rendered form then fits within `max_bytes - suffix_bytes`
+ * (saturating). The suffix must start with a line break when `closes_fence` is true: text on the
+ * same line as the closing fence stops it from closing the block. `input_len`, `max_bytes`, and
+ * `suffix_bytes` are UTF-8 bytes.
+ */
+StrfenceStatus strfence_markdown_clamp_for_suffix(
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    size_t suffix_bytes,
+    StrfenceMarkdownClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Validates the whole of `input` (see the Validation contract) and writes the rendered preview
+ * that `strfence_markdown_clamp` plans for a budget of `dst_len` to `dst[0..rendered_len]`. A
+ * `dst` too short for the whole `input`, even `dst_len == 0`, is not an error (see the Short
+ * destination contract): the function returns STRFENCE_STATUS_OK with `was_truncated = true`.
+ * The only error statuses are STRFENCE_STATUS_NULL_POINTER,
+ * STRFENCE_STATUS_LENGTH_OVERFLOW, STRFENCE_STATUS_INVALID_ARGUMENT (overlapping `dst` and
+ * `input`, or a misaligned out-pointer), and STRFENCE_STATUS_INVALID_UTF8. `dst_len` and
+ * `input_len` are bytes.
+ */
+StrfenceStatus strfence_markdown_write_into(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    StrfenceMarkdownClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/**
+ * Writes a preview like `strfence_markdown_write_into`, leaving `suffix_bytes` of `dst` free
+ * after it when `input` does not fit whole (see `strfence_markdown_clamp_for_suffix`). The
+ * caller appends the suffix: when `was_truncated` is true, copy it to `dst + rendered_len`. It
+ * must start with a line break when `closes_fence` is true. A `suffix_bytes` above `dst_len`
+ * leaves an empty preview and no room for the suffix, which must then be omitted. `dst_len`,
+ * `input_len`, and `suffix_bytes` are UTF-8 bytes.
+ */
+StrfenceStatus strfence_markdown_write_into_for_suffix(
+    uint8_t *dst,
+    size_t dst_len,
+    const uint8_t *input,
+    size_t input_len,
+    size_t suffix_bytes,
+    StrfenceMarkdownClampResult *out_result,
+    StrfenceUtf8Error *out_error /* optional, may be NULL */
+);
+
+/** Byte size of a Markdown chunker on this target (<= STRFENCE_MARKDOWN_CHUNKER_SIZE). */
+size_t strfence_markdown_chunker_sizeof(void);
+
+/** Required alignment of a Markdown chunker (<= STRFENCE_MARKDOWN_CHUNKER_ALIGN). */
+size_t strfence_markdown_chunker_alignof(void);
+
+/**
+ * Validates `input` upfront and initializes a Markdown chunker directly in caller-provided
+ * storage (`STRFENCE_MARKDOWN_CHUNKER_STORAGE`). Every chunk fits within `max_bytes` when
+ * rendered, and the bodies of all chunks joined are exactly `input`. A fenced code block that has
+ * to be split is closed at the end of its chunk and reopened at the start of the next. Input of
+ * at most `max_bytes` is one unchanged chunk, and empty input has no chunks.
+ *
+ * Fails upfront with STRFENCE_STATUS_ZERO_LIMIT, STRFENCE_STATUS_INVALID_UTF8, or
+ * STRFENCE_STATUS_LIMIT_TOO_SMALL, and `storage` then holds no chunker. `max_bytes == 0` is
+ * reported first, whether or not `input` is valid UTF-8.
+ *
+ * `input` is borrowed: it must remain valid and unmodified until the last
+ * `strfence_markdown_chunker_next` call (see the Borrowed buffers contract). The chunker needs no
+ * release. `input_len` and `max_bytes` are UTF-8 bytes.
+ */
+StrfenceStatus strfence_markdown_chunker_init(
+    StrfenceMarkdownChunker *storage,
+    const uint8_t *input,
+    size_t input_len,
+    size_t max_bytes,
+    StrfenceChunkError *out_error /* optional, may be NULL */
+);
+
+/**
+ * Writes the next rendered chunk to `dst[0..rendered_len]`.
+ * Sets `*out_has_chunk = true` and populates `out_chunk` while chunks remain;
+ * sets `*out_has_chunk = false` when exhausted, with an empty `out_chunk` at the end of `input`.
+ *
+ * A `dst` shorter than the chunk returns STRFENCE_STATUS_BUFFER_TOO_SMALL: both outputs describe
+ * the chunk, but nothing is written to `dst` and the chunker does not advance, so a retry with
+ * `rendered_len` bytes writes the same chunk. `dst_len >= max_bytes` is always enough. A `dst`
+ * that overlaps the borrowed `input` returns STRFENCE_STATUS_INVALID_ARGUMENT and does not
+ * advance either. `dst_len` is the byte length of `dst`.
+ */
+StrfenceStatus strfence_markdown_chunker_next(
+    StrfenceMarkdownChunker *chunker,
+    uint8_t *dst,
+    size_t dst_len,
+    StrfenceMarkdownChunk *out_chunk,
+    bool *out_has_chunk
 );
 
 /* -------------------------------------------------------------------------- */
