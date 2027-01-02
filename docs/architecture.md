@@ -99,8 +99,9 @@ whole-input validation.
   `MarkdownPiece` or `MarkdownChunk` borrows its `body()` from the input. Its
   `Display` and `write_into` output adds what the cut needs: a closing fence, and
   for a chunk the reopened fence with its info string and the list markers and
-  `>` in front of it. `rendered_len()` includes those bytes and never exceeds the
-  budget. Input that fits is returned unchanged, even with an open fence.
+  `>` in front of it. A chunk that starts inside a list item compares how its text
+  reads with and without the item, and repeats the marker only if they differ.
+  `rendered_len()` includes those bytes and never exceeds the budget. Input that fits is returned unchanged, even with an open fence.
   Chunking checks the whole input when it is called, so every error comes before
   the first chunk. `clamp_str_markdown` reads only the bytes near the budget, and
   chunking takes time proportional to the input.

@@ -13,9 +13,11 @@
 - **Chunks that render on their own:** `chunk_str_markdown` and
   `chunk_utf8_markdown` split a document into messages of at most `max_bytes`. A
   code block that has to be split is closed in one chunk and reopened in the
-  next, with its info string and inside the same list item or quote. The bodies
-  of all chunks joined are the input. Every error comes before the first chunk,
-  and `MarkdownChunkError::LimitTooSmall` names the smallest limit that works.
+  next, with its info string and inside the same list item or quote. A chunk that
+  starts inside a list item repeats the list marker when its text would otherwise
+  read as something else, such as code. The bodies of all chunks joined are the
+  input. Every error comes before the first chunk, and
+  `MarkdownChunkError::LimitTooSmall` names the smallest limit that works.
 - **`bindings/c/`:** `strfence_markdown_clamp` and
   `strfence_markdown_clamp_for_suffix` plan a preview, and
   `strfence_markdown_write_into` and `strfence_markdown_write_into_for_suffix`
