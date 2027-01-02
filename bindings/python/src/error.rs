@@ -1,7 +1,9 @@
 //! Structured, payload-free Python exceptions for `strfence`.
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyUnicodeEncodeError, PyValueError};
+use pyo3::exceptions::{
+    PyMemoryError, PyOverflowError, PyUnicodeDecodeError, PyUnicodeEncodeError, PyValueError,
+};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
@@ -231,6 +233,28 @@ pub fn sanitize_unicode_encode_error(py: Python<'_>, err: PyErr) -> PyErr {
         safe_end,
         "surrogates not allowed",
     ))
+}
+
+/// Replaces a `UnicodeDecodeError` holding the input with one that keeps only its offsets and
+/// reason. An error handler's own exception type passes through unchanged.
+pub fn sanitize_unicode_decode_error(py: Python<'_>, err: PyErr) -> PyErr {
+    let exc = err.value(py);
+    if !exc.is_exact_instance_of::<PyUnicodeDecodeError>() {
+        return err;
+    }
+    let fields = || -> PyResult<(isize, isize, String)> {
+        Ok((
+            exc.getattr("start")?.extract()?,
+            exc.getattr("end")?.extract()?,
+            exc.getattr("reason")?.extract()?,
+        ))
+    };
+    match fields() {
+        Ok((start, end, reason)) => {
+            PyErr::new::<PyUnicodeDecodeError, _>(("utf-8", b"", start, end, reason))
+        }
+        Err(err) => err,
+    }
 }
 
 /// Registers all strfence exception types on the Python module.

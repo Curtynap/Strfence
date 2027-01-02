@@ -185,8 +185,9 @@ fn chunk(
     }
 }
 
-/// Returns the largest byte offset `<= min(index, len(data))` that lies on a Unicode scalar
-/// boundary. Byte buffers are validated as strict UTF-8 in full before the boundary is computed.
+/// Returns the largest byte offset `<= index` on a Unicode scalar boundary of `data`, at most the
+/// UTF-8 length of `data`. Byte buffers are validated as strict UTF-8 in full before the boundary
+/// is computed.
 #[pyfunction]
 fn floor_char_boundary(py: Python<'_>, data: &Bound<'_, PyAny>, index: usize) -> PyResult<usize> {
     run_inspect(

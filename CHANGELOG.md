@@ -155,6 +155,20 @@ Registry publishing remains disabled.
   `StreamClamper.push` reserves memory before it counts the chunk, so the caller
   can push the same chunk again. The extension installs its panic hook when it is
   imported; installing it later could leave a forked child process stuck.
+- **`bindings/python/` the type stubs work in a type checker:** each submodule has
+  its own stub file, so `import strfence.json` is accepted. `ChunkWriter` can be
+  used as a type, `BoundedCStrResult.bytes_with_nul()` returns `bytes`, and an
+  `mmap` is accepted as input. mypy rejected the README's example before. The
+  parity test now compares constructors too.
+- **`bindings/python/` a decoding error no longer carries the input:** when an
+  `errors=` handler of `strfence.io.read_utf8_stream` rejects the input, the
+  `UnicodeDecodeError` keeps its offsets and its reason, and its `object` is empty.
+- **`bindings/python/` a `str` or `bytes` subclass is read as the text it holds:**
+  the text is copied and the object is not kept. `.text` is always a plain `str`,
+  and an object that owns its own result can be garbage collected.
+- **`bindings/python/` functions name the module they live in:**
+  `strfence.json.clamp_json` used to name the module `json`, so `pickle` and
+  `inspect` looked for it in the standard library.
 - **`bindings/python/` objects behave as Python expects:** `ChunkWriter` and
   `StreamChunker` take part in garbage collection. `EncodedWriteResult`,
   `BoundedWriteResult`, and `BoundedCStrResult` compare and hash their output

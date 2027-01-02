@@ -445,7 +445,7 @@ where
         // SAFETY: `keep` is still alive and its UTF-8 buffer is immutable.
         let s = unsafe { view.as_str() };
         let retained =
-            RetainedText::from_py_str_slice(keep, s, end).map_err(|err| err.into_py(py))?;
+            RetainedText::from_py_str_slice(py, keep, s, end).map_err(|err| err.into_py(py))?;
         return Ok(build(retained, end, original_len, meta));
     }
 
@@ -459,7 +459,8 @@ where
             on_bytes(bytes)
         });
         let (end, original_len, meta) = result.map_err(|err| utf8_error_to_py(py, err))?;
-        let retained = RetainedText::from_py_bytes_slice(py, keep, end);
+        let retained =
+            RetainedText::from_py_bytes_slice(py, keep, end).map_err(|err| err.into_py(py))?;
         return Ok(build(retained, end, original_len, meta));
     }
 

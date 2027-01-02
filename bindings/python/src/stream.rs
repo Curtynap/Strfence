@@ -101,6 +101,10 @@ impl ChunkCore {
                 strfence::chunk_str(slice, max_bytes).map(|_| ())
             });
             validate.map_err(|err| chunk_error_to_py(py, err))?;
+            if !py_str.is_exact_instance_of::<PyString>() {
+                // SAFETY: `keep` is still alive and its UTF-8 buffer is immutable.
+                return Self::from_copy(py, unsafe { view.as_str() }, max_bytes);
+            }
             return Ok(Self {
                 backing: ChunkBacking::PyStr {
                     keep,
@@ -122,6 +126,11 @@ impl ChunkCore {
                 strfence::chunk_utf8(bytes, max_bytes).map(|_| ())
             });
             validate.map_err(|err| chunk_error_to_py(py, err))?;
+            if !py_bytes.is_exact_instance_of::<PyBytes>() {
+                // SAFETY: `chunk_utf8` validated all of `raw`, which never changes.
+                let text = unsafe { core::str::from_utf8_unchecked(raw) };
+                return Self::from_copy(py, text, max_bytes);
+            }
             return Ok(Self {
                 backing: ChunkBacking::PyBytes {
                     keep,
@@ -147,6 +156,19 @@ impl ChunkCore {
                 text: text.into_boxed_str(),
                 offset: 0,
                 limit: max_bytes,
+            },
+        })
+    }
+
+    /// Copies the text of a `str` or `bytes` subclass instance. That object can refer back to the
+    /// iterator, and the garbage collector could not see the cycle if the iterator kept it.
+    fn from_copy(py: Python<'_>, text: &str, limit: usize) -> PyResult<Self> {
+        let text = copy_str(text).map_err(|err| err.into_py(py))?;
+        Ok(Self {
+            backing: ChunkBacking::Owned {
+                text: text.into_boxed_str(),
+                offset: 0,
+                limit,
             },
         })
     }
