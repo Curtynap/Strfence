@@ -62,6 +62,83 @@
 use core::fmt;
 use core::str::Utf8Error;
 
+use crate::encode::{self, BLOCK, Format, Table};
+
+/// The contents of a quoted field.
+pub(crate) struct Quoted;
+
+impl Format for Quoted {
+    const TABLE: Table = Table::PLAIN.escape(b'"', b"\"\"");
+
+    #[inline]
+    fn extra(byte: u8) -> u8 {
+        u8::from(byte == b'"')
+    }
+
+    #[inline]
+    fn write_escape(writer: &mut impl fmt::Write, _: u8) -> fmt::Result {
+        writer.write_str("\"\"")
+    }
+}
+
+/// Set in the output length of a byte that needs quotes around the field. The output of a block is
+/// shorter than this.
+const TRIGGER: usize = 1 << 7;
+
+/// The output length of each byte inside the quotes, with [`TRIGGER`] if it needs them.
+const LENS: &[u8; 256] = &{
+    let mut lens = *Quoted::LENS;
+    lens[b',' as usize] |= 1 << 7;
+    lens[b'"' as usize] |= 1 << 7;
+    lens[b'\r' as usize] |= 1 << 7;
+    lens[b'\n' as usize] |= 1 << 7;
+    lens
+};
+
+/// Returns 1 if `byte` needs quotes around the field, and 0 otherwise.
+#[inline]
+fn is_trigger(byte: u8) -> u8 {
+    u8::from(byte == b',')
+        | u8::from(byte == b'"')
+        | u8::from(byte == b'\r')
+        | u8::from(byte == b'\n')
+}
+
+/// Returns the sum of [`LENS`] over `block`, but [`TRIGGER`] only once.
+#[inline]
+fn block_len(block: &[u8; BLOCK]) -> usize {
+    // One loop for both. Compilers do much worse with two.
+    let (mut extra, mut triggers) = (0_u8, 0_u8);
+    for &byte in block {
+        extra += Quoted::extra(byte);
+        triggers |= is_trigger(byte);
+    }
+    BLOCK + usize::from(extra) + usize::from(triggers) * TRIGGER
+}
+
+/// Shortens a field as [`encode::back_off`] does. `step` is where the step with the first byte that
+/// needs quotes around the field starts, if there is one. Returns whether the rest needs them too.
+fn back_off(
+    input: &str,
+    end: usize,
+    len: usize,
+    limit: usize,
+    step: Option<usize>,
+) -> (&str, usize, bool) {
+    let (kept, len) = encode::back_off::<Quoted>(input, end, len, limit);
+    let Some(step) = step else {
+        return (kept, len, false);
+    };
+    let bytes = input.as_bytes()[step..end].iter();
+    let plain = step + bytes.take_while(|&&byte| is_trigger(byte) == 0).count();
+    if kept.len() > plain {
+        return (kept, len, true);
+    }
+    // No byte that needs the quotes fits. What is before the first one goes without them.
+    let (kept, len) = encode::back_off::<Quoted>(input, plain, plain, limit);
+    (kept, len, false)
+}
+
 /// The result of clamping a UTF-8 string against an RFC 4180 CSV field byte cap.
 ///
 /// The result borrows the input and cannot outlive the slice it references.
@@ -211,24 +288,6 @@ impl CsvWriteResult {
     }
 }
 
-#[inline]
-const fn is_csv_quote_trigger(byte: u8) -> bool {
-    matches!(byte, b',' | b'"' | b'\r' | b'\n')
-}
-
-#[inline]
-const fn utf8_scalar_len(lead: u8) -> usize {
-    if lead < 0x80 {
-        1
-    } else if lead < 0xE0 {
-        2
-    } else if lead < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
 /// Returns whether `input` requires surrounding RFC 4180 double quotes
 /// (`"..."`).
 ///
@@ -249,7 +308,15 @@ const fn utf8_scalar_len(lead: u8) -> usize {
 /// ```
 #[must_use]
 pub fn needs_csv_quoting(input: &str) -> bool {
-    input.as_bytes().iter().any(|&b| is_csv_quote_trigger(b))
+    // The lengths do not matter here.
+    let block_trigger = |block: &[u8; BLOCK]| {
+        let found = block
+            .iter()
+            .fold(0, |found, &byte| found | is_trigger(byte));
+        usize::from(found) * TRIGGER
+    };
+    let plain = encode::scan(input.as_bytes(), LENS, block_trigger, |len| len < TRIGGER);
+    plain < input.len()
 }
 
 /// Returns the exact UTF-8 byte length of `input` encoded as an RFC 4180 CSV
@@ -272,24 +339,13 @@ pub fn needs_csv_quoting(input: &str) -> bool {
 /// ```
 #[must_use]
 pub fn csv_field_len(input: &str) -> usize {
-    let bytes = input.as_bytes();
-    let mut needs_quote = false;
-    let mut extra_quotes = 0_usize;
-
-    for &b in bytes {
-        if b == b'"' {
-            needs_quote = true;
-            extra_quotes += 1;
-        } else if b == b',' || b == b'\r' || b == b'\n' {
-            needs_quote = true;
-        }
-    }
-
-    if needs_quote {
-        bytes.len().saturating_add(extra_quotes).saturating_add(2)
-    } else {
-        bytes.len()
-    }
+    let (mut total, mut around) = (0_usize, 0);
+    encode::scan(input.as_bytes(), LENS, block_len, |len| {
+        total = total.saturating_add(len % TRIGGER);
+        around = if len < TRIGGER { around } else { 2 };
+        true
+    });
+    total.saturating_add(around)
 }
 
 /// Returns the longest UTF-8 prefix of `input` whose RFC 4180 CSV field
@@ -393,77 +449,34 @@ pub fn clamp_str_csv_field_for_suffix(
     max_encoded_bytes: usize,
     suffix_bytes: usize,
 ) -> CsvClampResult<'_> {
-    let bytes = input.as_bytes();
-    let suffix_budget = max_encoded_bytes.saturating_sub(suffix_bytes);
-    let mut i = 0_usize;
-    let mut inner_len = 0_usize;
-    let mut enc_len = 0_usize;
-    let mut needs_quote = false;
-    let mut suffix_raw_end = 0_usize;
-    let mut suffix_enc_len = 0_usize;
-    let mut suffix_needs_quote = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        let (raw_cost, inner_cost, triggers_quote) = if b < 0x80 {
-            match b {
-                b'"' => (1, 2, true),
-                b',' | b'\r' | b'\n' => (1, 1, true),
-                _ => (1, 1, false),
+    let (part, max) = encode::window(input, max_encoded_bytes, suffix_bytes);
+    // The first byte that needs the quotes around the field pays for them. Every byte before it
+    // takes one, so its step starts at `max - room`.
+    let (mut room, mut around, mut step) = (max, 2, None);
+    let end = encode::scan(part.as_bytes(), LENS, block_len, |len| {
+        let due = if len < TRIGGER { 0 } else { around };
+        let len = len % TRIGGER + due;
+        let fits = len <= room;
+        if fits {
+            if due > 0 {
+                step = Some(max - room);
             }
-        } else {
-            let len = utf8_scalar_len(b);
-            (len, len, false)
-        };
-
-        let next_needs_quote = needs_quote || triggers_quote;
-        let Some(next_inner) = inner_len.checked_add(inner_cost) else {
-            return CsvClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                encoded_len: suffix_enc_len,
-                needs_quoting: suffix_needs_quote,
-                original_len: bytes.len(),
-            };
-        };
-        let next_enc = if next_needs_quote {
-            let Some(v) = next_inner.checked_add(2) else {
-                return CsvClampResult {
-                    raw_prefix: &input[..suffix_raw_end],
-                    encoded_len: suffix_enc_len,
-                    needs_quoting: suffix_needs_quote,
-                    original_len: bytes.len(),
-                };
-            };
-            v
-        } else {
-            next_inner
-        };
-
-        if next_enc > max_encoded_bytes {
-            return CsvClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                encoded_len: suffix_enc_len,
-                needs_quoting: suffix_needs_quote,
-                original_len: bytes.len(),
-            };
+            room -= len;
+            around -= due;
         }
-
-        i += raw_cost;
-        inner_len = next_inner;
-        enc_len = next_enc;
-        needs_quote = next_needs_quote;
-        if enc_len <= suffix_budget {
-            suffix_raw_end = i;
-            suffix_enc_len = enc_len;
-            suffix_needs_quote = needs_quote;
-        }
-    }
-
+        fits
+    });
+    let (raw_prefix, encoded_len, needs_quoting) = if end == input.len() {
+        (input, max - room, step.is_some())
+    } else {
+        let limit = max_encoded_bytes.saturating_sub(suffix_bytes);
+        back_off(input, end, max - room, limit, step)
+    };
     CsvClampResult {
-        raw_prefix: input,
-        encoded_len: enc_len,
-        needs_quoting: needs_quote,
-        original_len: bytes.len(),
+        raw_prefix,
+        encoded_len,
+        needs_quoting,
+        original_len: input.len(),
     }
 }
 
@@ -586,32 +599,15 @@ pub fn clamp_utf8_csv_field_for_suffix(
 /// assert_eq!(quoted, "\"say \"\"hi\"\", world\"");
 /// ```
 pub fn write_csv_field<W: fmt::Write>(writer: &mut W, input: &str) -> fmt::Result {
-    let bytes = input.as_bytes();
-    let Some(first_trigger) = bytes.iter().position(|&b| is_csv_quote_trigger(b)) else {
-        if !input.is_empty() {
-            writer.write_str(input)?;
-        }
-        return Ok(());
-    };
-
+    if !needs_csv_quoting(input) {
+        return if input.is_empty() {
+            Ok(())
+        } else {
+            writer.write_str(input)
+        };
+    }
     writer.write_str("\"")?;
-    let mut plain_start = 0_usize;
-
-    for (offset, &b) in bytes[first_trigger..].iter().enumerate() {
-        if b != b'"' {
-            continue;
-        }
-        let i = first_trigger + offset;
-        if i > plain_start {
-            writer.write_str(&input[plain_start..i])?;
-        }
-        writer.write_str("\"\"")?;
-        plain_start = i + 1;
-    }
-
-    if plain_start < bytes.len() {
-        writer.write_str(&input[plain_start..])?;
-    }
+    encode::write::<Quoted>(writer, input)?;
     writer.write_str("\"")
 }
 
@@ -639,51 +635,19 @@ pub fn write_csv_field<W: fmt::Write>(writer: &mut W, input: &str) -> fmt::Resul
 #[must_use]
 pub fn write_csv_field_into(dst: &mut [u8], input: &str) -> CsvWriteResult {
     let plan = clamp_str_csv_field(input, dst.len());
-    let src = plan.text().as_bytes();
-    let quoted = plan.needs_quoting();
-
-    if !quoted {
-        dst[..src.len()].copy_from_slice(src);
-        return CsvWriteResult {
-            written_bytes: src.len(),
-            raw_prefix_len: src.len(),
-            original_len: input.len(),
-            quoted: false,
-        };
+    let out = &mut dst[..plan.encoded_len];
+    if plan.needs_quoting {
+        let last = out.len() - 1;
+        out[0] = b'"';
+        encode::fill::<Quoted>(&mut out[1..last], plan.raw_prefix);
+        out[last] = b'"';
+    } else {
+        out.copy_from_slice(plan.raw_prefix.as_bytes());
     }
-
-    let mut out_pos = 0_usize;
-    dst[out_pos] = b'"';
-    out_pos += 1;
-
-    let mut plain_start = 0_usize;
-    for (i, &b) in src.iter().enumerate() {
-        if b != b'"' {
-            continue;
-        }
-        if i > plain_start {
-            let run = &src[plain_start..i];
-            dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-            out_pos += run.len();
-        }
-        dst[out_pos..out_pos + 2].copy_from_slice(b"\"\"");
-        out_pos += 2;
-        plain_start = i + 1;
-    }
-
-    if plain_start < src.len() {
-        let run = &src[plain_start..];
-        dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-        out_pos += run.len();
-    }
-
-    dst[out_pos] = b'"';
-    out_pos += 1;
-
     CsvWriteResult {
-        written_bytes: out_pos,
-        raw_prefix_len: src.len(),
+        written_bytes: plan.encoded_len,
+        raw_prefix_len: plan.raw_prefix.len(),
         original_len: input.len(),
-        quoted: true,
+        quoted: plan.needs_quoting,
     }
 }

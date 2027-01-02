@@ -20,7 +20,7 @@ concerns.
 
 ## Where contributors can help
 
-The entire Rust core is under 13,000 lines across fourteen focused `no_std`
+The entire Rust core is under 13,000 lines across fifteen focused `no_std`
 modules, so you can read it quickly and own a self-contained track:
 
 - **Additional encoding and wire-format budgets:** POSIX shell, YAML, or SQL
@@ -56,6 +56,7 @@ are responsible for every line you submit. Read
 | `src/utf16.rs` | Zero-allocation UTF-16 code-unit counting (`utf16_len`) and clamping (`clamp_str_utf16`, `clamp_utf8_utf16`, `*_for_suffix`) |
 | `src/writer.rs` | Infallible zero-allocation bounded `core::fmt::Write` (`BoundedWriter`, `BoundedWriteResult`) with optional truncation suffix |
 | `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`), all with an optional truncation suffix |
+| `src/encode.rs` | Private engine that measures, clamps and writes the output of `json`, `url`, `xml`, `csv` and the encoded writers. A new format is a `Format` for it |
 | `src/json.rs` | Single-pass RFC 8259 JSON-escaped byte-budget clamping and zero-allocation writers |
 | `src/csv.rs` | Single-pass RFC 4180 CSV field quoting, byte-budget clamping, and zero-allocation writers |
 | `src/url.rs` | Single-pass RFC 3986 percent-encoded byte-budget clamping and zero-allocation encoders |

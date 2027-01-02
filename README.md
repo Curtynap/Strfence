@@ -495,7 +495,7 @@ strfence = { path = "../Strfence" }
 Strfence is an open source project in early development, and contributions are
 welcome. The API can still change between releases. Publishing to crates.io and
 PyPI is still to come (`docs/launch.md`). The core library is compact (under
-13,000 lines across fourteen `no_std` modules), thoroughly tested (including a deterministic
+13,000 lines across fifteen `no_std` modules), thoroughly tested (including a deterministic
 cross-module property and adversarial invariant suite in
 `tests/property_invariants.rs`), and already verified across Linux, macOS,
 Windows, Rust 1.85, latest stable Rust, bare-metal RISC-V, and WebAssembly

@@ -85,82 +85,26 @@
 
 use core::fmt;
 
-use crate::floor_char_boundary;
+use crate::encode::{self, Format, SHORT, Table};
+use crate::json::Json;
+use crate::url::Url;
+use crate::xml::Xml;
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-const REPLACEMENT_UTF8: [u8; 3] = [0xEF, 0xBF, 0xBD];
+/// The text of a C string, with U+FFFD in place of each `\0`.
+pub(crate) struct NulSanitized;
 
-#[inline]
-const fn is_plain_json_byte(byte: u8) -> bool {
-    byte >= 0x20 && byte != b'"' && byte != b'\\'
-}
+impl Format for NulSanitized {
+    const TABLE: Table = Table::PLAIN.escape(0, "\u{FFFD}".as_bytes());
 
-#[inline]
-const fn json_short_escape(byte: u8) -> Option<&'static [u8]> {
-    match byte {
-        b'"' => Some(b"\\\""),
-        b'\\' => Some(b"\\\\"),
-        0x08 => Some(b"\\b"),
-        b'\t' => Some(b"\\t"),
-        b'\n' => Some(b"\\n"),
-        0x0C => Some(b"\\f"),
-        b'\r' => Some(b"\\r"),
-        _ => None,
+    #[inline]
+    fn extra(byte: u8) -> u8 {
+        // One for zero only. Compilers do worse with a comparison here.
+        1_u8.saturating_sub(byte) * 2
     }
-}
 
-#[inline]
-const fn json_control_escape(byte: u8) -> [u8; 6] {
-    [
-        b'\\',
-        b'u',
-        b'0',
-        b'0',
-        HEX_LOWER[(byte >> 4) as usize],
-        HEX_LOWER[(byte & 0x0F) as usize],
-    ]
-}
-
-#[inline]
-const fn is_unreserved_url_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
-    )
-}
-
-#[inline]
-const fn percent_encode_byte(byte: u8) -> [u8; 3] {
-    [
-        b'%',
-        HEX_UPPER[(byte >> 4) as usize],
-        HEX_UPPER[(byte & 0x0F) as usize],
-    ]
-}
-
-#[inline]
-const fn xml_escape_entity(byte: u8) -> Option<&'static [u8]> {
-    match byte {
-        b'&' => Some(b"&amp;"),
-        b'<' => Some(b"&lt;"),
-        b'>' => Some(b"&gt;"),
-        b'"' => Some(b"&quot;"),
-        b'\'' => Some(b"&#39;"),
-        _ => None,
-    }
-}
-
-#[inline]
-const fn utf8_scalar_len(lead: u8) -> usize {
-    if lead < 0x80 {
-        1
-    } else if lead < 0xE0 {
-        2
-    } else if lead < 0xF0 {
-        3
-    } else {
-        4
+    #[inline]
+    fn write_escape(writer: &mut impl fmt::Write, _: u8) -> fmt::Result {
+        writer.write_str("\u{FFFD}")
     }
 }
 
@@ -182,9 +126,6 @@ struct Payload<'buf, 'suf, const TERMINATOR: usize> {
     mark_raw: usize,
 }
 
-// The copy helpers are inlined into each writer's escape loop so that the position stays in
-// registers there: one out-of-line call would reload it from memory for every escape.
-#[allow(clippy::inline_always)]
 impl<'buf, 'suf, const TERMINATOR: usize> Payload<'buf, 'suf, TERMINATOR> {
     const fn new(buf: &'buf mut [u8], suffix: &'suf str) -> Self {
         Self {
@@ -208,84 +149,59 @@ impl<'buf, 'suf, const TERMINATOR: usize> Payload<'buf, 'suf, TERMINATOR> {
         self.capacity().saturating_sub(self.suffix.len())
     }
 
-    /// Copies `run`, unescaped text whose scalars are the smallest units, and returns
-    /// whether all of it fit before [`Self::capacity`].
-    ///
-    /// A run that does not fit is the capacity overflow: the payload then ends at the
-    /// longest scalar boundary at or before [`Self::prefix_cap`], within `run` when it
-    /// starts there and otherwise at the mark, so nothing beyond the retained prefix is
-    /// written for it.
-    #[inline(always)]
-    fn push_run(&mut self, run: &str) -> bool {
-        let start = self.filled;
-        let prefix_cap = self.prefix_cap();
-        if run.len() > self.capacity() - start {
-            if start <= prefix_cap {
-                let take = floor_char_boundary(run, prefix_cap - start);
-                self.advance(take, take)
-                    .copy_from_slice(&run.as_bytes()[..take]);
-            } else {
-                self.restore_mark();
-            }
-            return false;
+    /// Adds the output of `s` in the format `F` and returns whether all of it fits before
+    /// [`Self::capacity`]. If not, that is the capacity overflow, and the payload ends at the last
+    /// character boundary at or before [`Self::prefix_cap`].
+    fn push<F: Format>(&mut self, s: &str) -> bool {
+        let room = self.capacity() - self.filled;
+        if s.len() < 8 && s.len() <= room {
+            // Formatting writes many short pieces, and most of them fit.
+            let mut buffer = [0; SHORT];
+            let len = encode::encode::<F, SHORT>(s.as_bytes(), &mut buffer);
+            let (text, len) = self.fit::<F>(s, s.len(), len);
+            self.advance(len, text.len())
+                .copy_from_slice(&buffer[..len]);
+            return text.len() == s.len();
         }
-        if start <= prefix_cap && start + run.len() > prefix_cap {
-            let take = floor_char_boundary(run, prefix_cap - start);
-            self.mark_filled = start + take;
-            self.mark_raw = self.retained_raw_bytes + take;
-        }
-        self.advance(run.len(), run.len())
-            .copy_from_slice(run.as_bytes());
-        true
+        let (end, len) = encode::take::<F>(s, room, self.suffix.len());
+        let (text, len) = self.fit::<F>(s, end, len);
+        encode::fill::<F>(self.advance(len, text.len()), text);
+        text.len() == s.len()
     }
 
-    /// Claims `len` payload bytes for the indivisible encoding of `raw_len` input bytes
-    /// (an escape, an entity, a percent-encoded scalar, or a U+FFFD replacement), which
-    /// the caller must fill. Returns `None` when it does not fit: that is the capacity
-    /// overflow, and the payload has backed off to the suffix reservation.
+    /// Does [`Self::push`] for a text in which the format `F` changes nothing.
     #[inline(always)]
-    fn claim_unit(&mut self, len: usize, raw_len: usize) -> Option<&mut [u8]> {
-        // A unit that ends by `prefix_cap` neither overflows nor moves the mark, so the
-        // escape loops make one test per unit, as they would without a suffix.
-        if self.filled + len > self.prefix_cap() && !self.pass_prefix_cap(len) {
-            return None;
-        }
-        Some(self.advance(len, raw_len))
+    #[allow(clippy::inline_always)]
+    fn push_plain<F: Format>(&mut self, s: &str) -> bool {
+        let end = s.len().min(self.capacity() - self.filled);
+        let (text, len) = self.fit::<F>(s, end, end);
+        self.advance(len, len).copy_from_slice(text.as_bytes());
+        text.len() == s.len()
     }
 
-    /// Handles a unit of `len` bytes that ends past [`Self::prefix_cap`]: records the mark
-    /// if it is the first to do so, and returns whether it fits before
-    /// [`Self::capacity`], restoring the mark if it does not. Inlined although cold: a call
-    /// here would make the escape loop reload the position from memory for every unit.
-    #[cold]
+    /// Returns the part of `s` that the payload can take, and the length of its output. That of the
+    /// first `end` bytes is `len`. If these are not all of `s`, then `s` does not fit.
     #[inline(always)]
-    fn pass_prefix_cap(&mut self, len: usize) -> bool {
-        let start = self.filled;
-        let prefix_cap = self.prefix_cap();
-        if len > self.capacity() - start {
-            if start > prefix_cap {
-                self.restore_mark();
+    #[allow(clippy::inline_always)]
+    fn fit<'s, F: Format>(&mut self, s: &'s str, end: usize, len: usize) -> (&'s str, usize) {
+        let whole = end == s.len();
+        if whole && self.filled + len <= self.prefix_cap() {
+            return (s, len);
+        }
+        let fits = whole && self.filled + len <= self.capacity();
+        if let Some(limit) = self.prefix_cap().checked_sub(self.filled) {
+            let (kept, kept_len) = encode::back_off::<F>(s, end, len, limit);
+            if !fits {
+                return (kept, kept_len);
             }
-            return false;
+            // `s` fits only as long as the suffix is not needed.
+            self.mark_filled = self.filled + kept_len;
+            self.mark_raw = self.retained_raw_bytes + kept.len();
+        } else if !fits {
+            self.restore_mark();
+            return ("", 0);
         }
-        if start <= prefix_cap {
-            self.mark_filled = start;
-            self.mark_raw = self.retained_raw_bytes;
-        }
-        true
-    }
-
-    /// Copies the indivisible encoding `unit` of `raw_len` input bytes and returns whether
-    /// it fit, as [`Self::claim_unit`] does.
-    #[inline(always)]
-    fn push_unit(&mut self, unit: &[u8], raw_len: usize) -> bool {
-        match self.claim_unit(unit.len(), raw_len) {
-            Some(slot) => {
-                slot.copy_from_slice(unit);
-                true
-            }
-            None => false,
-        }
+        (s, len)
     }
 
     /// Extends the payload by `len` bytes standing for `raw_len` input bytes and returns
@@ -610,34 +526,8 @@ impl fmt::Write for BoundedJsonWriter<'_, '_> {
             return Ok(());
         }
         self.original_len = self.original_len.saturating_add(s.len());
-        if self.truncated {
-            return Ok(());
-        }
-
-        let bytes = s.as_bytes();
-        let mut i = 0_usize;
-
-        while i < bytes.len() {
-            let plain_start = i;
-            while i < bytes.len() && is_plain_json_byte(bytes[i]) {
-                i += 1;
-            }
-            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
-                self.truncated = true;
-                return Ok(());
-            }
-            let Some(&b) = bytes.get(i) else {
-                break;
-            };
-            let fits = match json_short_escape(b) {
-                Some(escape) => self.payload.push_unit(escape, 1),
-                None => self.payload.push_unit(&json_control_escape(b), 1),
-            };
-            if !fits {
-                self.truncated = true;
-                return Ok(());
-            }
-            i += 1;
+        if !self.truncated {
+            self.truncated = !self.payload.push::<Json>(s);
         }
         Ok(())
     }
@@ -790,34 +680,8 @@ impl fmt::Write for BoundedUrlWriter<'_, '_> {
             return Ok(());
         }
         self.original_len = self.original_len.saturating_add(s.len());
-        if self.truncated {
-            return Ok(());
-        }
-
-        let bytes = s.as_bytes();
-        let mut i = 0_usize;
-
-        while i < bytes.len() {
-            let plain_start = i;
-            while i < bytes.len() && is_unreserved_url_byte(bytes[i]) {
-                i += 1;
-            }
-            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
-                self.truncated = true;
-                return Ok(());
-            }
-            let Some(&lead) = bytes.get(i) else {
-                break;
-            };
-            let raw_len = utf8_scalar_len(lead);
-            let Some(triplets) = self.payload.claim_unit(raw_len * 3, raw_len) else {
-                self.truncated = true;
-                return Ok(());
-            };
-            for (triplet, &byte) in triplets.chunks_exact_mut(3).zip(&bytes[i..]) {
-                triplet.copy_from_slice(&percent_encode_byte(byte));
-            }
-            i += raw_len;
+        if !self.truncated {
+            self.truncated = !self.payload.push::<Url>(s);
         }
         Ok(())
     }
@@ -968,30 +832,8 @@ impl fmt::Write for BoundedXmlWriter<'_, '_> {
             return Ok(());
         }
         self.original_len = self.original_len.saturating_add(s.len());
-        if self.truncated {
-            return Ok(());
-        }
-
-        let bytes = s.as_bytes();
-        let mut i = 0_usize;
-
-        while i < bytes.len() {
-            let plain_start = i;
-            while i < bytes.len() && xml_escape_entity(bytes[i]).is_none() {
-                i += 1;
-            }
-            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
-                self.truncated = true;
-                return Ok(());
-            }
-            let Some(entity) = bytes.get(i).copied().and_then(xml_escape_entity) else {
-                break;
-            };
-            if !self.payload.push_unit(entity, 1) {
-                self.truncated = true;
-                return Ok(());
-            }
-            i += 1;
+        if !self.truncated {
+            self.truncated = !self.payload.push::<Xml>(s);
         }
         Ok(())
     }
@@ -1420,46 +1262,19 @@ impl<'buf, 'suf> BoundedCStrWriter<'buf, 'suf> {
         if let Some(nul_pos) = bytes[..scan_end].iter().position(|&b| b == 0) {
             // `nul_pos <= remaining`, so the run always fits, and a `\0` stop keeps the
             // whole NUL-fenced prefix: no suffix is reserved.
-            self.payload.push_run(&s[..nul_pos]);
+            self.payload.push_plain::<NulSanitized>(&s[..nul_pos]);
             self.had_nul = true;
             self.truncated = true;
             return;
         }
-        if !self.payload.push_run(s) {
-            self.truncated = true;
-        }
-    }
-
-    /// Records a capacity overflow under the sanitizing policy. The back-off can drop the
-    /// only U+FFFD, so `had_nul` is read from what is retained: a replacement is the one
-    /// unit that fills more payload bytes than the input bytes it stands for.
-    fn truncate_nul_sanitized(&mut self) {
-        self.truncated = true;
-        self.had_nul = self.payload.filled > self.payload.retained_raw_bytes;
+        self.truncated = !self.payload.push_plain::<NulSanitized>(s);
     }
 
     fn write_str_nul_sanitized(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let mut i = 0_usize;
-
-        while i < bytes.len() {
-            let plain_start = i;
-            while i < bytes.len() && bytes[i] != 0 {
-                i += 1;
-            }
-            if i > plain_start && !self.payload.push_run(&s[plain_start..i]) {
-                self.truncate_nul_sanitized();
-                return;
-            }
-            if i < bytes.len() {
-                if !self.payload.push_unit(&REPLACEMENT_UTF8, 1) {
-                    self.truncate_nul_sanitized();
-                    return;
-                }
-                self.had_nul = true;
-                i += 1;
-            }
-        }
+        self.truncated = !self.payload.push::<NulSanitized>(s);
+        // A replacement is the one unit that fills more payload bytes than the input bytes it
+        // stands for. The back-off after an overflow can drop the only one.
+        self.had_nul = self.payload.filled > self.payload.retained_raw_bytes;
     }
 }
 

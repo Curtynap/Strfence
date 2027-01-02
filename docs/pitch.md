@@ -59,7 +59,7 @@ compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
 ## What is already built and proven
 
 Strfence is not a slide deck — the core is compact (under 13,000 lines of safe Rust
-across fourteen `no_std` modules, shipping UTF-8 truncation, line- and
+across fifteen `no_std` modules, shipping UTF-8 truncation, line- and
 word-boundary previews, Markdown previews and chunks, lossless chunking, live
 streaming with optional `std::io::Write` chunking, UTF-16 code-unit budgets,
 bounded and streaming encoded `core::fmt::Write`, JSON/CSV/URL/XML escaping and

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Faster escaping
+
+- **One engine for JSON, URL, XML and CSV:** the functions of `json`, `url`,
+  `xml` and `csv` and the writers of `stream_encode` go through text in blocks of
+  32 bytes instead of byte by byte. For 4 KB of text without escapes on an Apple
+  CPU, the clamps need 17 to 26 times fewer instructions than in V0.0.00402,
+  `write_*_into` 17 to 30 times, the writers for `core::fmt::Write` about 7
+  times, and the bounded writers for JSON, URL and XML 4 to 6 times. Results,
+  errors and the calls to a `core::fmt::Write` stay the same.
+- **What it costs:** a program that uses one of these formats carries a table of
+  2.3 KB for it. Cutting a text, or a piece given to a bounded writer, within its
+  first 40 bytes can take up to 85 instructions more than before if nearly all of
+  it turns into escapes.
+- **Spare buffer bytes:** a bounded writer with a suffix no longer writes the
+  part of a text that it has to take back for the suffix. So the bytes of the
+  buffer past the output can differ from before, which the documentation leaves
+  open.
+
 ## V0.0.00402 · 2027-01-02
 
 Sixth official GitHub release. It adds Markdown previews and chunks to the crate

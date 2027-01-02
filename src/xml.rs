@@ -47,6 +47,38 @@
 use core::fmt;
 use core::str::Utf8Error;
 
+use crate::encode::{self, Format, Table};
+
+/// XML/HTML text and attribute values.
+pub(crate) struct Xml;
+
+impl Format for Xml {
+    const TABLE: Table = Table::PLAIN
+        .escape(b'&', b"&amp;")
+        .escape(b'<', b"&lt;")
+        .escape(b'>', b"&gt;")
+        .escape(b'"', b"&quot;")
+        .escape(b'\'', b"&#39;");
+
+    #[inline]
+    fn extra(byte: u8) -> u8 {
+        u8::from(byte == b'"') * 5
+            + u8::from(byte == b'&' || byte == b'\'') * 4
+            + u8::from(byte == b'<' || byte == b'>') * 3
+    }
+
+    #[inline]
+    fn write_escape(writer: &mut impl fmt::Write, byte: u8) -> fmt::Result {
+        match byte {
+            b'&' => writer.write_str("&amp;"),
+            b'<' => writer.write_str("&lt;"),
+            b'>' => writer.write_str("&gt;"),
+            b'"' => writer.write_str("&quot;"),
+            _ => writer.write_str("&#39;"),
+        }
+    }
+}
+
 /// The result of clamping a UTF-8 string against an XML/HTML-escaped byte cap.
 ///
 /// The result borrows the input and cannot outlive the slice it references.
@@ -173,51 +205,6 @@ impl XmlWriteResult {
     }
 }
 
-#[inline]
-const fn ascii_xml_escaped_len(byte: u8) -> usize {
-    match byte {
-        b'"' => 6,
-        b'&' | b'\'' => 5,
-        b'<' | b'>' => 4,
-        _ => 1,
-    }
-}
-
-#[inline]
-const fn xml_escape_extra(byte: u8) -> usize {
-    match byte {
-        b'"' => 5,
-        b'&' | b'\'' => 4,
-        b'<' | b'>' => 3,
-        _ => 0,
-    }
-}
-
-#[inline]
-const fn xml_escape_entity(byte: u8) -> Option<&'static str> {
-    match byte {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'>' => Some("&gt;"),
-        b'"' => Some("&quot;"),
-        b'\'' => Some("&#39;"),
-        _ => None,
-    }
-}
-
-#[inline]
-const fn utf8_scalar_len(lead: u8) -> usize {
-    if lead < 0x80 {
-        1
-    } else if lead < 0xE0 {
-        2
-    } else if lead < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
 /// Returns the exact byte length of `input` after XML/HTML escaping,
 /// saturating at `usize::MAX`.
 ///
@@ -236,15 +223,7 @@ const fn utf8_scalar_len(lead: u8) -> usize {
 /// ```
 #[must_use]
 pub fn xml_escaped_len(input: &str) -> usize {
-    let bytes = input.as_bytes();
-    let mut extra = 0_usize;
-    for &b in bytes {
-        let delta = xml_escape_extra(b);
-        if delta != 0 {
-            extra = extra.saturating_add(delta);
-        }
-    }
-    bytes.len().saturating_add(extra)
+    encode::encoded_len::<Xml>(input)
 }
 
 /// Returns the longest UTF-8 prefix of `input` whose XML/HTML-escaped
@@ -326,47 +305,12 @@ pub fn clamp_str_xml_escaped_for_suffix(
     max_escaped_bytes: usize,
     suffix_escaped_bytes: usize,
 ) -> XmlClampResult<'_> {
-    let bytes = input.as_bytes();
-    let suffix_budget = max_escaped_bytes.saturating_sub(suffix_escaped_bytes);
-    let mut i = 0_usize;
-    let mut esc_len = 0_usize;
-    let mut suffix_raw_end = 0_usize;
-    let mut suffix_esc_len = 0_usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        let (raw_cost, esc_cost) = if b < 0x80 {
-            (1, ascii_xml_escaped_len(b))
-        } else {
-            let len = utf8_scalar_len(b);
-            (len, len)
-        };
-        let Some(next_esc) = esc_len.checked_add(esc_cost) else {
-            return XmlClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                escaped_len: suffix_esc_len,
-                original_len: bytes.len(),
-            };
-        };
-        if next_esc > max_escaped_bytes {
-            return XmlClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                escaped_len: suffix_esc_len,
-                original_len: bytes.len(),
-            };
-        }
-        i += raw_cost;
-        esc_len = next_esc;
-        if esc_len <= suffix_budget {
-            suffix_raw_end = i;
-            suffix_esc_len = esc_len;
-        }
-    }
-
+    let (raw_prefix, escaped_len) =
+        encode::clamp::<Xml>(input, max_escaped_bytes, suffix_escaped_bytes);
     XmlClampResult {
-        raw_prefix: input,
-        escaped_len: esc_len,
-        original_len: bytes.len(),
+        raw_prefix,
+        escaped_len,
+        original_len: input.len(),
     }
 }
 
@@ -472,24 +416,7 @@ pub fn clamp_utf8_xml_escaped_for_suffix(
 /// assert_eq!(out, "&lt;tag attr=&quot;a&amp;&#39;b&#39;&quot;&gt;");
 /// ```
 pub fn write_xml_escaped<W: fmt::Write>(writer: &mut W, input: &str) -> fmt::Result {
-    let bytes = input.as_bytes();
-    let mut plain_start = 0_usize;
-
-    for (i, &b) in bytes.iter().enumerate() {
-        let Some(entity) = xml_escape_entity(b) else {
-            continue;
-        };
-        if i > plain_start {
-            writer.write_str(&input[plain_start..i])?;
-        }
-        writer.write_str(entity)?;
-        plain_start = i + 1;
-    }
-
-    if plain_start < bytes.len() {
-        writer.write_str(&input[plain_start..])?;
-    }
-    Ok(())
+    encode::write::<Xml>(writer, input)
 }
 
 /// Writes the longest XML/HTML-escaped UTF-8 prefix of `input` that fits within
@@ -514,35 +441,11 @@ pub fn write_xml_escaped<W: fmt::Write>(writer: &mut W, input: &str) -> fmt::Res
 /// ```
 #[must_use]
 pub fn write_xml_escaped_into(dst: &mut [u8], input: &str) -> XmlWriteResult {
-    let plan = clamp_str_xml_escaped(input, dst.len());
-    let src = plan.text().as_bytes();
-    let mut out_pos = 0_usize;
-    let mut plain_start = 0_usize;
-
-    for (i, &b) in src.iter().enumerate() {
-        let Some(entity) = xml_escape_entity(b) else {
-            continue;
-        };
-        if i > plain_start {
-            let run = &src[plain_start..i];
-            dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-            out_pos += run.len();
-        }
-        let esc = entity.as_bytes();
-        dst[out_pos..out_pos + esc.len()].copy_from_slice(esc);
-        out_pos += esc.len();
-        plain_start = i + 1;
-    }
-
-    if plain_start < src.len() {
-        let run = &src[plain_start..];
-        dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-        out_pos += run.len();
-    }
-
+    let (prefix, len) = encode::clamp::<Xml>(input, dst.len(), 0);
+    encode::fill::<Xml>(&mut dst[..len], prefix);
     XmlWriteResult {
-        written_bytes: out_pos,
-        raw_prefix_len: src.len(),
+        written_bytes: len,
+        raw_prefix_len: prefix.len(),
         original_len: input.len(),
     }
 }

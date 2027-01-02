@@ -103,6 +103,7 @@ pub use clamp_utf8_chars_for_suffix as truncate_utf8_chars_for_suffix;
 
 pub mod cstr;
 pub mod csv;
+mod encode;
 pub mod hygiene;
 pub mod json;
 pub mod markdown;

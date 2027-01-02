@@ -21,7 +21,61 @@
 use core::fmt;
 use core::str::Utf8Error;
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+use crate::encode::{self, Format, Table};
+
+/// The contents of a JSON string.
+pub(crate) struct Json;
+
+/// The long escapes of `0x00..=0x1F`, six bytes each.
+const LONG: &str = "\
+    \\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\
+    \\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\
+    \\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\
+    \\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f";
+
+impl Format for Json {
+    const TABLE: Table = {
+        let mut table = Table::PLAIN;
+        let mut byte = 0_u8;
+        while byte < 0x20 {
+            let (_, escape) = LONG.as_bytes().split_at(byte as usize * 6);
+            table = table.escape(byte, escape.split_at(6).0);
+            byte += 1;
+        }
+        table
+            .escape(b'"', b"\\\"")
+            .escape(b'\\', b"\\\\")
+            .escape(0x08, b"\\b")
+            .escape(b'\t', b"\\t")
+            .escape(b'\n', b"\\n")
+            .escape(0x0C, b"\\f")
+            .escape(b'\r', b"\\r")
+    };
+
+    #[inline]
+    fn extra(byte: u8) -> u8 {
+        let short = byte.wrapping_sub(0x08) < 6 && byte != 0x0B;
+        let quoted = byte == b'"' || byte == b'\\';
+        u8::from(byte < 0x20) * 5 - u8::from(short) * 4 + u8::from(quoted)
+    }
+
+    #[inline]
+    fn write_escape(writer: &mut impl fmt::Write, byte: u8) -> fmt::Result {
+        match byte {
+            b'"' => writer.write_str("\\\""),
+            b'\\' => writer.write_str("\\\\"),
+            0x08 => writer.write_str("\\b"),
+            b'\t' => writer.write_str("\\t"),
+            b'\n' => writer.write_str("\\n"),
+            0x0C => writer.write_str("\\f"),
+            b'\r' => writer.write_str("\\r"),
+            _ => {
+                let at = usize::from(byte % 0x20) * 6;
+                writer.write_str(&LONG[at..at + 6])
+            }
+        }
+    }
+}
 
 /// The result of clamping a UTF-8 string against an RFC 8259 JSON-escaped byte cap.
 ///
@@ -140,33 +194,6 @@ impl EscapedWriteResult {
     }
 }
 
-#[inline]
-const fn ascii_json_escaped_len(byte: u8) -> usize {
-    match byte {
-        b'"' | b'\\' | 0x08 | b'\t' | b'\n' | 0x0C | b'\r' => 2,
-        0x00..=0x1F => 6,
-        _ => 1,
-    }
-}
-
-#[inline]
-const fn utf8_scalar_len(lead: u8) -> usize {
-    if lead < 0x80 {
-        1
-    } else if lead < 0xE0 {
-        2
-    } else if lead < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
-#[inline]
-const fn is_plain_json_byte(byte: u8) -> bool {
-    byte >= 0x20 && byte != b'"' && byte != b'\\'
-}
-
 /// Returns the exact byte length of `input` after RFC 8259 JSON string escaping
 /// (excluding surrounding quotes), saturating at `usize::MAX`.
 ///
@@ -184,16 +211,7 @@ const fn is_plain_json_byte(byte: u8) -> bool {
 /// ```
 #[must_use]
 pub fn json_escaped_len(input: &str) -> usize {
-    let mut total = 0_usize;
-    for &b in input.as_bytes() {
-        let cost = if is_plain_json_byte(b) {
-            1
-        } else {
-            ascii_json_escaped_len(b)
-        };
-        total = total.saturating_add(cost);
-    }
-    total
+    encode::encoded_len::<Json>(input)
 }
 
 /// Returns the longest UTF-8 prefix of `input` whose RFC 8259 JSON-escaped
@@ -254,47 +272,12 @@ pub fn clamp_str_json_escaped_for_suffix(
     max_escaped_bytes: usize,
     suffix_escaped_bytes: usize,
 ) -> EscapedClampResult<'_> {
-    let bytes = input.as_bytes();
-    let suffix_budget = max_escaped_bytes.saturating_sub(suffix_escaped_bytes);
-    let mut i = 0_usize;
-    let mut esc_len = 0_usize;
-    let mut suffix_raw_end = 0_usize;
-    let mut suffix_esc_len = 0_usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        let (raw_cost, esc_cost) = if b < 0x80 {
-            (1, ascii_json_escaped_len(b))
-        } else {
-            let len = utf8_scalar_len(b);
-            (len, len)
-        };
-        let Some(next_esc) = esc_len.checked_add(esc_cost) else {
-            return EscapedClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                escaped_len: suffix_esc_len,
-                original_len: bytes.len(),
-            };
-        };
-        if next_esc > max_escaped_bytes {
-            return EscapedClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                escaped_len: suffix_esc_len,
-                original_len: bytes.len(),
-            };
-        }
-        i += raw_cost;
-        esc_len = next_esc;
-        if esc_len <= suffix_budget {
-            suffix_raw_end = i;
-            suffix_esc_len = esc_len;
-        }
-    }
-
+    let (raw_prefix, escaped_len) =
+        encode::clamp::<Json>(input, max_escaped_bytes, suffix_escaped_bytes);
     EscapedClampResult {
-        raw_prefix: input,
-        escaped_len: esc_len,
-        original_len: bytes.len(),
+        raw_prefix,
+        escaped_len,
+        original_len: input.len(),
     }
 }
 
@@ -348,18 +331,6 @@ pub fn clamp_utf8_json_escaped_for_suffix(
     }
 }
 
-#[inline]
-fn escape_control_bytes(byte: u8) -> [u8; 6] {
-    [
-        b'\\',
-        b'u',
-        b'0',
-        b'0',
-        HEX_LOWER[(byte >> 4) as usize],
-        HEX_LOWER[(byte & 0x0F) as usize],
-    ]
-}
-
 /// Writes the RFC 8259 JSON-escaped form of `input` (excluding surrounding
 /// quotes) directly into `writer` without allocating.
 ///
@@ -369,38 +340,7 @@ fn escape_control_bytes(byte: u8) -> [u8; 6] {
 ///
 /// Propagates any [`core::fmt::Error`] returned by `writer`.
 pub fn write_json_escaped<W: fmt::Write>(writer: &mut W, input: &str) -> fmt::Result {
-    let bytes = input.as_bytes();
-    let mut plain_start = 0_usize;
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if is_plain_json_byte(b) {
-            continue;
-        }
-        if i > plain_start {
-            writer.write_str(&input[plain_start..i])?;
-        }
-        match b {
-            b'"' => writer.write_str("\\\"")?,
-            b'\\' => writer.write_str("\\\\")?,
-            0x08 => writer.write_str("\\b")?,
-            b'\t' => writer.write_str("\\t")?,
-            b'\n' => writer.write_str("\\n")?,
-            0x0C => writer.write_str("\\f")?,
-            b'\r' => writer.write_str("\\r")?,
-            _ => {
-                let esc = escape_control_bytes(b);
-                if let Ok(text) = core::str::from_utf8(&esc) {
-                    writer.write_str(text)?;
-                }
-            }
-        }
-        plain_start = i + 1;
-    }
-
-    if plain_start < bytes.len() {
-        writer.write_str(&input[plain_start..])?;
-    }
-    Ok(())
+    encode::write::<Json>(writer, input)
 }
 
 /// Writes the longest RFC 8259 JSON-escaped UTF-8 prefix of `input` that fits
@@ -422,67 +362,11 @@ pub fn write_json_escaped<W: fmt::Write>(writer: &mut W, input: &str) -> fmt::Re
 /// ```
 #[must_use]
 pub fn write_json_escaped_into(dst: &mut [u8], input: &str) -> EscapedWriteResult {
-    let plan = clamp_str_json_escaped(input, dst.len());
-    let src = plan.text().as_bytes();
-    let mut out_pos = 0_usize;
-    let mut plain_start = 0_usize;
-
-    for (i, &b) in src.iter().enumerate() {
-        if is_plain_json_byte(b) {
-            continue;
-        }
-        if i > plain_start {
-            let run = &src[plain_start..i];
-            dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-            out_pos += run.len();
-        }
-        match b {
-            b'"' => {
-                dst[out_pos..out_pos + 2].copy_from_slice(b"\\\"");
-                out_pos += 2;
-            }
-            b'\\' => {
-                dst[out_pos..out_pos + 2].copy_from_slice(b"\\\\");
-                out_pos += 2;
-            }
-            0x08 => {
-                dst[out_pos..out_pos + 2].copy_from_slice(b"\\b");
-                out_pos += 2;
-            }
-            b'\t' => {
-                dst[out_pos..out_pos + 2].copy_from_slice(b"\\t");
-                out_pos += 2;
-            }
-            b'\n' => {
-                dst[out_pos..out_pos + 2].copy_from_slice(b"\\n");
-                out_pos += 2;
-            }
-            0x0C => {
-                dst[out_pos..out_pos + 2].copy_from_slice(b"\\f");
-                out_pos += 2;
-            }
-            b'\r' => {
-                dst[out_pos..out_pos + 2].copy_from_slice(b"\\r");
-                out_pos += 2;
-            }
-            _ => {
-                let esc = escape_control_bytes(b);
-                dst[out_pos..out_pos + 6].copy_from_slice(&esc);
-                out_pos += 6;
-            }
-        }
-        plain_start = i + 1;
-    }
-
-    if plain_start < src.len() {
-        let run = &src[plain_start..];
-        dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-        out_pos += run.len();
-    }
-
+    let (prefix, len) = encode::clamp::<Json>(input, dst.len(), 0);
+    encode::fill::<Json>(&mut dst[..len], prefix);
     EscapedWriteResult {
-        written_bytes: out_pos,
-        raw_prefix_len: src.len(),
+        written_bytes: len,
+        raw_prefix_len: prefix.len(),
         original_len: input.len(),
     }
 }

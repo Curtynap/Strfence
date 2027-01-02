@@ -42,7 +42,61 @@
 use core::fmt;
 use core::str::Utf8Error;
 
-const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+use crate::encode::{self, Format, Table};
+
+/// Percent-encoded text.
+pub(crate) struct Url;
+
+/// `%00%01%02` and so on up to `%FF`.
+const TRIPLETS: &str = {
+    const BYTES: [u8; 256 * 3] = {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut bytes = [b'%'; 256 * 3];
+        let mut byte = 0;
+        while byte < 256 {
+            bytes[byte * 3 + 1] = HEX[byte >> 4];
+            bytes[byte * 3 + 2] = HEX[byte & 0x0F];
+            byte += 1;
+        }
+        bytes
+    };
+    match core::str::from_utf8(&BYTES) {
+        Ok(text) => text,
+        Err(_) => panic!("percent-encoded text is ASCII"),
+    }
+};
+
+impl Format for Url {
+    const TABLE: Table = {
+        let mut table = Table::PLAIN;
+        let mut byte = 0_u8;
+        loop {
+            if !is_unreserved(byte) {
+                let (_, triplet) = TRIPLETS.as_bytes().split_at(byte as usize * 3);
+                table = table.escape(byte, triplet.split_at(3).0);
+            }
+            if byte == u8::MAX {
+                break table;
+            }
+            byte += 1;
+        }
+    };
+
+    #[inline]
+    fn extra(byte: u8) -> u8 {
+        let letter = (byte | 0x20).wrapping_sub(b'a') < 26;
+        // `-`, `.`, `/` and the digits follow each other.
+        let digit = byte.wrapping_sub(b'-') < 13 && byte != b'/';
+        let plain = letter || digit || byte == b'_' || byte == b'~';
+        u8::from(!plain) * 2
+    }
+
+    #[inline]
+    fn write_escape(writer: &mut impl fmt::Write, byte: u8) -> fmt::Result {
+        let at = usize::from(byte) * 3;
+        writer.write_str(&TRIPLETS[at..at + 3])
+    }
+}
 
 /// The result of clamping a UTF-8 string against an RFC 3986 percent-encoded
 /// byte cap.
@@ -184,28 +238,6 @@ const fn is_unreserved(byte: u8) -> bool {
     )
 }
 
-#[inline]
-const fn utf8_scalar_len(lead: u8) -> usize {
-    if lead < 0x80 {
-        1
-    } else if lead < 0xE0 {
-        2
-    } else if lead < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
-#[inline]
-const fn percent_encode_byte(byte: u8) -> [u8; 3] {
-    [
-        b'%',
-        HEX_UPPER[(byte >> 4) as usize],
-        HEX_UPPER[(byte & 0x0F) as usize],
-    ]
-}
-
 /// Returns the exact byte length of `input` after RFC 3986 percent-encoding,
 /// saturating at `usize::MAX`.
 ///
@@ -226,24 +258,7 @@ const fn percent_encode_byte(byte: u8) -> [u8; 3] {
 /// ```
 #[must_use]
 pub fn percent_encoded_len(input: &str) -> usize {
-    let bytes = input.as_bytes();
-    let mut total = 0_usize;
-    let chunks = bytes.chunks_exact(64);
-    let remainder = chunks.remainder();
-
-    for chunk in chunks {
-        let mut chunk_len = 0_u8;
-        for &b in chunk {
-            chunk_len += if is_unreserved(b) { 1 } else { 3 };
-        }
-        total = total.saturating_add(usize::from(chunk_len));
-    }
-
-    let mut rem_len = 0_u8;
-    for &b in remainder {
-        rem_len += if is_unreserved(b) { 1 } else { 3 };
-    }
-    total.saturating_add(usize::from(rem_len))
+    encode::encoded_len::<Url>(input)
 }
 
 /// Returns the longest UTF-8 prefix of `input` whose RFC 3986 percent-encoded
@@ -323,47 +338,12 @@ pub fn clamp_str_percent_encoded_for_suffix(
     max_encoded_bytes: usize,
     suffix_encoded_bytes: usize,
 ) -> UrlClampResult<'_> {
-    let bytes = input.as_bytes();
-    let suffix_budget = max_encoded_bytes.saturating_sub(suffix_encoded_bytes);
-    let mut i = 0_usize;
-    let mut enc_len = 0_usize;
-    let mut suffix_raw_end = 0_usize;
-    let mut suffix_enc_len = 0_usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        let (raw_cost, enc_cost) = if b < 0x80 {
-            (1, if is_unreserved(b) { 1 } else { 3 })
-        } else {
-            let len = utf8_scalar_len(b);
-            (len, len * 3)
-        };
-        let Some(next_enc) = enc_len.checked_add(enc_cost) else {
-            return UrlClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                encoded_len: suffix_enc_len,
-                original_len: bytes.len(),
-            };
-        };
-        if next_enc > max_encoded_bytes {
-            return UrlClampResult {
-                raw_prefix: &input[..suffix_raw_end],
-                encoded_len: suffix_enc_len,
-                original_len: bytes.len(),
-            };
-        }
-        i += raw_cost;
-        enc_len = next_enc;
-        if enc_len <= suffix_budget {
-            suffix_raw_end = i;
-            suffix_enc_len = enc_len;
-        }
-    }
-
+    let (raw_prefix, encoded_len) =
+        encode::clamp::<Url>(input, max_encoded_bytes, suffix_encoded_bytes);
     UrlClampResult {
-        raw_prefix: input,
-        encoded_len: enc_len,
-        original_len: bytes.len(),
+        raw_prefix,
+        encoded_len,
+        original_len: input.len(),
     }
 }
 
@@ -479,27 +459,7 @@ pub fn clamp_utf8_percent_encoded_for_suffix(
 /// assert_eq!(out, "caf%C3%A9%20100%25~_-.");
 /// ```
 pub fn write_percent_encoded<W: fmt::Write>(writer: &mut W, input: &str) -> fmt::Result {
-    let bytes = input.as_bytes();
-    let mut plain_start = 0_usize;
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if is_unreserved(b) {
-            continue;
-        }
-        if i > plain_start {
-            writer.write_str(&input[plain_start..i])?;
-        }
-        let enc = percent_encode_byte(b);
-        if let Ok(text) = core::str::from_utf8(&enc) {
-            writer.write_str(text)?;
-        }
-        plain_start = i + 1;
-    }
-
-    if plain_start < bytes.len() {
-        writer.write_str(&input[plain_start..])?;
-    }
-    Ok(())
+    encode::write::<Url>(writer, input)
 }
 
 /// Writes the longest RFC 3986 percent-encoded UTF-8 prefix of `input` that
@@ -526,35 +486,11 @@ pub fn write_percent_encoded<W: fmt::Write>(writer: &mut W, input: &str) -> fmt:
 /// ```
 #[must_use]
 pub fn write_percent_encoded_into(dst: &mut [u8], input: &str) -> UrlWriteResult {
-    let plan = clamp_str_percent_encoded(input, dst.len());
-    let src = plan.text().as_bytes();
-    let mut out_pos = 0_usize;
-    let mut plain_start = 0_usize;
-
-    for (i, &b) in src.iter().enumerate() {
-        if is_unreserved(b) {
-            continue;
-        }
-        if i > plain_start {
-            let run = &src[plain_start..i];
-            dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-            out_pos += run.len();
-        }
-        let enc = percent_encode_byte(b);
-        dst[out_pos..out_pos + 3].copy_from_slice(&enc);
-        out_pos += 3;
-        plain_start = i + 1;
-    }
-
-    if plain_start < src.len() {
-        let run = &src[plain_start..];
-        dst[out_pos..out_pos + run.len()].copy_from_slice(run);
-        out_pos += run.len();
-    }
-
+    let (prefix, len) = encode::clamp::<Url>(input, dst.len(), 0);
+    encode::fill::<Url>(&mut dst[..len], prefix);
     UrlWriteResult {
-        written_bytes: out_pos,
-        raw_prefix_len: src.len(),
+        written_bytes: len,
+        raw_prefix_len: prefix.len(),
         original_len: input.len(),
     }
 }

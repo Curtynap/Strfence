@@ -106,6 +106,18 @@ whole-input validation.
   the first chunk. An eighth of each chunk is left for the document's own text, so a
   hostile fence cannot multiply the output. `clamp_str_markdown` reads only the
   bytes near the budget, and chunking takes time proportional to the input.
+- The `json`, `url`, `xml` and `csv` modules and the writers of `stream_encode`
+  share one private engine, `src/encode.rs`. A format is a table of what each of
+  the 256 bytes turns into, and the same lengths as arithmetic without branches.
+  The engine adds up these lengths for 32 bytes at once, which compilers turn into
+  vector instructions, and for the last bytes in steps of 8, 4, 2 and 1 with the
+  table. A clamp takes as many of these steps as fit, goes back over the bytes
+  that the suffix needs, and never looks at input past the budget. Writing into a
+  slice copies a block without escapes as it is. For any other block it stores
+  eight bytes from the table for every byte of input, in a small buffer on the
+  stack where the next byte overwrites what is too much, so no step depends on
+  where the escapes are. CSV marks the bytes that need quotes around the field in
+  its table, and the first one takes the room for both quotes.
 - For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
@@ -123,7 +135,7 @@ whole-input validation.
   entrypoints delegate to `clamp_utf8(input, max_encoded_bytes)` for SIMD tail
   validation and exact `Utf8Error` parity.
 - For RFC 3986 percent-encoded URL budgets, `strfence::url` provides saturating
-  64-byte-chunked measurement (`percent_encoded_len`), single-pass
+  measurement (`percent_encoded_len`), single-pass
   `O(max_encoded_bytes)` clamping (`clamp_str_percent_encoded`,
   `clamp_str_percent_encoded_for_suffix`, `clamp_utf8_percent_encoded`,
   `clamp_utf8_percent_encoded_for_suffix`), and zero-allocation encoders
