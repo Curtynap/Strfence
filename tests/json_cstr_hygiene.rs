@@ -36,6 +36,26 @@ fn debug_hides_raw_text_in_formatting_plans() {
     }
 }
 
+#[test]
+fn formatting_plans_expose_their_raw_prefix_as_str_bytes_and_display() {
+    for (input, cap) in [("ab\0c", 3), ("ab\0c", 32), ("caf\u{e9}\"\0", 5), ("", 0)] {
+        let json_plan = clamp_str_json_escaped(input, cap);
+        assert_eq!(json_plan.as_ref() as &str, json_plan.text());
+        assert_eq!(json_plan.as_ref() as &[u8], json_plan.text().as_bytes());
+        assert_eq!(format!("{json_plan}"), json_plan.text());
+
+        let c_plan = clamp_str_nul_sanitized(input, cap);
+        assert_eq!(c_plan.as_ref() as &str, c_plan.text());
+        assert_eq!(c_plan.as_ref() as &[u8], c_plan.text().as_bytes());
+        assert_eq!(format!("{c_plan}"), c_plan.text());
+    }
+
+    // The raw prefix is emitted as it is: unescaped, and with its interior `\0`.
+    assert_eq!(clamp_str_json_escaped("ab\0c", 3).to_string(), "ab");
+    assert_eq!(clamp_str_json_escaped("a\"b", 4).to_string(), "a\"b");
+    assert_eq!(clamp_str_nul_sanitized("ab\0c", 5).to_string(), "ab\0");
+}
+
 struct FailingWriter;
 
 impl std::fmt::Write for FailingWriter {
@@ -392,6 +412,7 @@ fn cstr_until_nul_suffix_write_matches_its_plan_across_dst_sizes() {
                     && suffix.len() <= payload_cap;
                 assert_eq!(res.suffix_applied(), expect_suffix);
                 assert_eq!(res.retained_prefix_bytes(), plan.text().len());
+                assert_eq!(res.raw_prefix_len(), plan.text().len());
                 assert_eq!(res.truncated_at_nul(), plan.stopped_at_nul());
                 assert_eq!(&dst[..res.retained_prefix_bytes()], plan.text().as_bytes());
                 assert_eq!(

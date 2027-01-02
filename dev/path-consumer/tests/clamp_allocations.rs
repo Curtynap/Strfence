@@ -214,6 +214,11 @@ fn specialized_no_std_apis_make_no_allocation_request() {
     assert!(!allocated);
     assert_eq!(r_chars.text().chars().count(), 12);
 
+    let (utf8_chars, allocated) =
+        observe(|| strfence::clamp_utf8_chars(black_box(bytes), black_box(12)));
+    assert!(!allocated);
+    assert_eq!(utf8_chars.unwrap(), r_chars);
+
     let (stream_total, allocated) = observe(|| {
         let mut v = strfence::stream::Utf8StreamValidator::new();
         for chunk in black_box(bytes).chunks(3) {
@@ -915,6 +920,17 @@ fn check_preview_one_mib_tails() {
     assert!(!allocated);
     assert_eq!(valid_max_lines.unwrap().text().len(), 4000);
 
+    let (valid_max_lines_suf, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_max_lines_for_suffix(
+            black_box(&mib),
+            black_box(2),
+            black_box(4096),
+            3,
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(valid_max_lines_suf.unwrap().text().len(), 4000);
+
     mib[ONE_MIB - 1] = 0xff;
     for cap in [0, 16, 4096] {
         let (lines_err, allocated) =
@@ -927,6 +943,20 @@ fn check_preview_one_mib_tails() {
         });
         assert!(!allocated, "preview max_lines 1 MiB tail invalid cap {cap}");
         assert_eq!(bounded_err.unwrap_err().valid_up_to(), ONE_MIB - 1);
+
+        let (suffix_err, allocated) = observe(|| {
+            strfence::preview::clamp_utf8_max_lines_for_suffix(
+                black_box(&mib),
+                black_box(2),
+                black_box(cap),
+                3,
+            )
+        });
+        assert!(
+            !allocated,
+            "preview max_lines suffix 1 MiB tail invalid cap {cap}"
+        );
+        assert_eq!(suffix_err.unwrap_err().valid_up_to(), ONE_MIB - 1);
 
         let (words_err, allocated) =
             observe(|| strfence::preview::clamp_utf8_words(black_box(&mib), black_box(cap)));
@@ -946,6 +976,31 @@ fn check_preview_one_mib_tails() {
     });
     assert!(!allocated);
     assert_eq!(early_words.unwrap_err().valid_up_to(), 64);
+}
+
+fn check_preview_max_lines_for_suffix(text: &str) {
+    let (str_res, allocated) = observe(|| {
+        strfence::preview::clamp_str_max_lines_for_suffix(
+            black_box(text),
+            black_box(2),
+            black_box(24),
+            black_box(3),
+        )
+    });
+    assert!(!allocated);
+    assert!(str_res.was_truncated());
+    assert!(str_res.text().len() + 3 <= 24);
+
+    let (utf8_res, allocated) = observe(|| {
+        strfence::preview::clamp_utf8_max_lines_for_suffix(
+            black_box(text.as_bytes()),
+            black_box(2),
+            black_box(24),
+            black_box(3),
+        )
+    });
+    assert!(!allocated);
+    assert_eq!(utf8_res.unwrap(), str_res);
 }
 
 #[test]
@@ -1022,6 +1077,7 @@ fn preview_apis_make_no_allocation_request() {
     assert!(!allocated);
     assert_eq!(utf8_words_suf.unwrap(), words_suf);
 
+    check_preview_max_lines_for_suffix(text);
     check_preview_one_mib_tails();
 }
 
@@ -1233,4 +1289,104 @@ fn stream_encode_apis_make_no_allocation_request() {
         assert_eq!(cr.bytes_with_nul(), &[]);
     });
     assert!(!allocated);
+}
+
+#[test]
+fn encoded_suffix_writers_make_no_allocation_request() {
+    use core::fmt::Write as _;
+    use strfence::stream_encode::{BoundedJsonWriter, BoundedUrlWriter, BoundedXmlWriter};
+
+    const ONE_MIB: usize = 1024 * 1024;
+    let mib_text = "a".repeat(ONE_MIB);
+    let mib_text = mib_text.as_str();
+
+    // Each escape ends past the 21 bytes the suffix leaves, so the back-off drops it whole
+    // after the 1 MiB write overflows the buffer.
+    let mut json_buf = [0_u8; 24];
+    let ((json_retained, json_orig), allocated) = observe(|| {
+        let mut w = BoundedJsonWriter::with_suffix(black_box(&mut json_buf), "...");
+        write!(w, "twenty plain bytes..\"").unwrap();
+        w.write_str("").unwrap();
+        w.write_str(black_box(mib_text)).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), "twenty plain bytes.....");
+        assert!(res.was_truncated() && res.suffix_applied());
+        (res.raw_prefix_len(), res.original_len())
+    });
+    assert!(!allocated);
+    assert_eq!((json_retained, json_orig), (20, 21 + ONE_MIB));
+
+    let mut url_buf = [0_u8; 24];
+    let ((url_retained, url_orig), allocated) = observe(|| {
+        let mut w = BoundedUrlWriter::with_suffix(black_box(&mut url_buf), "...");
+        write!(w, "sixteen-letters.é").unwrap();
+        w.write_str(black_box(mib_text)).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), "sixteen-letters....");
+        assert!(res.was_truncated() && res.suffix_applied());
+        (res.raw_prefix_len(), res.original_len())
+    });
+    assert!(!allocated);
+    assert_eq!((url_retained, url_orig), (16, 18 + ONE_MIB));
+
+    let mut xml_buf = [0_u8; 24];
+    let ((xml_retained, xml_orig), allocated) = observe(|| {
+        let mut w = BoundedXmlWriter::with_suffix(black_box(&mut xml_buf), "...");
+        write!(w, "eighteen letters..&").unwrap();
+        w.write_str(black_box(mib_text)).unwrap();
+        let res = w.finish();
+        assert_eq!(res.text(), "eighteen letters.....");
+        assert!(res.was_truncated() && res.suffix_applied());
+        (res.raw_prefix_len(), res.original_len())
+    });
+    assert!(!allocated);
+    assert_eq!((xml_retained, xml_orig), (18, 19 + ONE_MIB));
+}
+
+#[test]
+fn stream_clamper_with_suffix_makes_no_allocation_request() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let mib = vec![b'a'; ONE_MIB];
+
+    let mut buf = [0_u8; 16];
+    let ((retained, original_len), allocated) = observe(|| {
+        let mut clamper = strfence::stream::StreamClamper::with_suffix(black_box(&mut buf), "...");
+        // "é" straddles the 13 bytes the suffix leaves.
+        clamper.push("twelve bytesé".as_bytes()).unwrap();
+        for chunk in black_box(mib.as_slice()).chunks(4096) {
+            clamper.push(chunk).unwrap();
+        }
+        let res = clamper.finish().unwrap();
+        assert_eq!(res.text(), "twelve bytes...");
+        assert!(res.was_truncated() && res.suffix_applied());
+        (res.retained_prefix_bytes(), res.original_len())
+    });
+    assert!(!allocated);
+    assert_eq!(retained, 12);
+    assert_eq!(original_len, 14 + ONE_MIB as u64);
+}
+
+#[test]
+fn utf8_char_clamps_make_no_allocation_request_on_one_mib_inputs() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let mut mib = "aé€🦀".repeat(ONE_MIB / 10 + 1).into_bytes();
+
+    for cap in [0, 1, 100, usize::MAX] {
+        let (plain, allocated) =
+            observe(|| strfence::clamp_utf8_chars(black_box(&mib), black_box(cap)));
+        assert!(!allocated, "chars cap {cap}");
+        assert_eq!(plain.unwrap().was_truncated(), cap != usize::MAX);
+
+        let (suffixed, allocated) = observe(|| {
+            strfence::clamp_utf8_chars_for_suffix(black_box(&mib), black_box(cap), black_box(1))
+        });
+        assert!(!allocated, "chars suffix cap {cap}");
+        assert_eq!(suffixed.unwrap().was_truncated(), cap != usize::MAX);
+    }
+
+    let last = mib.len() - 1;
+    mib[last] = 0xff;
+    let (err, allocated) = observe(|| strfence::clamp_utf8_chars(black_box(&mib), black_box(100)));
+    assert!(!allocated, "chars with an invalid tail");
+    assert_eq!(err, Err(std::str::from_utf8(&mib).unwrap_err()));
 }

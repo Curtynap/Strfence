@@ -43,9 +43,10 @@ use strfence::json::{
     write_json_escaped_into,
 };
 use strfence::preview::{
-    clamp_str_lines, clamp_str_lines_for_suffix, clamp_str_max_lines, clamp_str_words,
-    clamp_str_words_for_suffix, clamp_utf8_lines, clamp_utf8_lines_for_suffix,
-    clamp_utf8_max_lines, clamp_utf8_words, clamp_utf8_words_for_suffix,
+    clamp_str_lines, clamp_str_lines_for_suffix, clamp_str_max_lines,
+    clamp_str_max_lines_for_suffix, clamp_str_words, clamp_str_words_for_suffix, clamp_utf8_lines,
+    clamp_utf8_lines_for_suffix, clamp_utf8_max_lines, clamp_utf8_max_lines_for_suffix,
+    clamp_utf8_words, clamp_utf8_words_for_suffix,
 };
 use strfence::stream::{
     StreamChunkError, StreamChunker, StreamClamper, StreamUtf8Error, Utf8StreamValidator,
@@ -70,8 +71,8 @@ use strfence::xml::{
 };
 use strfence::{
     ChunkError, chunk_str, chunk_utf8, clamp_str, clamp_str_chars, clamp_str_chars_for_suffix,
-    clamp_str_for_suffix, clamp_utf8, clamp_utf8_for_suffix, floor_char_boundary, truncate_str,
-    truncate_utf8,
+    clamp_str_for_suffix, clamp_utf8, clamp_utf8_chars, clamp_utf8_chars_for_suffix,
+    clamp_utf8_for_suffix, floor_char_boundary, truncate_str, truncate_utf8,
 };
 
 #[cfg(feature = "std")]
@@ -668,6 +669,7 @@ fn core_char_clamping_invariants() {
             let res = clamp_str_chars(sample, cap);
             let retained_chars = res.text().chars().count();
             assert_borrowed_prefix(sample, res.text(), "clamp_str_chars");
+            assert_eq!(clamp_utf8_chars(sample.as_bytes(), cap), Ok(res));
             assert!(retained_chars <= cap);
             assert!(retained_chars >= prev_chars, "non-monotonic char clamp");
             assert!(res.text().len() >= prev_char_bytes);
@@ -687,6 +689,10 @@ fn core_char_clamping_invariants() {
                 let str_res = clamp_str_chars_for_suffix(sample, cap, suffix);
                 let retained = str_res.text().chars().count();
                 assert_borrowed_prefix(sample, str_res.text(), "clamp_str_chars_for_suffix");
+                assert_eq!(
+                    clamp_utf8_chars_for_suffix(sample.as_bytes(), cap, suffix),
+                    Ok(str_res)
+                );
                 if total_chars <= cap {
                     assert!(!str_res.was_truncated());
                     assert_eq!(str_res.text(), sample);
@@ -1673,6 +1679,23 @@ fn verify_preview_lines_invariants(sample: &str, cap: usize, total_lines: usize)
                 "clamp_str_max_lines left orphan CR"
             );
         }
+
+        for suffix in [0_usize, 1, 3, 7, usize::MAX] {
+            let ms = clamp_str_max_lines_for_suffix(sample, max_lines, cap, suffix);
+            assert_borrowed_prefix(sample, ms.text(), "clamp_str_max_lines_for_suffix");
+            assert_eq!(
+                clamp_utf8_max_lines_for_suffix(bytes, max_lines, cap, suffix),
+                Ok(ms)
+            );
+            assert!(ml.text().starts_with(ms.text()));
+            if ml.was_truncated() {
+                let reserved = cap.saturating_sub(suffix);
+                assert_eq!(ms, clamp_str_max_lines(sample, max_lines, reserved));
+                assert!(ms.was_truncated() && ms.text().len() <= reserved);
+            } else {
+                assert_eq!(ms, ml, "a whole input must not reserve suffix room");
+            }
+        }
     }
 }
 
@@ -1806,6 +1829,7 @@ fn verify_stream_encode_text_writers(sample: &str, cap: usize, fragmentations: &
         assert_eq!(r.text().as_bytes(), ref_json_bytes);
         assert_eq!(r.written_bytes(), ref_json.written_bytes());
         assert_eq!(r.retained_raw_bytes(), ref_json.raw_prefix_len());
+        assert_eq!(r.raw_prefix_len(), ref_json.raw_prefix_len());
         assert_eq!(r.original_len(), ref_json.original_len());
         assert_eq!(r.dropped_bytes(), ref_json.dropped_bytes());
         assert_eq!(r.was_truncated(), ref_json.was_truncated());
@@ -1825,6 +1849,7 @@ fn verify_stream_encode_text_writers(sample: &str, cap: usize, fragmentations: &
         assert_eq!(r.text().as_bytes(), ref_url_bytes);
         assert_eq!(r.written_bytes(), ref_url.written_bytes());
         assert_eq!(r.retained_raw_bytes(), ref_url.raw_prefix_len());
+        assert_eq!(r.raw_prefix_len(), ref_url.raw_prefix_len());
         assert_eq!(r.original_len(), ref_url.original_len());
         assert_eq!(r.dropped_bytes(), ref_url.dropped_bytes());
         assert_eq!(r.was_truncated(), ref_url.was_truncated());
@@ -1839,9 +1864,69 @@ fn verify_stream_encode_text_writers(sample: &str, cap: usize, fragmentations: &
         assert_eq!(r.text().as_bytes(), ref_xml_bytes);
         assert_eq!(r.written_bytes(), ref_xml.written_bytes());
         assert_eq!(r.retained_raw_bytes(), ref_xml.raw_prefix_len());
+        assert_eq!(r.raw_prefix_len(), ref_xml.raw_prefix_len());
         assert_eq!(r.original_len(), ref_xml.original_len());
         assert_eq!(r.dropped_bytes(), ref_xml.dropped_bytes());
         assert_eq!(r.was_truncated(), ref_xml.was_truncated());
+    }
+}
+
+/// Checks one suffixed result: the encoded prefix its `*_for_suffix` planner keeps, then
+/// the suffix exactly when the planner truncated and the suffix fits.
+fn assert_encoded_suffix_result(
+    r: &EncodedWriteResult<'_>,
+    sample: &str,
+    cap: usize,
+    suffix: &str,
+    plan: (usize, bool),
+    encode: fn(&str) -> String,
+) {
+    let (retained, truncated) = plan;
+    let applied = truncated && !suffix.is_empty() && suffix.len() <= cap;
+    let ctx = format!("sample={sample:?} cap={cap} suffix={suffix:?}");
+    let expected = encode(&sample[..retained]) + if applied { suffix } else { "" };
+    assert_eq!(r.text(), expected, "{ctx}");
+    assert_eq!(r.written_bytes(), expected.len(), "{ctx}");
+    assert!(r.written_bytes() <= cap, "{ctx}");
+    assert_eq!(r.retained_raw_bytes(), retained, "{ctx}");
+    assert_eq!(r.original_len(), sample.len(), "{ctx}");
+    assert_eq!(r.was_truncated(), truncated, "{ctx}");
+    assert_eq!(r.suffix_applied(), applied, "{ctx}");
+}
+
+fn verify_stream_encode_text_suffix_writers(
+    sample: &str,
+    cap: usize,
+    fragmentations: &[Vec<&str>],
+) {
+    for suffix in ["...", "", "\u{2026}", ".........."] {
+        let json = clamp_str_json_escaped_for_suffix(sample, cap, suffix.len());
+        let json = (json.text().len(), json.was_truncated());
+        let url = clamp_str_percent_encoded_for_suffix(sample, cap, suffix.len());
+        let url = (url.text().len(), url.was_truncated());
+        let xml = clamp_str_xml_escaped_for_suffix(sample, cap, suffix.len());
+        let xml = (xml.text().len(), xml.was_truncated());
+
+        for frags in fragmentations {
+            let mut buf = vec![0xAA_u8; cap];
+            let mut w = BoundedJsonWriter::with_suffix(&mut buf, suffix);
+            for &frag in frags {
+                w.write_str(frag).unwrap();
+            }
+            assert_encoded_suffix_result(&w.finish(), sample, cap, suffix, json, ref_json_escape);
+
+            let mut w = BoundedUrlWriter::with_suffix(&mut buf, suffix);
+            for &frag in frags {
+                w.write_str(frag).unwrap();
+            }
+            assert_encoded_suffix_result(&w.finish(), sample, cap, suffix, url, ref_percent_encode);
+
+            let mut w = BoundedXmlWriter::with_suffix(&mut buf, suffix);
+            for &frag in frags {
+                w.write_str(frag).unwrap();
+            }
+            assert_encoded_suffix_result(&w.finish(), sample, cap, suffix, xml, ref_xml_escape);
+        }
     }
 }
 
@@ -1983,7 +2068,7 @@ fn verify_stream_encode_cstr_suffix_writers(
         assert_eq!(r.original_len(), ref_san.original_len());
         assert_eq!(r.dropped_bytes(), ref_san.original_len() - expected_raw);
         assert_eq!(r.was_truncated(), ref_san.was_truncated());
-        assert_eq!(r.had_nul(), ref_san.had_nul());
+        assert_eq!(r.had_nul(), sample[..expected_raw].contains('\0'));
         assert_eq!(r.nul_terminated(), ref_san.nul_terminated());
         assert_eq!(r.suffix_applied(), expect_suffix);
         if cap > 0 {
@@ -2011,6 +2096,7 @@ fn stream_encode_writers_match_single_shot_across_arbitrary_splits() {
                 continue;
             }
             verify_stream_encode_text_writers(sample, cap, &fragmentations);
+            verify_stream_encode_text_suffix_writers(sample, cap, &fragmentations);
             verify_stream_encode_cstr_writers(sample, cap, &fragmentations);
         }
     }
@@ -2020,6 +2106,47 @@ fn stream_encode_writers_match_single_shot_across_arbitrary_splits() {
 // 4. Exact `core::str::from_utf8` Error Parity Across Every `*_utf8*` API
 // ============================================================================
 
+fn assert_preview_utf8_rejects(input: &[u8], cap: usize, suffix: usize, expected: Utf8Error) {
+    assert_utf8_error_parity("clamp_utf8_lines", clamp_utf8_lines(input, cap), expected);
+    assert_utf8_error_parity(
+        "clamp_utf8_lines_for_suffix",
+        clamp_utf8_lines_for_suffix(input, cap, suffix),
+        expected,
+    );
+    assert_utf8_error_parity(
+        "clamp_utf8_max_lines(0)",
+        clamp_utf8_max_lines(input, 0, cap),
+        expected,
+    );
+    assert_utf8_error_parity(
+        "clamp_utf8_max_lines(3)",
+        clamp_utf8_max_lines(input, 3, cap),
+        expected,
+    );
+    assert_utf8_error_parity(
+        "clamp_utf8_max_lines_for_suffix",
+        clamp_utf8_max_lines_for_suffix(input, 3, cap, suffix),
+        expected,
+    );
+    assert_utf8_error_parity("clamp_utf8_words", clamp_utf8_words(input, cap), expected);
+    assert_utf8_error_parity(
+        "clamp_utf8_words_for_suffix",
+        clamp_utf8_words_for_suffix(input, cap, suffix),
+        expected,
+    );
+}
+
+fn assert_chunk_utf8_rejects(input: &[u8], cap: usize, expected: Utf8Error) {
+    if cap == 0 {
+        assert_eq!(chunk_utf8(input, 0).unwrap_err(), ChunkError::ZeroLimit);
+    } else {
+        match chunk_utf8(input, cap).unwrap_err() {
+            ChunkError::InvalidUtf8(err) => assert_eq!(err, expected),
+            other => panic!("chunk_utf8: expected InvalidUtf8({expected:?}), got {other:?}"),
+        }
+    }
+}
+
 fn check_all_utf8_clamping_entrypoints_reject(input: &[u8], cap: usize, suffix: usize) {
     let expected = std::str::from_utf8(input).expect_err("input must be invalid UTF-8");
 
@@ -2027,6 +2154,12 @@ fn check_all_utf8_clamping_entrypoints_reject(input: &[u8], cap: usize, suffix: 
     assert_utf8_error_parity(
         "clamp_utf8_for_suffix",
         clamp_utf8_for_suffix(input, cap, suffix),
+        expected,
+    );
+    assert_utf8_error_parity("clamp_utf8_chars", clamp_utf8_chars(input, cap), expected);
+    assert_utf8_error_parity(
+        "clamp_utf8_chars_for_suffix",
+        clamp_utf8_chars_for_suffix(input, cap, suffix),
         expected,
     );
     assert_utf8_error_parity("clamp_utf8_utf16", clamp_utf8_utf16(input, cap), expected);
@@ -2090,37 +2223,8 @@ fn check_all_utf8_clamping_entrypoints_reject(input: &[u8], cap: usize, suffix: 
         clamp_utf8_csv_field_for_suffix(input, cap, suffix),
         expected,
     );
-    assert_utf8_error_parity("clamp_utf8_lines", clamp_utf8_lines(input, cap), expected);
-    assert_utf8_error_parity(
-        "clamp_utf8_lines_for_suffix",
-        clamp_utf8_lines_for_suffix(input, cap, suffix),
-        expected,
-    );
-    assert_utf8_error_parity(
-        "clamp_utf8_max_lines(0)",
-        clamp_utf8_max_lines(input, 0, cap),
-        expected,
-    );
-    assert_utf8_error_parity(
-        "clamp_utf8_max_lines(3)",
-        clamp_utf8_max_lines(input, 3, cap),
-        expected,
-    );
-    assert_utf8_error_parity("clamp_utf8_words", clamp_utf8_words(input, cap), expected);
-    assert_utf8_error_parity(
-        "clamp_utf8_words_for_suffix",
-        clamp_utf8_words_for_suffix(input, cap, suffix),
-        expected,
-    );
-
-    if cap == 0 {
-        assert_eq!(chunk_utf8(input, 0).unwrap_err(), ChunkError::ZeroLimit);
-    } else {
-        match chunk_utf8(input, cap).unwrap_err() {
-            ChunkError::InvalidUtf8(err) => assert_eq!(err, expected),
-            other => panic!("chunk_utf8: expected InvalidUtf8({expected:?}), got {other:?}"),
-        }
-    }
+    assert_preview_utf8_rejects(input, cap, suffix, expected);
+    assert_chunk_utf8_rejects(input, cap, expected);
 }
 
 #[test]
@@ -2462,6 +2566,31 @@ fn chunking_lossless_equivalence() {
     }
 }
 
+fn verify_suffix_clamper_schedule(sample: &str, cap: usize, sched: &[(usize, usize)]) {
+    for suffix in ["", "...", "\u{2026}", ".........."] {
+        let expected = clamp_str_for_suffix(sample, cap, suffix.len());
+        let applied = expected.was_truncated() && !suffix.is_empty() && suffix.len() <= cap;
+        let mut storage = vec![0_u8; cap];
+        let mut clamper = StreamClamper::with_suffix(&mut storage, suffix);
+        for &(start, end) in sched {
+            clamper
+                .push(&sample.as_bytes()[start..end])
+                .expect("valid UTF-8");
+        }
+        let streamed = clamper.finish().expect("valid finish");
+        let (prefix, tail) = streamed.text().split_at(streamed.retained_prefix_bytes());
+        assert_eq!(prefix, expected.text());
+        assert_eq!(tail, if applied { suffix } else { "" });
+        assert!(streamed.text().len() <= cap);
+        assert_eq!(streamed.was_truncated(), expected.was_truncated());
+        assert_eq!(streamed.suffix_applied(), applied);
+        assert_eq!(
+            streamed.dropped_bytes(),
+            u64::try_from(expected.dropped_bytes()).expect("usize fits in u64")
+        );
+    }
+}
+
 #[test]
 fn streaming_clamper_and_validator_equivalence() {
     let corpus = build_valid_corpus(0x57AF_0025, 90, 32);
@@ -2514,6 +2643,7 @@ fn streaming_clamper_and_validator_equivalence() {
                     streamed.dropped_bytes(),
                     u64::try_from(expected.dropped_bytes()).expect("usize fits in u64")
                 );
+                verify_suffix_clamper_schedule(sample, cap, sched);
             }
 
             #[cfg(feature = "std")]
@@ -3058,6 +3188,41 @@ fn verify_debug_redaction_v004_modules(payload: &str, secret: &str) {
     );
     assert!(cw_suf_res.was_truncated());
     assert!(cw_suf_res.suffix_applied());
+
+    verify_debug_redaction_of_stream_suffixes(secret);
+}
+
+fn verify_debug_redaction_of_stream_suffixes(secret: &str) {
+    let overflow = "plain overflow payload ".repeat(4);
+
+    let mut buf = [0_u8; 64];
+    let mut w = BoundedJsonWriter::with_suffix(&mut buf, secret);
+    w.write_str(&overflow).unwrap();
+    assert_debug_redacts_secret("BoundedJsonWriter(suffix)", &w, secret);
+    let r = w.finish();
+    assert!(r.suffix_applied());
+    assert_debug_redacts_secret("EncodedWriteResult(json suffix)", &r, secret);
+
+    let mut w = BoundedUrlWriter::with_suffix(&mut buf, secret);
+    w.write_str(&overflow).unwrap();
+    assert_debug_redacts_secret("BoundedUrlWriter(suffix)", &w, secret);
+    let r = w.finish();
+    assert!(r.suffix_applied());
+    assert_debug_redacts_secret("EncodedWriteResult(url suffix)", &r, secret);
+
+    let mut w = BoundedXmlWriter::with_suffix(&mut buf, secret);
+    w.write_str(&overflow).unwrap();
+    assert_debug_redacts_secret("BoundedXmlWriter(suffix)", &w, secret);
+    let r = w.finish();
+    assert!(r.suffix_applied());
+    assert_debug_redacts_secret("EncodedWriteResult(xml suffix)", &r, secret);
+
+    let mut clamper = StreamClamper::with_suffix(&mut buf, secret);
+    clamper.push(overflow.as_bytes()).unwrap();
+    assert_debug_redacts_secret("StreamClamper(suffix)", &clamper, secret);
+    let r = clamper.finish().unwrap();
+    assert!(r.suffix_applied());
+    assert_debug_redacts_secret("StreamClampResult(suffix)", &r, secret);
 }
 
 #[test]

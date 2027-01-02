@@ -5,7 +5,12 @@ truncating to a byte, line, or word preview, splitting into lossless chunks, or
 formatting directly via `core::fmt::Write` across strings, raw bytes, live
 streams, JSON, CSV, URL, XML/HTML, and C FFI — in one dependency-free,
 `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation crate. The current
-release tag is `V0.0.004`.
+release tag is `V0.0.00401`.
+
+Strfence is open source under the [MIT](LICENSE-MIT) and
+[Apache 2.0](LICENSE-APACHE) licenses, and outside contributions are welcome.
+Open an issue before starting a large change. Small fixes can go straight to a
+pull request against `develop`.
 
 New to the project? Read [the developer pitch and roadmap](docs/pitch.md) for
 the problem statement, comparison against `std::str::floor_char_boundary`, and
@@ -15,8 +20,8 @@ concerns.
 
 ## Where contributors can help
 
-The entire Rust core is ~8,500 lines across thirteen focused `no_std` modules,
-so you can read it quickly and own a self-contained track:
+The entire Rust core is under 10,000 lines across thirteen focused `no_std`
+modules, so you can read it quickly and own a self-contained track:
 
 - **Additional encoding and wire-format budgets:** POSIX shell, YAML, or SQL
   quoting planners matching `src/json.rs`, `src/csv.rs`, `src/url.rs`,
@@ -28,20 +33,28 @@ so you can read it quickly and own a self-contained track:
   and RISC-V without `unsafe`.
 - **Fuzzing and formal verification:** `cargo-fuzz`, Miri, or Kani harnesses
   complementing the deterministic `tests/property_invariants.rs` suite.
-- **Public launch polish:** API ergonomics review, documentation, and closing
-  the pre-launch items in [the launch checklist](docs/launch.md).
+- **Release polish:** API ergonomics review, documentation, and closing the
+  open items in [the launch checklist](docs/launch.md).
+
+## Contributions made with AI tools
+
+AI-generated and AI-assisted changes are welcome, and they meet the same bar as
+any other change. Fill in the "AI disclosure" section of the pull request
+template, and add an `Assisted-by: <tool>` trailer to the commits involved. You
+are responsible for every line you submit. Read
+[the AI contribution policy](docs/AI_CONTRIBUTIONS.md) before your first one.
 
 ## Codebase map
 
 | Path | Responsibility |
 | --- | --- |
-| `src/lib.rs` | `truncate_str` / `truncate_utf8` (`clamp_*` aliases), safe SIMD tail validator, `floor_char_boundary`, suffix & scalar-count clamping |
+| `src/lib.rs` | `truncate_str` / `truncate_utf8` (`clamp_*` aliases), safe SIMD tail validator, `floor_char_boundary` and `floor_char_boundary_utf8`, suffix & scalar-count clamping |
 | `src/chunk.rs` | Lossless complete-input chunking (`chunk_str`, `chunk_utf8`, `Chunks`, `ChunkError`) |
-| `src/stream.rs` | `StreamChunker`, `StreamClamper`, `Utf8StreamValidator`, plus optional `std` `ChunkWriter` and reader adapters |
-| `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews |
+| `src/stream.rs` | `StreamChunker`, `StreamClamper` with optional truncation suffix, `Utf8StreamValidator`, `clamp_prefix_end`, plus optional `std` `ChunkWriter` and reader adapters |
+| `src/preview.rs` | Line-boundary (LF/CRLF, no orphan `\r`), combined line/byte cap, and Unicode-whitespace word-boundary previews, each with a suffix form |
 | `src/utf16.rs` | Zero-allocation UTF-16 code-unit counting (`utf16_len`) and clamping (`clamp_str_utf16`, `clamp_utf8_utf16`, `*_for_suffix`) |
 | `src/writer.rs` | Infallible zero-allocation bounded `core::fmt::Write` (`BoundedWriter`, `BoundedWriteResult`) with optional truncation suffix |
-| `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter` with optional truncation suffix) |
+| `src/stream_encode.rs` | Infallible zero-allocation streaming encoded & C-FFI `core::fmt::Write` writers (`BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter`), all with an optional truncation suffix |
 | `src/json.rs` | Single-pass RFC 8259 JSON-escaped byte-budget clamping and zero-allocation writers |
 | `src/csv.rs` | Single-pass RFC 4180 CSV field quoting, byte-budget clamping, and zero-allocation writers |
 | `src/url.rs` | Single-pass RFC 3986 percent-encoded byte-budget clamping and zero-allocation encoders |
@@ -49,7 +62,7 @@ so you can read it quickly and own a self-contained track:
 | `src/cstr.rs` | NUL-fenced (`write_cstr_prefix`, `UntilNulPlan` planners, `*_for_suffix`) and `\0`-to-U+FFFD (`write_nul_sanitized`) C-FFI buffers |
 | `src/hygiene.rs` | Opt-in Trojan Source bidi (`CVE-2021-42574`), terminal control, `U+2028`/`U+2029`, and bare-`\r` inspection |
 | `tests/property_invariants.rs` | Zero-dependency deterministic cross-module property, tightness, `Utf8Error` parity, streaming, and `Debug` secret-redaction suite |
-| `tests/vectors.rs`, `tests/support/` | Shared cross-language test vectors: `support/corpus.rs` derives every expected output from the public core, `support/vectors.rs` is the std-only schema shared with `bindings/c/tests/vectors_ffi.rs`, and `support/strfence-vectors.tsv` is the checked-in golden (regenerate with `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`) |
+| `tests/vectors.rs`, `tests/support/` | Shared cross-language test vectors: `support/corpus.rs` derives every expected output from the public core and requires an oracle in the same file, which does not use the crate, to agree, `support/vectors.rs` is the std-only schema shared with `bindings/c/tests/vectors_ffi.rs`, and `support/strfence-vectors.tsv` is the checked-in golden (regenerate with `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`). A new op needs a case list and an oracle rule in `corpus.rs` and a mapping in each binding's vector test |
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
 | [`bindings/c/`](bindings/c/README.md) | Standalone zero-dependency C99/C11 FFI crate (`strfence-ffi`), header [`bindings/c/include/strfence.h`](bindings/c/include/strfence.h), Rust FFI tests, and C smoke suite |
 | [`bindings/python/`](bindings/python/README.md) | Standalone PyO3 Python bindings (`strfence-py` / `strfence`), `.pyi` type stubs, and `unittest` suite |
@@ -171,8 +184,12 @@ rm -rf -- "$prefix"
 ```
 
 The sanitizer job is advisory and needs the pinned nightly from
-`.github/workflows/ci.yml`; it covers the only `unsafe` code in the
-repository, the C FFI glue:
+`.github/workflows/ci.yml`. It covers the `unsafe` C FFI glue in `bindings/c`
+only. No sanitizer runs on the `unsafe` code in `bindings/python/src`
+(lifetime-extended buffers, unchecked UTF-8 views, lent scratch, and
+`Send`/`Sync` impls), so review changes there by hand and cover them in
+`bindings/python/tests`. Never build an unchecked `&str` over memory that Python
+code can still write:
 
 ```sh
 rustup toolchain install nightly-2026-12-30 --profile minimal --component miri --component rust-src
@@ -274,17 +291,17 @@ archive. Use `python` in place of `python3` on Windows.
 ```sh
 cargo +1.85.0 package --offline
 git archive --format=zip -o target/strfence-source.zip HEAD
-python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.4.crate --archive target/strfence-source.zip
+python3 -EB dev/privacy.py --history --archive target/package/strfence-0.0.401.crate --archive target/strfence-source.zip
 ```
 
 Target `develop` with focused changes and regression tests. Update the
 [README](README.md), [architecture guide](docs/architecture.md) and
 [changelog](CHANGELOG.md) when behavior or verification changes. Integrate
 verified changes through `develop` into `main`. Run checks on a pull request
-or a `review/` branch before advancing a protected branch. Preserve
-`V0.0.004`, `V0.0.003`, `V0.0.002`, `V0.0.001`, and the historical `v0.1.0`
-tag. Keep registry publication disabled unless a separate release decision
-changes it. See the [launch checklist](docs/launch.md).
+or a `review/` branch before advancing a protected branch. Preserve the
+released `V0.0` tags and the historical `v0.1.0` tag. Keep registry publication
+disabled unless a separate release decision changes it. See the
+[launch checklist](docs/launch.md).
 
 ## Licensing
 

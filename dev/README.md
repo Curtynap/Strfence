@@ -2,7 +2,7 @@
 
 Use these tools to check UTF-8 truncation, lossless chunking and optional
 diagnostic workflows. Run commands from the repository root. The
-`V0.0.004` release uses Cargo version `0.0.4`. The Cargo package excludes
+`V0.0.00401` release uses Cargo version `0.0.401`. The Cargo package excludes
 `dev/`. The Git source archive includes this directory.
 
 See [contributing](../CONTRIBUTING.md) for the Rust 1.85 and stable test
@@ -168,6 +168,7 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/test_cargo_compatibility.py` | Tests for `cargo_compatibility.py` manifest, workspace, README, and conflict handling. |
 | `dev/test_cargo_diagnostic.py` | Tests for `cargo_diagnostic.py` selection and stderr dependency-resolution triage. |
 | `dev/test_clippy_json.py` | Tests for `clippy_json.py` strict duplicate-key rejection. |
+| `dev/test_docs.py` | Checks relative links and heading anchors in every Markdown file, keeps the AI contribution policy and pull request template in step, and pins the core-size, install, and `unsafe`-coverage claims. |
 | `dev/test_preview_captures.py` | Tests for `preview_captures.py` grouped preview, per-capture caps, and batch fallback. |
 | `dev/test_privacy.py` | Synthetic checks for private content, filenames, archive members and sanitized reports. |
 | `dev/test_qualify_grouped_previews.py` | Tests for `qualify_grouped_previews.py` qualification and `--rehearse`. |
@@ -175,6 +176,7 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/test_step_summary_trial.py` | Tests for `step-summary-trial.py` budget reservation and export modes. |
 | `dev/test_verification_entrypoints.py` | Verification commands, CI workflow, package link integrity and repository privacy checks. |
 | `dev/test_verify_benchmark_archive.py` | Tests for `verify_benchmark_archive.py` receipt validation, header memory release, and tamper rejection. |
+| `dev/test_c_abi.py` | Compares every struct field, status code, and prototype in `strfence.h` with the Rust definitions in `bindings/c/src/lib.rs`, in both directions. |
 | `dev/test_c_smoke.py` | Tests for `c_smoke.py` platform commands, the C99/C11/C17/C++17/C++20 standards matrix (builders, MSVC batch generation, and a mocked `main()` that pins the five build-and-run invocations), `native-static-libs` parsing, the header contract that every `strfence_*` declaration and every struct field carries its own `/** */` doc comment and that the doc of every `*_len` / `max_*` parameter states its unit, and the CI C-FFI, installer, and sanitizer wiring. |
 | `dev/test_install_c_bindings.py` | Tests for `install_c_bindings.py` metadata rendering, consumer verification, CI wiring, and a real install into a temporary prefix (requires Cargo). |
 | `dev/test_verify_wheel.py` | Tests for `verify_wheel.py` archive inspection plus the `bindings/python` packaging contract (license copies, `license-files`, committed lockfile, wheel-verifying CI job). |

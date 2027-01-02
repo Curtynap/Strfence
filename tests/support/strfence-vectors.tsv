@@ -2,7 +2,9 @@
 #
 # One record per line, TAB-separated, seven columns, LF newlines, no CR bytes:
 #   op  input_hex  params  steps  expected  status  detail
-# Lines starting with `#` are this schema; every other line is a record.
+# Lines starting with `#` are this schema; every other line is a record. The last
+# schema line states how many records follow: a consumer that ran fewer, or that
+# did not compare every cell of one, has not been verified against this file.
 # - Hex is lowercase, two digits per byte, `-` for an empty byte string.
 # - input_hex is the whole input of a single-call op and the concatenation of
 #   every push/write payload of a script.
@@ -50,22 +52,32 @@
 #   this file).
 #
 # Rust has no retained-length accessor: the byte length of `text` is
-# text().len() in Rust, retained_len in C result structs and `end` on Python
-# results. The suffix-capable ops (write_cstr_prefix_for_suffix, BoundedWriter
-# and BoundedCStrWriter, with or without a configured suffix) always list
+# text().len() in Rust, retained_len in C result structs and, unless a suffix
+# was applied, `end` on Python results.
+#
+# suffix_hex is the truncation suffix an op appends itself, copied as it is; `-`
+# configures an empty one, which must change nothing. Such an op reports
 # retained_prefix_bytes (raw input bytes retained, suffix excluded),
-# written_bytes (bytes produced, suffix included) and suffix_applied; the Rust
-# BoundedCStrWriter names the first one retained_raw_bytes. `end` in Python
-# and retained_prefix_bytes / retained_raw_bytes in C exclude an applied suffix
-# while written_bytes includes it.
+# written_bytes (bytes produced, suffix included) and suffix_applied.
+# write_cstr_prefix_for_suffix, BoundedWriter and BoundedCStrWriter list all
+# three in every record; the Rust BoundedCStrWriter names the first one
+# retained_raw_bytes. BoundedJsonWriter, BoundedUrlWriter and BoundedXmlWriter
+# list it as retained_raw_bytes, and add suffix_applied only to a record with a
+# suffix_hex; StreamClamper adds all three only to such a record (there
+# written_bytes is the byte length of `text`). Where suffix_applied is not
+# listed, no suffix may be reported. `end` in Python and
+# retained_prefix_bytes / retained_raw_bytes in C exclude an applied suffix;
+# written_bytes and the C clamper's retained_len include it.
 #
 # Ops, params and expected keys. The clamp ops all list text, original_len,
 # dropped_bytes and was_truncated; `->` marks the extra keys of an op.
 #   truncate_utf8(max_bytes) clamp_utf8_for_suffix(max_bytes,suffix_bytes)
 #   truncate_str(max_bytes) clamp_str_for_suffix(max_bytes,suffix_bytes)
 #   clamp_str_chars(max_chars) clamp_str_chars_for_suffix(max_chars,suffix_chars)
+#   clamp_utf8_chars(max_chars) clamp_utf8_chars_for_suffix(max_chars,suffix_chars)
 #   clamp_str_lines(max_bytes) clamp_str_lines_for_suffix(max_bytes,suffix_bytes)
 #   clamp_str_max_lines(max_lines,max_bytes) clamp_str_words(max_bytes)
+#   clamp_utf8_max_lines_for_suffix(max_lines,max_bytes,suffix_bytes)
 #   clamp_str_words_for_suffix(max_bytes,suffix_bytes)
 #   clamp_utf8_until_nul(max_bytes) clamp_utf8_until_nul_plan(max_bytes)
 #     -> stopped_at_nul
@@ -97,16 +109,17 @@
 #   write_nul_sanitized(dst_len,nul_terminate) -> written_bytes,raw_prefix_len,original_len,dropped_bytes,had_nul,nul_terminated,was_truncated
 # Scripts (steps first, then `;` and the final fields):
 #   Utf8StreamValidator() -> total_bytes
-#   StreamClamper(max_bytes) -> total_bytes; a successful finish adds text,original_len,dropped_bytes,was_truncated
+#   StreamClamper(max_bytes[,suffix_hex]) -> total_bytes; a successful finish adds text,original_len,dropped_bytes,was_truncated and, with a suffix_hex, retained_prefix_bytes,written_bytes,suffix_applied
 #   StreamChunker(max_bytes) -> no final fields; max_bytes < 4 fails the constructor alone (BUFFER_TOO_SMALL, steps `-`)
 #   BoundedWriter(dst_len[,suffix_hex]) -> text,written_bytes,retained_prefix_bytes,original_len,dropped_bytes,was_truncated,suffix_applied
-#   BoundedJsonWriter(dst_len) BoundedUrlWriter(dst_len) BoundedXmlWriter(dst_len) -> text,written_bytes,retained_raw_bytes,original_len,dropped_bytes,was_truncated
+#   BoundedJsonWriter(dst_len[,suffix_hex]) BoundedUrlWriter(dst_len[,suffix_hex]) BoundedXmlWriter(dst_len[,suffix_hex]) -> text,written_bytes,retained_raw_bytes,original_len,dropped_bytes,was_truncated and, with a suffix_hex, suffix_applied
 #   BoundedCStrWriter(dst_len,nul_sanitized[,suffix_hex]) -> text,written_bytes,retained_prefix_bytes,original_len,dropped_bytes,was_truncated,nul_terminated,had_nul,suffix_applied
 # Hygiene (first_* adds offset and char, or offset alone for first_bare_cr):
 #   first_bidi_control first_unsafe_display_control first_line_separator_control -> found
 #   first_bare_cr -> found   contains_bidi_control contains_unsafe_display_control
 #   contains_line_separator_control contains_bare_cr -> found
 #   is_bidi_control is_unsafe_display_control is_line_separator_control: input_hex is one scalar -> result
+# records: 383
 truncate_utf8	636166c3a921	max_bytes=4	-	text=636166;original_len=6;dropped_bytes=3;was_truncated=true	OK	-
 truncate_utf8	636166c3a921	max_bytes=6	-	text=636166c3a921;original_len=6;dropped_bytes=0;was_truncated=false	OK	-
 truncate_utf8	636166c3a921	max_bytes=0	-	text=-;original_len=6;dropped_bytes=6;was_truncated=true	OK	-
@@ -143,6 +156,23 @@ clamp_str_chars_for_suffix	61c3a9e282acf09fa6807a	max_chars=4,suffix_chars=3	-	t
 clamp_str_chars_for_suffix	61c3a9e282acf09fa6807a	max_chars=5,suffix_chars=3	-	text=61c3a9e282acf09fa6807a;original_len=11;dropped_bytes=0;was_truncated=false	OK	-
 clamp_str_chars_for_suffix	68656c6c6f	max_chars=2,suffix_chars=5	-	text=-;original_len=5;dropped_bytes=5;was_truncated=true	OK	-
 clamp_str_chars_for_suffix	68656c6c6f	max_chars=2,suffix_chars=1	-	text=68;original_len=5;dropped_bytes=4;was_truncated=true	OK	-
+clamp_utf8_chars	61c3a9e282acf09fa6807a	max_chars=3	-	text=61c3a9e282ac;original_len=11;dropped_bytes=5;was_truncated=true	OK	-
+clamp_utf8_chars	61c3a9e282acf09fa6807a	max_chars=5	-	text=61c3a9e282acf09fa6807a;original_len=11;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars	61c3a9e282acf09fa6807a	max_chars=0	-	text=-;original_len=11;dropped_bytes=11;was_truncated=true	OK	-
+clamp_utf8_chars	61c3a9e282acf09fa6807a	max_chars=max	-	text=61c3a9e282acf09fa6807a;original_len=11;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars	f09fa680f09fa680f09fa680	max_chars=2	-	text=f09fa680f09fa680;original_len=12;dropped_bytes=4;was_truncated=true	OK	-
+clamp_utf8_chars	f09fa680f09fa680f09fa680	max_chars=3	-	text=f09fa680f09fa680f09fa680;original_len=12;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars	6f6bff	max_chars=1	-	-	INVALID_UTF8	2,1,false
+clamp_utf8_chars	6f6bc3	max_chars=2	-	-	INVALID_UTF8	2,0,true
+clamp_utf8_chars	6f6bc3	max_chars=0	-	-	INVALID_UTF8	2,0,true
+clamp_utf8_chars_for_suffix	61c3a9e282acf09fa6807a	max_chars=4,suffix_chars=3	-	text=61;original_len=11;dropped_bytes=10;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	61c3a9e282acf09fa6807a	max_chars=5,suffix_chars=3	-	text=61c3a9e282acf09fa6807a;original_len=11;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars_for_suffix	61c3a9e282acf09fa6807a	max_chars=4,suffix_chars=0	-	text=61c3a9e282acf09fa680;original_len=11;dropped_bytes=1;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	61c3a9e282acf09fa6807a	max_chars=4,suffix_chars=1	-	text=61c3a9e282ac;original_len=11;dropped_bytes=5;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	f09fa680f09fa680f09fa680	max_chars=2,suffix_chars=1	-	text=f09fa680;original_len=12;dropped_bytes=8;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	68656c6c6f	max_chars=2,suffix_chars=5	-	text=-;original_len=5;dropped_bytes=5;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	68656c6c6f	max_chars=3,suffix_chars=3	-	text=-;original_len=5;dropped_bytes=5;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	6f6bff	max_chars=1,suffix_chars=3	-	-	INVALID_UTF8	2,1,false
 floor_char_boundary	636166c3a9	index=4	-	boundary=3	OK	-
 floor_char_boundary	f09fa680	index=2	-	boundary=0	OK	-
 floor_char_boundary	616263	index=max	-	boundary=3	OK	-
@@ -170,6 +200,16 @@ StreamClamper	ff	max_bytes=4	push:ff,finish	[err]>[err];total_bytes=0	INVALID_UT
 StreamClamper	6162636465ff	max_bytes=4	push:616263,push:6465ff,finish	[ok]>[err]>[err];total_bytes=3	INVALID_UTF8	5,1,false
 StreamClamper	61626364	max_bytes=2	push:61626364,finish	[ok]>[ok];total_bytes=4;text=6162;original_len=4;dropped_bytes=2;was_truncated=true	OK	-
 StreamClamper	c3a9	max_bytes=1	push:c3a9,finish	[ok]>[ok];total_bytes=2;text=-;original_len=2;dropped_bytes=2;was_truncated=true	OK	-
+StreamClamper	636166c3a920776f726c64	max_bytes=7,suffix_hex=2e2e2e	push:636166c3a9,push:20776f726c64,finish	[ok]>[ok]>[ok];total_bytes=11;text=6361662e2e2e;original_len=11;dropped_bytes=8;was_truncated=true;retained_prefix_bytes=3;written_bytes=6;suffix_applied=true	OK	-
+StreamClamper	636166c3a92121	max_bytes=7,suffix_hex=2e2e2e	push:636166c3a9,push:2121,finish	[ok]>[ok]>[ok];total_bytes=7;text=636166c3a92121;original_len=7;dropped_bytes=0;was_truncated=false;retained_prefix_bytes=7;written_bytes=7;suffix_applied=false	OK	-
+StreamClamper	6162636465666768696a	max_bytes=8,suffix_hex=2e2e2e	push:6162636465,push:666768696a,finish	[ok]>[ok]>[ok];total_bytes=10;text=61626364652e2e2e;original_len=10;dropped_bytes=5;was_truncated=true;retained_prefix_bytes=5;written_bytes=8;suffix_applied=true	OK	-
+StreamClamper	6162c3a963646566	max_bytes=6,suffix_hex=e280a6	push:6162c3,push:a963646566,finish	[ok]>[ok]>[ok];total_bytes=8;text=6162e280a6;original_len=8;dropped_bytes=6;was_truncated=true;retained_prefix_bytes=2;written_bytes=5;suffix_applied=true	OK	-
+StreamClamper	636166c3a9	max_bytes=4,suffix_hex=-	push:636166c3a9,finish	[ok]>[ok];total_bytes=5;text=636166;original_len=5;dropped_bytes=2;was_truncated=true;retained_prefix_bytes=3;written_bytes=3;suffix_applied=false	OK	-
+StreamClamper	616263	max_bytes=2,suffix_hex=2e2e2e2e2e	push:616263,finish	[ok]>[ok];total_bytes=3;text=-;original_len=3;dropped_bytes=3;was_truncated=true;retained_prefix_bytes=0;written_bytes=0;suffix_applied=false	OK	-
+StreamClamper	61626364	max_bytes=3,suffix_hex=2e2e2e	push:61626364,finish	[ok]>[ok];total_bytes=4;text=2e2e2e;original_len=4;dropped_bytes=4;was_truncated=true;retained_prefix_bytes=0;written_bytes=3;suffix_applied=true	OK	-
+StreamClamper	616263646566ff	max_bytes=4,suffix_hex=2e2e2e	push:616263646566,push:ff,finish	[ok]>[err]>[err];total_bytes=6	INVALID_UTF8	6,1,false
+StreamClamper	6162636465c3	max_bytes=4,suffix_hex=2e2e2e	push:6162636465c3,finish	[ok]>[err];total_bytes=6	INVALID_UTF8	5,0,true
+StreamClamper	616263646566	max_bytes=4,suffix_hex=2e2e2e	push:616263646566	[ok];total_bytes=6	OK	-
 StreamChunker	6162c3a921	max_bytes=4	push:6162c3,flush,push:a921,finish	[]>[6162]>[]>[c3a921]	OK	-
 StreamChunker	61	max_bytes=4	push:61,finish,finish	[]>[61]>[err]	STREAM_FINISHED	-
 StreamChunker	616263646566ff	max_bytes=4	push:616263646566ff,recover,recover	[61626364|err]>[6566]>[]	INVALID_UTF8	6,1,false
@@ -199,15 +239,28 @@ clamp_str_words	7a65726f20616c6c6f636174696f6e20757466382070726576696577	max_byt
 clamp_str_words	612062	max_bytes=3	-	text=612062;original_len=3;dropped_bytes=0;was_truncated=false	OK	-
 clamp_str_words_for_suffix	7a65726f20616c6c6f636174696f6e20757466382070726576696577	max_bytes=18,suffix_bytes=3	-	text=7a65726f20616c6c6f636174696f6e;original_len=28;dropped_bytes=13;was_truncated=true	OK	-
 clamp_str_words_for_suffix	7a65726f20616c6c6f636174696f6e20757466382070726576696577	max_bytes=18,suffix_bytes=0	-	text=7a65726f20616c6c6f636174696f6e;original_len=28;dropped_bytes=13;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	6f6e650a74776f0a7468726565	max_lines=2,max_bytes=64,suffix_bytes=3	-	text=6f6e650a74776f;original_len=13;dropped_bytes=6;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	6f6e650a74776f0a7468726565	max_lines=2,max_bytes=max,suffix_bytes=3	-	text=6f6e650a74776f;original_len=13;dropped_bytes=6;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	6f6e650a74776f0a7468726565	max_lines=2,max_bytes=8,suffix_bytes=3	-	text=6f6e65;original_len=13;dropped_bytes=10;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	6f6e650a74776f0a7468726565	max_lines=2,max_bytes=7,suffix_bytes=0	-	text=6f6e650a74776f;original_len=13;dropped_bytes=6;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	6f6e650a74776f0a7468726565	max_lines=2,max_bytes=3,suffix_bytes=5	-	text=-;original_len=13;dropped_bytes=13;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	6f6e650a74776f0a7468726565	max_lines=0,max_bytes=9,suffix_bytes=3	-	text=-;original_len=13;dropped_bytes=13;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	6f6e650a74776f	max_lines=2,max_bytes=7,suffix_bytes=3	-	text=6f6e650a74776f;original_len=7;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_max_lines_for_suffix	636166c3a92d6c6f6e672d6c696e65	max_lines=1,max_bytes=7,suffix_bytes=3	-	text=636166;original_len=15;dropped_bytes=12;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	61620d0a63640d0a6566	max_lines=2,max_bytes=6,suffix_bytes=3	-	text=6162;original_len=10;dropped_bytes=8;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	610a62ff	max_lines=1,max_bytes=1,suffix_bytes=0	-	-	INVALID_UTF8	3,1,false
+clamp_utf8_max_lines_for_suffix	610aff	max_lines=0,max_bytes=8,suffix_bytes=3	-	-	INVALID_UTF8	2,1,false
 utf16_len	68656c6c6f	-	-	utf16_len=5	OK	-
 utf16_len	636166c3a9	-	-	utf16_len=4	OK	-
 utf16_len	61c3a9e282acf09fa680	-	-	utf16_len=5	OK	-
 utf16_len	-	-	-	utf16_len=0	OK	-
 clamp_str_utf16	61f09fa68062	max_units=2	-	text=61;utf16_len=1;original_len=6;dropped_bytes=5;was_truncated=true	OK	-
+clamp_str_utf16	61f09fa68062	max_units=3	-	text=61f09fa680;utf16_len=3;original_len=6;dropped_bytes=1;was_truncated=true	OK	-
 clamp_str_utf16	61f09fa68062	max_units=max	-	text=61f09fa68062;utf16_len=4;original_len=6;dropped_bytes=0;was_truncated=false	OK	-
 clamp_str_utf16	e697a5e69cace8aa9e	max_units=3	-	text=e697a5e69cace8aa9e;utf16_len=3;original_len=9;dropped_bytes=0;was_truncated=false	OK	-
 clamp_str_utf16	f09fa680	max_units=1	-	text=-;utf16_len=0;original_len=4;dropped_bytes=4;was_truncated=true	OK	-
 clamp_str_utf16_for_suffix	e697a5e69cace8aa9e21	max_units=3,suffix_units=1	-	text=e697a5e69cac;utf16_len=2;original_len=10;dropped_bytes=4;was_truncated=true	OK	-
+clamp_str_utf16_for_suffix	61f09fa6806263	max_units=4,suffix_units=1	-	text=61f09fa680;utf16_len=3;original_len=7;dropped_bytes=2;was_truncated=true	OK	-
 clamp_str_utf16_for_suffix	68656c6c6f	max_units=2,suffix_units=5	-	text=-;utf16_len=0;original_len=5;dropped_bytes=5;was_truncated=true	OK	-
 clamp_str_utf16_for_suffix	e697a5e69cace8aa9e	max_units=3,suffix_units=1	-	text=e697a5e69cace8aa9e;utf16_len=3;original_len=9;dropped_bytes=0;was_truncated=false	OK	-
 json_escaped_len	636166c3a9	-	-	escaped_len=5	OK	-
@@ -248,11 +301,13 @@ write_csv_field_into	616263646566	dst_len=3	-	text=616263;written_bytes=3;raw_pr
 write_csv_field_into	612c62	dst_len=4	-	text=22612c22;written_bytes=4;raw_prefix_len=2;original_len=3;dropped_bytes=1;quoted=true;was_truncated=true	OK	-
 write_csv_field_into	616263	dst_len=0	-	text=-;written_bytes=0;raw_prefix_len=0;original_len=3;dropped_bytes=3;quoted=false;was_truncated=true	OK	-
 percent_encoded_len	f09fa680	-	-	encoded_len=12	OK	-
+percent_encoded_len	2d2e5f7e2f	-	-	encoded_len=7	OK	-
 clamp_utf8_percent_encoded	61f09fa680	max_encoded_bytes=12	-	text=61;encoded_len=1;original_len=5;dropped_bytes=4;was_truncated=true	OK	-
 clamp_utf8_percent_encoded	612062	max_encoded_bytes=5	-	text=612062;encoded_len=5;original_len=3;dropped_bytes=0;was_truncated=false	OK	-
 clamp_utf8_percent_encoded	6f6b6179ff	max_encoded_bytes=2	-	-	INVALID_UTF8	4,1,false
 clamp_utf8_percent_encoded_for_suffix	636166c3a921	max_encoded_bytes=9,suffix_encoded_bytes=3	-	text=636166;encoded_len=3;original_len=6;dropped_bytes=3;was_truncated=true	OK	-
 write_percent_encoded_into	6120c3a9	dst_len=8	-	text=61253230;written_bytes=4;raw_prefix_len=2;original_len=4;dropped_bytes=2;was_truncated=true	OK	-
+write_percent_encoded_into	2d2e5f7e2f	dst_len=7	-	text=2d2e5f7e253246;written_bytes=7;raw_prefix_len=5;original_len=5;dropped_bytes=0;was_truncated=false	OK	-
 write_percent_encoded_into	616263646566	dst_len=3	-	text=616263;written_bytes=3;raw_prefix_len=3;original_len=6;dropped_bytes=3;was_truncated=true	OK	-
 write_percent_encoded_into	612062	dst_len=5	-	text=6125323062;written_bytes=5;raw_prefix_len=3;original_len=3;dropped_bytes=0;was_truncated=false	OK	-
 write_percent_encoded_into	616263	dst_len=0	-	text=-;written_bytes=0;raw_prefix_len=0;original_len=3;dropped_bytes=3;was_truncated=true	OK	-
@@ -298,6 +353,9 @@ contains_bare_cr	6c696e6520310d0a6c696e6520320a	-	-	found=false	OK	-
 is_bidi_control	e280ae	-	-	result=true	OK	-
 is_bidi_control	d89c	-	-	result=true	OK	-
 is_bidi_control	e280a8	-	-	result=false	OK	-
+is_bidi_control	e281a6	-	-	result=true	OK	-
+is_bidi_control	e281a9	-	-	result=true	OK	-
+is_bidi_control	e281aa	-	-	result=false	OK	-
 is_unsafe_display_control	1b	-	-	result=true	OK	-
 is_unsafe_display_control	7f	-	-	result=true	OK	-
 is_line_separator_control	e280a9	-	-	result=true	OK	-
@@ -325,6 +383,30 @@ BoundedXmlWriter	6126	dst_len=6	write:6126,finish	[ok]>[ok];text=6126616d703b;wr
 BoundedXmlWriter	3c	dst_len=5	write:3c,finish	[ok]>[ok];text=266c743b;written_bytes=4;retained_raw_bytes=1;original_len=1;dropped_bytes=0;was_truncated=false	OK	-
 BoundedXmlWriter	3c3e	dst_len=6	write:3c3e,finish	[ok]>[ok];text=266c743b;written_bytes=4;retained_raw_bytes=1;original_len=2;dropped_bytes=1;was_truncated=true	OK	-
 BoundedXmlWriter	3c	dst_len=0	write:3c,finish	[ok]>[ok];text=-;written_bytes=0;retained_raw_bytes=0;original_len=1;dropped_bytes=1;was_truncated=true	OK	-
+BoundedJsonWriter	612262	dst_len=4,suffix_hex=2e2e2e	write:612262,finish	[ok]>[ok];text=615c2262;written_bytes=4;retained_raw_bytes=3;original_len=3;dropped_bytes=0;was_truncated=false;suffix_applied=false	OK	-
+BoundedJsonWriter	6122626364	dst_len=5,suffix_hex=2e2e2e	write:6122626364,finish	[ok]>[ok];text=612e2e2e;written_bytes=4;retained_raw_bytes=1;original_len=5;dropped_bytes=4;was_truncated=true;suffix_applied=true	OK	-
+BoundedJsonWriter	61226263	dst_len=4,suffix_hex=2e2e2e	write:6122,write:6263,finish	[ok]>[ok]>[ok];text=612e2e2e;written_bytes=4;retained_raw_bytes=1;original_len=4;dropped_bytes=3;was_truncated=true;suffix_applied=true	OK	-
+BoundedJsonWriter	6162636465666768696a	dst_len=8,suffix_hex=2e2e2e	write:6162636465,write:666768696a,finish	[ok]>[ok]>[ok];text=61626364652e2e2e;written_bytes=8;retained_raw_bytes=5;original_len=10;dropped_bytes=5;was_truncated=true;suffix_applied=true	OK	-
+BoundedJsonWriter	616201636465666768	dst_len=10,suffix_hex=2e2e2e	write:616201,write:636465666768,finish	[ok]>[ok]>[ok];text=61622e2e2e;written_bytes=5;retained_raw_bytes=2;original_len=9;dropped_bytes=7;was_truncated=true;suffix_applied=true	OK	-
+BoundedJsonWriter	636166c3a920776f726c64	dst_len=7,suffix_hex=2e2e2e	write:636166c3a920776f726c64,finish	[ok]>[ok];text=6361662e2e2e;written_bytes=6;retained_raw_bytes=3;original_len=11;dropped_bytes=8;was_truncated=true;suffix_applied=true	OK	-
+BoundedJsonWriter	6162636465666768696a	dst_len=9,suffix_hex=5c7532303236	write:6162636465666768696a,finish	[ok]>[ok];text=6162635c7532303236;written_bytes=9;retained_raw_bytes=3;original_len=10;dropped_bytes=7;was_truncated=true;suffix_applied=true	OK	-
+BoundedJsonWriter	616222	dst_len=3,suffix_hex=-	write:616222,finish	[ok]>[ok];text=6162;written_bytes=2;retained_raw_bytes=2;original_len=3;dropped_bytes=1;was_truncated=true;suffix_applied=false	OK	-
+BoundedJsonWriter	61626364	dst_len=3,suffix_hex=2e2e2e2e2e	write:61626364,finish	[ok]>[ok];text=-;written_bytes=0;retained_raw_bytes=0;original_len=4;dropped_bytes=4;was_truncated=true;suffix_applied=false	OK	-
+BoundedJsonWriter	61626364	dst_len=3,suffix_hex=2e2e2e	write:61626364,finish	[ok]>[ok];text=2e2e2e;written_bytes=3;retained_raw_bytes=0;original_len=4;dropped_bytes=4;was_truncated=true;suffix_applied=true	OK	-
+BoundedUrlWriter	6120c3a9	dst_len=10,suffix_hex=2e2e2e	write:6120c3a9,finish	[ok]>[ok];text=61253230254333254139;written_bytes=10;retained_raw_bytes=4;original_len=4;dropped_bytes=0;was_truncated=false;suffix_applied=false	OK	-
+BoundedUrlWriter	6120626364	dst_len=6,suffix_hex=2e2e2e	write:6120626364,finish	[ok]>[ok];text=612e2e2e;written_bytes=4;retained_raw_bytes=1;original_len=5;dropped_bytes=4;was_truncated=true;suffix_applied=true	OK	-
+BoundedUrlWriter	61c3a97a	dst_len=7,suffix_hex=2e2e2e	write:61c3a97a,finish	[ok]>[ok];text=612e2e2e;written_bytes=4;retained_raw_bytes=1;original_len=4;dropped_bytes=3;was_truncated=true;suffix_applied=true	OK	-
+BoundedUrlWriter	61c3a92062	dst_len=10,suffix_hex=254532253830254136	write:61c3a9,write:2062,finish	[ok]>[ok]>[ok];text=61254532253830254136;written_bytes=10;retained_raw_bytes=1;original_len=5;dropped_bytes=4;was_truncated=true;suffix_applied=true	OK	-
+BoundedUrlWriter	6162636465666768696a	dst_len=9,suffix_hex=254532253830254136	write:6162636465666768696a,finish	[ok]>[ok];text=254532253830254136;written_bytes=9;retained_raw_bytes=0;original_len=10;dropped_bytes=10;was_truncated=true;suffix_applied=true	OK	-
+BoundedUrlWriter	6120622063	dst_len=5,suffix_hex=-	write:6120622063,finish	[ok]>[ok];text=6125323062;written_bytes=5;retained_raw_bytes=3;original_len=5;dropped_bytes=2;was_truncated=true;suffix_applied=false	OK	-
+BoundedUrlWriter	61626364	dst_len=3,suffix_hex=254532253830254136	write:61626364,finish	[ok]>[ok];text=-;written_bytes=0;retained_raw_bytes=0;original_len=4;dropped_bytes=4;was_truncated=true;suffix_applied=false	OK	-
+BoundedXmlWriter	613c	dst_len=5,suffix_hex=2e2e2e	write:613c,finish	[ok]>[ok];text=61266c743b;written_bytes=5;retained_raw_bytes=2;original_len=2;dropped_bytes=0;was_truncated=false;suffix_applied=false	OK	-
+BoundedXmlWriter	613c626364	dst_len=7,suffix_hex=2e2e2e	write:613c626364,finish	[ok]>[ok];text=612e2e2e;written_bytes=4;retained_raw_bytes=1;original_len=5;dropped_bytes=4;was_truncated=true;suffix_applied=true	OK	-
+BoundedXmlWriter	6162f09fa680636465	dst_len=8,suffix_hex=2e2e2e	write:6162f09fa680,write:636465,finish	[ok]>[ok]>[ok];text=61622e2e2e;written_bytes=5;retained_raw_bytes=2;original_len=9;dropped_bytes=7;was_truncated=true;suffix_applied=true	OK	-
+BoundedXmlWriter	613c6263646566676869	dst_len=12,suffix_hex=2623383233303b	write:613c,write:6263646566676869,finish	[ok]>[ok]>[ok];text=61266c743b2623383233303b;written_bytes=12;retained_raw_bytes=2;original_len=10;dropped_bytes=8;was_truncated=true;suffix_applied=true	OK	-
+BoundedXmlWriter	61623c	dst_len=4,suffix_hex=-	write:61623c,finish	[ok]>[ok];text=6162;written_bytes=2;retained_raw_bytes=2;original_len=3;dropped_bytes=1;was_truncated=true;suffix_applied=false	OK	-
+BoundedXmlWriter	61626364	dst_len=3,suffix_hex=2623383233303b	write:61626364,finish	[ok]>[ok];text=-;written_bytes=0;retained_raw_bytes=0;original_len=4;dropped_bytes=4;was_truncated=true;suffix_applied=false	OK	-
+BoundedXmlWriter	61626364	dst_len=3,suffix_hex=2e2e2e	write:61626364,finish	[ok]>[ok];text=2e2e2e;written_bytes=3;retained_raw_bytes=0;original_len=4;dropped_bytes=4;was_truncated=true;suffix_applied=true	OK	-
 BoundedCStrWriter	6162006364	dst_len=6,nul_sanitized=false	write:6162,write:00,write:6364,finish	[ok]>[ok]>[ok]>[ok];text=6162;written_bytes=2;retained_prefix_bytes=2;original_len=5;dropped_bytes=3;was_truncated=true;nul_terminated=true;had_nul=true;suffix_applied=false	OK	-
 BoundedCStrWriter	636166c3a9	dst_len=5,nul_sanitized=false	write:636166c3a9,finish	[ok]>[ok];text=636166;written_bytes=3;retained_prefix_bytes=3;original_len=5;dropped_bytes=2;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=false	OK	-
 BoundedCStrWriter	61	dst_len=1,nul_sanitized=false	write:61,finish	[ok]>[ok];text=-;written_bytes=0;retained_prefix_bytes=0;original_len=1;dropped_bytes=1;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=false	OK	-
@@ -334,7 +416,9 @@ BoundedCStrWriter	636166c3a920776f726c64	dst_len=8,nul_sanitized=false,suffix_he
 BoundedCStrWriter	6162006364	dst_len=8,nul_sanitized=false,suffix_hex=2e2e2e	write:616200,write:6364,finish	[ok]>[ok]>[ok];text=6162;written_bytes=2;retained_prefix_bytes=2;original_len=5;dropped_bytes=3;was_truncated=true;nul_terminated=true;had_nul=true;suffix_applied=false	OK	-
 BoundedCStrWriter	616263	dst_len=3,nul_sanitized=false,suffix_hex=2e2e2e2e	write:616263,finish	[ok]>[ok];text=-;written_bytes=0;retained_prefix_bytes=0;original_len=3;dropped_bytes=3;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=false	OK	-
 BoundedCStrWriter	61626364656667	dst_len=7,nul_sanitized=false,suffix_hex=2e2e2e	write:616263646566,write:67,finish	[ok]>[ok]>[ok];text=6162632e2e2e;written_bytes=6;retained_prefix_bytes=3;original_len=7;dropped_bytes=4;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=true	OK	-
-BoundedCStrWriter	61006263	dst_len=6,nul_sanitized=true,suffix_hex=2e2e2e	write:610062,write:63,finish	[ok]>[ok]>[ok];text=612e2e2e;written_bytes=4;retained_prefix_bytes=1;original_len=4;dropped_bytes=3;was_truncated=true;nul_terminated=true;had_nul=true;suffix_applied=true	OK	-
+BoundedCStrWriter	61006263	dst_len=6,nul_sanitized=true,suffix_hex=2e2e2e	write:610062,write:63,finish	[ok]>[ok]>[ok];text=612e2e2e;written_bytes=4;retained_prefix_bytes=1;original_len=4;dropped_bytes=3;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=true	OK	-
+BoundedCStrWriter	616263640062	dst_len=8,nul_sanitized=true,suffix_hex=2e2e2e	write:616263640062,finish	[ok]>[ok];text=616263642e2e2e;written_bytes=7;retained_prefix_bytes=4;original_len=6;dropped_bytes=2;was_truncated=true;nul_terminated=true;had_nul=false;suffix_applied=true	OK	-
+BoundedCStrWriter	6100626364656667	dst_len=8,nul_sanitized=true,suffix_hex=2e2e2e	write:6100626364656667,finish	[ok]>[ok];text=61efbfbd2e2e2e;written_bytes=7;retained_prefix_bytes=2;original_len=8;dropped_bytes=6;was_truncated=true;nul_terminated=true;had_nul=true;suffix_applied=true	OK	-
 truncate_utf8	f4908080e282e4b8ad	max_bytes=2	-	-	INVALID_UTF8	0,1,false
 truncate_utf8	0d0a	max_bytes=3	-	text=0d0a;original_len=2;dropped_bytes=0;was_truncated=false	OK	-
 truncate_utf8	e4b8ad	max_bytes=max	-	text=e4b8ad;original_len=3;dropped_bytes=0;was_truncated=false	OK	-
@@ -395,3 +479,27 @@ clamp_utf8_until_nul_plan	0026263ce282ac	max_bytes=9	-	text=-;original_len=7;dro
 clamp_utf8_until_nul_for_suffix	0026263ce282ac	max_bytes=9,suffix_bytes=3	-	text=-;original_len=7;dropped_bytes=7;was_truncated=true;stopped_at_nul=true	OK	-
 clamp_utf8_nul_sanitized	0026263ce282ac	max_bytes=9	-	text=0026263ce282ac;sanitized_len=9;original_len=7;dropped_bytes=0;had_nul=true;was_truncated=false	OK	-
 clamp_utf8_nul_sanitized_for_suffix	0026263ce282ac	max_bytes=9,suffix_bytes=3	-	text=0026263ce282ac;sanitized_len=9;original_len=7;dropped_bytes=0;had_nul=true;was_truncated=false	OK	-
+clamp_utf8_chars	-	max_chars=1	-	text=-;original_len=0;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars_for_suffix	-	max_chars=1,suffix_chars=1	-	text=-;original_len=0;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_max_lines_for_suffix	-	max_lines=1,max_bytes=1,suffix_bytes=1	-	text=-;original_len=0;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars	f09fa626	max_chars=2	-	-	INVALID_UTF8	0,3,false
+clamp_utf8_chars_for_suffix	f09fa626	max_chars=2,suffix_chars=1	-	-	INVALID_UTF8	0,3,false
+clamp_utf8_max_lines_for_suffix	f09fa626	max_lines=2,max_bytes=3,suffix_bytes=1	-	-	INVALID_UTF8	0,3,false
+clamp_utf8_chars	26	max_chars=2	-	text=26;original_len=1;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars_for_suffix	26	max_chars=2,suffix_chars=1	-	text=26;original_len=1;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_max_lines_for_suffix	26	max_lines=2,max_bytes=3,suffix_bytes=1	-	text=26;original_len=1;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars	3cc3a9	max_chars=1	-	text=3c;original_len=3;dropped_bytes=2;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	3cc3a9	max_chars=1,suffix_chars=0	-	text=3c;original_len=3;dropped_bytes=2;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	3cc3a9	max_lines=1,max_bytes=max,suffix_bytes=0	-	text=3cc3a9;original_len=3;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars	00	max_chars=1	-	text=00;original_len=1;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars_for_suffix	00	max_chars=1,suffix_chars=2	-	text=00;original_len=1;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_max_lines_for_suffix	00	max_lines=1,max_bytes=1,suffix_bytes=2	-	text=00;original_len=1;dropped_bytes=0;was_truncated=false	OK	-
+clamp_utf8_chars	e282ac63	max_chars=1	-	text=e282ac;original_len=4;dropped_bytes=1;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	e282ac63	max_chars=1,suffix_chars=2	-	text=-;original_len=4;dropped_bytes=4;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	e282ac63	max_lines=1,max_bytes=3,suffix_bytes=2	-	text=-;original_len=4;dropped_bytes=4;was_truncated=true	OK	-
+clamp_utf8_chars	f09fa663	max_chars=3	-	-	INVALID_UTF8	0,3,false
+clamp_utf8_chars_for_suffix	f09fa663	max_chars=3,suffix_chars=1	-	-	INVALID_UTF8	0,3,false
+clamp_utf8_max_lines_for_suffix	f09fa663	max_lines=3,max_bytes=3,suffix_bytes=1	-	-	INVALID_UTF8	0,3,false
+clamp_utf8_chars	20f09fa68020	max_chars=1	-	text=20;original_len=6;dropped_bytes=5;was_truncated=true	OK	-
+clamp_utf8_chars_for_suffix	20f09fa68020	max_chars=1,suffix_chars=1	-	text=-;original_len=6;dropped_bytes=6;was_truncated=true	OK	-
+clamp_utf8_max_lines_for_suffix	20f09fa68020	max_lines=1,max_bytes=1,suffix_bytes=1	-	text=-;original_len=6;dropped_bytes=6;was_truncated=true	OK	-

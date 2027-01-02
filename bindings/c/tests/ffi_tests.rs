@@ -229,10 +229,10 @@ fn clamper_new_with_status_reports_the_failure_cause() {
     unsafe { strfence_stream_clamper_free(bare) };
 
     // A misaligned `out_status` cannot receive a status; the call fails and leaves it alone.
-    let mut raw = [0_u8; core::mem::size_of::<StrfenceStatus>() + 1];
-    let misaligned = unsafe { raw.as_mut_ptr().add(1) }.cast::<StrfenceStatus>();
+    let mut backing = aligned_in_place_storage::<1>();
+    let misaligned = misaligned_ptr::<StrfenceStatus>(&mut backing);
     assert!(unsafe { strfence_stream_clamper_new_with_status(4, misaligned) }.is_null());
-    assert!(raw.iter().all(|byte| *byte == 0));
+    assert_eq!(backing, [0]);
 }
 
 #[test]
@@ -260,12 +260,25 @@ fn null_overflow_and_misaligned_pointer_contracts() {
     );
 
     // Misaligned output pointer
-    let mut raw_buf = [0_u8; core::mem::size_of::<StrfenceClampResult>() + 16];
-    let unaligned_ptr = unsafe { raw_buf.as_mut_ptr().add(1) }.cast::<StrfenceClampResult>();
+    let mut backing = aligned_in_place_storage::<8>();
+    let unaligned_ptr = misaligned_ptr::<StrfenceClampResult>(&mut backing);
     assert_eq!(
         unsafe { strfence_truncate_utf8(valid.as_ptr(), valid.len(), 4, unaligned_ptr, &mut err) },
         StrfenceStatus::InvalidArgument
     );
+    assert_eq!(backing, [0; 8]);
+
+    // `out_error` is zeroed on entry, so a success leaves no trace of an earlier failure.
+    err = StrfenceUtf8Error {
+        valid_up_to: 7,
+        error_len: 3,
+        is_incomplete: true,
+    };
+    assert_eq!(
+        unsafe { strfence_truncate_utf8(valid.as_ptr(), valid.len(), 4, &mut res, &mut err) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(err, StrfenceUtf8Error::default());
 
     // Overlapping src and dst rejected on write_into
     let mut overlap_buf = *b"a\"b\0\0\0\0\0";
@@ -391,6 +404,7 @@ fn chunk_cursor_upfront_errors_and_lossless_iteration() {
     assert_eq!(err.utf8.valid_up_to, 2);
     assert_eq!(err.utf8.error_len, 1);
     assert!(!err.utf8.is_incomplete);
+    assert_eq!((err.offset, err.required, err.limit), (0, 0, 0));
 
     // Lossless chunk iteration
     let text = "café!🦀".as_bytes();
@@ -398,6 +412,14 @@ fn chunk_cursor_upfront_errors_and_lossless_iteration() {
         unsafe { strfence_chunk_utf8_init(&mut cursor, text.as_ptr(), text.len(), 4, &mut err) },
         StrfenceStatus::Ok
     );
+    // A refused call skips no chunk.
+    let refused = unsafe {
+        [
+            strfence_chunk_cursor_next(&mut cursor, ptr::null_mut(), &mut has_chunk),
+            strfence_chunk_cursor_next(&mut cursor, &mut span, ptr::null_mut()),
+        ]
+    };
+    assert_eq!(refused, [StrfenceStatus::NullPointer; 2]);
     let mut rebuilt = Vec::new();
     let mut chunks = Vec::new();
     loop {
@@ -415,6 +437,16 @@ fn chunk_cursor_upfront_errors_and_lossless_iteration() {
     }
     assert_eq!(rebuilt, text);
     assert_eq!(chunks, ["caf", "é!", "🦀"]);
+
+    // A failed `init` leaves nothing to pull, even in a cursor that was live before.
+    assert_eq!(
+        unsafe { strfence_chunk_utf8_init(&mut cursor, bad.as_ptr(), bad.len(), 4, &mut err) },
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!(
+        unsafe { strfence_chunk_cursor_next(&mut cursor, &mut span, &mut has_chunk) },
+        StrfenceStatus::InvalidArgument
+    );
 }
 
 #[test]
@@ -422,9 +454,14 @@ fn streaming_validator_and_clamper_lifecycle() {
     // Validator
     let val = strfence_utf8_validator_new();
     assert!(!val.is_null());
-    let mut total = 0_u64;
+    let mut total = 9_u64;
     let mut err = StrfenceStreamUtf8Error::default();
 
+    assert_eq!(
+        unsafe { strfence_utf8_validator_total_bytes(val, &mut total) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(total, 0);
     assert_eq!(
         unsafe { strfence_utf8_validator_push(val, b"ok \xf0\x9f".as_ptr(), 5, &mut err) },
         StrfenceStatus::Ok
@@ -506,6 +543,11 @@ fn streaming_validator_and_clamper_lifecycle() {
     );
     assert_eq!(cap, 4);
     assert_eq!(
+        unsafe { strfence_stream_clamper_total_bytes(clamper, &mut total) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(total, 0);
+    assert_eq!(
         unsafe { strfence_stream_clamper_push(clamper, b"caf\xc3".as_ptr(), 4, &mut err) },
         StrfenceStatus::Ok
     );
@@ -518,10 +560,30 @@ fn streaming_validator_and_clamper_lifecycle() {
         StrfenceStatus::Ok
     );
     assert_eq!(total, 11);
+    // There is no text to read before `finish`.
+    let mut copy_buf = [0_u8; 4];
+    let mut written = 0_usize;
+    let early = unsafe {
+        [
+            strfence_stream_clamper_data(clamper, &mut data_ptr, &mut data_len),
+            strfence_stream_clamper_copy(clamper, copy_buf.as_mut_ptr(), 4, &mut written),
+        ]
+    };
+    assert_eq!(early, [StrfenceStatus::InvalidArgument; 2]);
     assert_eq!(
         unsafe { strfence_stream_clamper_finish(clamper, &mut clamp_res, &mut err) },
         StrfenceStatus::Ok
     );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_finish(clamper, &mut clamp_res, &mut err) },
+        StrfenceStatus::StreamFinished
+    );
+    // The counter still covers the whole stream, dropped bytes included.
+    assert_eq!(
+        unsafe { strfence_stream_clamper_total_bytes(clamper, &mut total) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(total, 11);
     assert_eq!(clamp_res.retained_len, 3);
     assert_eq!(clamp_res.original_len, 11);
     assert_eq!(clamp_res.dropped_bytes, 8);
@@ -536,8 +598,6 @@ fn streaming_validator_and_clamper_lifecycle() {
         b"caf"
     );
 
-    let mut copy_buf = [0_u8; 4];
-    let mut written = 0_usize;
     assert_eq!(
         unsafe { strfence_stream_clamper_copy(clamper, copy_buf.as_mut_ptr(), 2, &mut written) },
         StrfenceStatus::BufferTooSmall
@@ -554,6 +614,31 @@ fn streaming_validator_and_clamper_lifecycle() {
         StrfenceStatus::Ok
     );
     assert_eq!(&copy_buf[..written], b"caf");
+    unsafe { strfence_stream_clamper_free(clamper) };
+
+    // A one-byte text is copied too.
+    let clamper = strfence_stream_clamper_new(4);
+    finish_clamper(clamper, &[b"a"]);
+    assert_eq!(
+        unsafe { strfence_stream_clamper_copy(clamper, copy_buf.as_mut_ptr(), 4, &mut written) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(&copy_buf[..written], b"a");
+    unsafe { strfence_stream_clamper_free(clamper) };
+
+    // An incomplete end of stream is latched like any other error.
+    let clamper = strfence_stream_clamper_new(4);
+    assert_eq!(
+        unsafe { strfence_stream_clamper_push(clamper, b"ab\xc3".as_ptr(), 3, &mut err) },
+        StrfenceStatus::Ok
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            unsafe { strfence_stream_clamper_finish(clamper, &mut clamp_res, &mut err) },
+            StrfenceStatus::InvalidUtf8
+        );
+        assert_eq!((err.valid_up_to, err.is_incomplete), (2, true));
+    }
     unsafe { strfence_stream_clamper_free(clamper) };
 }
 
@@ -673,6 +758,7 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
     assert_eq!(err.utf8.valid_up_to, 6);
     assert_eq!(err.utf8.error_len, 1);
     assert!(!err.utf8.is_incomplete);
+    assert_eq!(err.provided_bytes, 0);
 
     assert_eq!(
         unsafe { strfence_stream_chunker_total_bytes(pull, &mut total) },
@@ -683,6 +769,19 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
     let mut ptr_out: *const u8 = ptr::null();
     let mut len_out = 0_usize;
     let mut has = false;
+    // A refused pull loses neither the queued chunk nor the one-shot recovery.
+    let none = ptr::null_mut();
+    let refused = unsafe {
+        [
+            strfence_stream_chunker_next_chunk(pull, none, &mut len_out, &mut has),
+            strfence_stream_chunker_next_chunk(pull, &mut ptr_out, none.cast(), &mut has),
+            strfence_stream_chunker_next_chunk(pull, &mut ptr_out, &mut len_out, none.cast()),
+            strfence_stream_chunker_recover(pull, none, &mut len_out, &mut has),
+            strfence_stream_chunker_recover(pull, &mut ptr_out, none.cast(), &mut has),
+            strfence_stream_chunker_recover(pull, &mut ptr_out, &mut len_out, none.cast()),
+        ]
+    };
+    assert_eq!(refused, [StrfenceStatus::NullPointer; 6]);
     assert_eq!(
         unsafe { strfence_stream_chunker_next_chunk(pull, &mut ptr_out, &mut len_out, &mut has) },
         StrfenceStatus::Ok
@@ -696,7 +795,7 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
         unsafe { strfence_stream_chunker_next_chunk(pull, &mut ptr_out, &mut len_out, &mut has) },
         StrfenceStatus::Ok
     );
-    assert!(!has);
+    assert_eq!((has, len_out), (false, 0));
 
     assert_eq!(
         unsafe { strfence_stream_chunker_recover(pull, &mut ptr_out, &mut len_out, &mut has) },
@@ -711,7 +810,7 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
         unsafe { strfence_stream_chunker_recover(pull, &mut ptr_out, &mut len_out, &mut has) },
         StrfenceStatus::Ok
     );
-    assert!(!has);
+    assert_eq!((has, len_out), (false, 0));
     unsafe { strfence_stream_chunker_free(pull) };
 
     // Re-entrant callback guard
@@ -733,6 +832,42 @@ fn streaming_chunker_callback_pull_recover_and_reentrancy() {
     );
     assert_eq!(state.1, StrfenceStatus::InvalidArgument);
     unsafe { strfence_stream_chunker_free(guard_chunker) };
+}
+
+#[test]
+fn a_pulled_chunk_can_be_pushed_back_into_its_chunker() {
+    let mut err = StrfenceStreamChunkError::default();
+    let handle = unsafe { strfence_stream_chunker_new(4, ptr::null_mut(), &mut err) };
+    assert!(!handle.is_null());
+    let (mut chunk, mut len, mut has) = (ptr::null(), 0_usize, false);
+    let mut push = |bytes: *const u8, len: usize| unsafe {
+        strfence_stream_chunker_push(handle, bytes, len, None, ptr::null_mut(), &mut err)
+    };
+    assert_eq!(push(b"abcdefgh".as_ptr(), 8), StrfenceStatus::Ok);
+    assert_eq!(
+        unsafe { strfence_stream_chunker_next_chunk(handle, &mut chunk, &mut len, &mut has) },
+        StrfenceStatus::Ok
+    );
+    assert!(has);
+    // The chunk still belongs to the handle here; `push` must read it before freeing it.
+    assert_eq!(push(chunk, len), StrfenceStatus::Ok);
+    assert_eq!(
+        unsafe { strfence_stream_chunker_finish(handle, None, ptr::null_mut(), &mut err) },
+        StrfenceStatus::Ok
+    );
+    let mut rest = Vec::new();
+    loop {
+        assert_eq!(
+            unsafe { strfence_stream_chunker_next_chunk(handle, &mut chunk, &mut len, &mut has) },
+            StrfenceStatus::Ok
+        );
+        if !has {
+            break;
+        }
+        rest.extend_from_slice(unsafe { core::slice::from_raw_parts(chunk, len) });
+    }
+    unsafe { strfence_stream_chunker_free(handle) };
+    assert_eq!(rest, b"efghabcd");
 }
 
 /// One chunker step together with the status and byte counter it must leave behind.
@@ -891,6 +1026,62 @@ fn preview_utf16_wire_cstr_and_hygiene_modules() {
         StrfenceStatus::Ok
     );
     assert_eq!(&lines[..clamp_res.retained_len], b"alpha\r\nbeta");
+
+    // Both caps hold: kept whole, nothing reserved. Either cap alone reserves the suffix, and
+    // the line cap does so even though every byte fits.
+    for (max_lines, max_bytes, suffix_bytes, kept) in [
+        (3, 13, 3, "one\ntwo\nthree"),
+        (2, 13, 3, "one\ntwo"),
+        (2, 64, 3, "one\ntwo"),
+        (2, 13, 7, "one"),
+        (3, 12, 3, "one\ntwo"),
+        (2, 8, 3, "one"),
+        (2, 2, 3, ""),
+        (0, 64, 3, ""),
+    ] {
+        let text = b"one\ntwo\nthree";
+        assert_eq!(
+            unsafe {
+                strfence_preview_clamp_max_lines_for_suffix(
+                    text.as_ptr(),
+                    text.len(),
+                    max_lines,
+                    max_bytes,
+                    suffix_bytes,
+                    &mut clamp_res,
+                    &mut err,
+                )
+            },
+            StrfenceStatus::Ok
+        );
+        assert_eq!(
+            clamp_res,
+            StrfenceClampResult {
+                retained_len: kept.len(),
+                original_len: 13,
+                dropped_bytes: 13 - kept.len(),
+                was_truncated: kept.len() < 13,
+            },
+            "max_lines={max_lines} max_bytes={max_bytes} suffix_bytes={suffix_bytes}"
+        );
+        assert_eq!(&text[..clamp_res.retained_len], kept.as_bytes());
+    }
+    // The whole input is validated, past both caps.
+    assert_eq!(
+        unsafe {
+            strfence_preview_clamp_max_lines_for_suffix(
+                b"one\ntwo\xff".as_ptr(),
+                8,
+                1,
+                2,
+                3,
+                &mut clamp_res,
+                &mut err,
+            )
+        },
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!((err.valid_up_to, err.error_len), (7, 1));
 
     let words = "café latte espresso".as_bytes();
     assert_eq!(
@@ -1391,17 +1582,26 @@ fn preview_utf16_wire_cstr_and_hygiene_modules() {
         StrfenceStatus::NullPointer
     );
     // A misaligned `out` is rejected before anything is written.
-    let mut raw = [0_u8; 64];
-    let misaligned = unsafe { raw.as_mut_ptr().add(1) }.cast::<u32>();
+    let mut backing = aligned_in_place_storage::<8>();
+    let misaligned = misaligned_ptr::<u32>(&mut backing);
     assert_eq!(
         unsafe { strfence_hygiene_bidi_controls(misaligned, 4, &mut len) },
         StrfenceStatus::InvalidArgument
     );
-    assert_eq!(&raw[..8], &[0_u8; 8]);
+    assert_eq!(backing, [0; 8]);
 }
 
 fn aligned_in_place_storage<const N: usize>() -> [u64; N] {
     [0_u64; N]
+}
+
+/// Returns a pointer one byte past the start of `backing`, misaligned for `T` wherever the
+/// stack slot lands. A `[u8; N]` backing would not do: its slot can sit at any address, so one
+/// byte past its start is sometimes aligned and the call under test then rightly succeeds.
+fn misaligned_ptr<T>(backing: &mut [u64]) -> *mut T {
+    assert!(align_of::<T>() > 1 && align_of::<T>() <= align_of::<u64>());
+    assert!(size_of::<T>() < size_of_val(backing));
+    unsafe { backing.as_mut_ptr().cast::<u8>().add(1) }.cast::<T>()
 }
 
 /// Asserts that `strfence_stream_chunker_max_bytes` succeeds and reports `expected` for `handle`.
@@ -1683,8 +1883,16 @@ fn trusted_variants_skip_validation_and_match_parity() {
             );
             assert_eq!(boundary, expected, "floor {input:?} at {index}");
         }
-        for (max_chars, suffix_chars) in [(0, 0), (1, 0), (2, 1), (3, 3), (2, 5), (5, 1), (len, 0)]
-        {
+        for (max_chars, suffix_chars) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (3, 3),
+            (2, 5),
+            (5, 1),
+            (len, 0),
+            (usize::MAX, 1),
+        ] {
             assert_eq!(
                 unsafe {
                     strfence_clamp_chars_for_suffix(
@@ -1731,11 +1939,16 @@ fn trusted_variants_skip_validation_and_match_parity() {
     }
     let garbage = [0x80_u8; 32];
     let garbage_ptr = garbage.as_ptr();
-    assert_eq!(
-        unsafe { strfence_floor_char_boundary_trusted(garbage_ptr, 32, 10, &mut boundary) },
-        StrfenceStatus::Ok
-    );
-    assert!(boundary <= 10);
+    for index in 0..32_usize {
+        assert_eq!(
+            unsafe { strfence_floor_char_boundary_trusted(garbage_ptr, 32, index, &mut boundary) },
+            StrfenceStatus::Ok
+        );
+        assert!(
+            (index.saturating_sub(3)..=index).contains(&boundary),
+            "floor at {index}: {boundary}"
+        );
+    }
     assert_eq!(
         unsafe { strfence_floor_char_boundary_trusted(garbage_ptr, 32, 32, &mut boundary) },
         StrfenceStatus::Ok
@@ -1813,17 +2026,14 @@ fn trusted_variants_skip_validation_and_match_parity() {
         },
         StrfenceStatus::LengthOverflow
     );
-    // A misaligned `out_result` is refused before anything is written. The backing is a
-    // `[u64; 8]`, aligned at least as strictly as `StrfenceClampResult`, so one byte past its
-    // start is misaligned wherever the stack slot itself lands.
-    let mut aligned_buf = aligned_in_place_storage::<8>();
-    let unaligned_ptr =
-        unsafe { aligned_buf.as_mut_ptr().cast::<u8>().add(1) }.cast::<StrfenceClampResult>();
+    // A misaligned `out_result` is refused before anything is written.
+    let mut backing = aligned_in_place_storage::<8>();
+    let unaligned_ptr = misaligned_ptr::<StrfenceClampResult>(&mut backing);
     assert_eq!(
         unsafe { strfence_truncate_utf8_trusted(garbage_ptr, 32, 4, unaligned_ptr) },
         StrfenceStatus::InvalidArgument
     );
-    assert!(aligned_buf.iter().all(|word| *word == 0));
+    assert_eq!(backing, [0; 8]);
 }
 
 #[test]
@@ -1834,9 +2044,18 @@ fn in_place_streaming_handles_borrow_caller_buffers_without_heap_handles() {
     // Validator in a caller-owned, 8-byte-aligned slot.
     let mut vstore = aligned_in_place_storage::<16>();
     let vptr = vstore.as_mut_ptr().cast::<StrfenceUtf8Validator>();
-    assert_eq!(
-        strfence_utf8_validator_sizeof(),
-        size_of::<StrfenceUtf8Validator>()
+    macro_rules! assert_layout {
+        ($($sizeof:ident, $alignof:ident, $handle:ty;)+) => {
+            $(
+                assert_eq!($sizeof(), size_of::<$handle>());
+                assert_eq!($alignof(), align_of::<$handle>());
+            )+
+        };
+    }
+    assert_layout!(
+        strfence_utf8_validator_sizeof, strfence_utf8_validator_alignof, StrfenceUtf8Validator;
+        strfence_stream_clamper_sizeof, strfence_stream_clamper_alignof, StrfenceStreamClamper;
+        strfence_stream_chunker_sizeof, strfence_stream_chunker_alignof, StrfenceStreamChunker;
     );
     assert!(size_of::<StrfenceUtf8Validator>() <= 128);
     assert_eq!(
@@ -2084,7 +2303,8 @@ fn in_place_encoded_writers_match_core_semantics() {
             retained_raw_bytes: 7,
             original_len: 8,
             dropped_bytes: 1,
-            was_truncated: true
+            was_truncated: true,
+            suffix_applied: false,
         }
     );
     assert_eq!(&dst, b"a\\\"b\xF0\x9F\xA6\x80");
@@ -2655,8 +2875,8 @@ fn cstr_until_nul_plan_and_suffix_write_match_core() {
     assert_eq!(a, b);
 
     // Contracts: the suffix is validated like the input, may not carry `\0`, may not
-    // overlap `dst`, and must be non-null even when empty.
-    let mut fresh = [b'x'; 8];
+    // overlap `dst` (whose bytes are then not read), and must be non-null even when empty.
+    let mut fresh = [0xff; 8];
     assert_eq!(
         write_for_suffix(&mut fresh, b"abc", b"\xff", &mut res, &mut err),
         StrfenceStatus::InvalidUtf8
@@ -2947,8 +3167,9 @@ fn in_place_cstr_writer_with_suffix_appends_only_after_capacity_truncation() {
     );
     assert_eq!(&cdst[..3], b"ab\0");
 
-    // Contracts: strict UTF-8, no `\0`, no overlap with `dst`, non-null even when empty.
-    let mut fresh = [b'x'; 8];
+    // Contracts: strict UTF-8, no `\0`, no overlap with `dst` (whose bytes are then not read),
+    // non-null even when empty.
+    let mut fresh = [0xff; 8];
     assert_eq!(
         init_with_suffix(cptr, &mut fresh, false, b"\xff", &mut err),
         StrfenceStatus::InvalidUtf8
@@ -3020,4 +3241,1200 @@ fn in_place_cstr_writer_with_suffix_appends_only_after_capacity_truncation() {
         size_of::<StrfenceCStrWriter>()
     );
     assert!(size_of::<StrfenceCStrWriter>() <= 96);
+}
+
+#[test]
+fn chunk_init_reports_a_zero_limit_before_validating() {
+    let mut cursor = core::mem::MaybeUninit::<StrfenceChunkCursor>::uninit();
+    let mut err = StrfenceChunkError::default();
+    // Malformed at offset 2, yet the limit is what is reported and the input is not scanned.
+    assert_eq!(
+        unsafe {
+            strfence_chunk_utf8_init(cursor.as_mut_ptr(), b"ab\xffcd".as_ptr(), 5, 0, &mut err)
+        },
+        StrfenceStatus::ZeroLimit
+    );
+    assert_eq!(err.utf8, StrfenceUtf8Error::default());
+    assert_eq!(
+        unsafe {
+            strfence_chunk_utf8_init(cursor.as_mut_ptr(), b"ab\xffcd".as_ptr(), 5, 4, &mut err)
+        },
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!(err.utf8.valid_up_to, 2);
+}
+
+#[test]
+fn character_clamps_keep_four_byte_scalars_whole() {
+    // Five scalars of 4 bytes: `max_chars` of them take the full `4 * max_chars` bytes, the
+    // widest window the trusted scan may need to look at.
+    let input = "🦀🦀🦀🦀🦀".as_bytes();
+    let mut err = StrfenceUtf8Error::default();
+    for max_chars in 0..=6_usize {
+        let kept = 4 * max_chars.min(5);
+        let mut validated = StrfenceClampResult::default();
+        let mut trusted = StrfenceClampResult::default();
+        unsafe {
+            assert_eq!(
+                strfence_clamp_chars(
+                    input.as_ptr(),
+                    input.len(),
+                    max_chars,
+                    &mut validated,
+                    &mut err
+                ),
+                StrfenceStatus::Ok
+            );
+            assert_eq!(
+                strfence_clamp_chars_trusted(input.as_ptr(), input.len(), max_chars, &mut trusted),
+                StrfenceStatus::Ok
+            );
+        }
+        assert_eq!(validated.retained_len, kept, "max_chars={max_chars}");
+        assert_eq!(trusted, validated, "max_chars={max_chars}");
+
+        for suffix_chars in 0..=3_usize {
+            let kept = if max_chars >= 5 {
+                20
+            } else {
+                4 * max_chars.saturating_sub(suffix_chars)
+            };
+            unsafe {
+                assert_eq!(
+                    strfence_clamp_chars_for_suffix(
+                        input.as_ptr(),
+                        input.len(),
+                        max_chars,
+                        suffix_chars,
+                        &mut validated,
+                        &mut err
+                    ),
+                    StrfenceStatus::Ok
+                );
+                assert_eq!(
+                    strfence_clamp_chars_for_suffix_trusted(
+                        input.as_ptr(),
+                        input.len(),
+                        max_chars,
+                        suffix_chars,
+                        &mut trusted
+                    ),
+                    StrfenceStatus::Ok
+                );
+            }
+            let params = format!("max_chars={max_chars} suffix_chars={suffix_chars}");
+            assert_eq!(validated.retained_len, kept, "{params}");
+            assert_eq!(trusted, validated, "{params}");
+        }
+    }
+}
+
+/// Pushes `chunks` into `handle`, finishes it, and returns the summary with the finalized text
+/// read through `strfence_stream_clamper_data`.
+fn finish_clamper(
+    handle: *mut StrfenceStreamClamper,
+    chunks: &[&[u8]],
+) -> (StrfenceStreamClampResult, Vec<u8>) {
+    let mut err = StrfenceStreamUtf8Error::default();
+    for chunk in chunks {
+        assert_eq!(
+            unsafe { strfence_stream_clamper_push(handle, chunk.as_ptr(), chunk.len(), &mut err) },
+            StrfenceStatus::Ok
+        );
+    }
+    let mut res = StrfenceStreamClampResult::default();
+    let (mut data, mut len) = (ptr::null(), 0);
+    unsafe {
+        assert_eq!(
+            strfence_stream_clamper_finish(handle, &mut res, &mut err),
+            StrfenceStatus::Ok
+        );
+        assert_eq!(
+            strfence_stream_clamper_data(handle, &mut data, &mut len),
+            StrfenceStatus::Ok
+        );
+        assert_eq!(len, res.retained_len, "`retained_len` is the data length");
+        (res, core::slice::from_raw_parts(data, len).to_vec())
+    }
+}
+
+#[test]
+fn stream_clamper_with_suffix_appends_only_after_overflow() {
+    let mut err = StrfenceUtf8Error::default();
+    let mut store = aligned_in_place_storage::<24>();
+    let handle = store.as_mut_ptr().cast::<StrfenceStreamClamper>();
+    let init = |buf: &mut [u8], suffix: &[u8], err: &mut StrfenceUtf8Error| unsafe {
+        strfence_stream_clamper_init_with_suffix(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len(),
+            suffix.as_ptr(),
+            suffix.len(),
+            err,
+        )
+    };
+
+    // 11 stream bytes into 7: the prefix backs off to the scalar boundary within 7 - 3 bytes.
+    let mut buf = [0xAA_u8; 7];
+    assert_eq!(init(&mut buf, b"...", &mut err), StrfenceStatus::Ok);
+    let mut cap = 0;
+    assert_eq!(
+        unsafe { strfence_stream_clamper_max_bytes(handle, &mut cap) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(cap, 7, "the suffix is not reserved up front");
+    let (res, text) = finish_clamper(handle, &["café".as_bytes(), b" world"]);
+    assert_eq!(text, b"caf...");
+    assert_eq!(
+        res,
+        StrfenceStreamClampResult {
+            original_len: 11,
+            dropped_bytes: 8,
+            retained_len: 6,
+            was_truncated: true,
+            retained_prefix_bytes: 3,
+            suffix_applied: true,
+        }
+    );
+    // `strfence_stream_clamper_copy` needs room for the suffix as well.
+    let (mut copied, mut written) = ([0_u8; 6], 0);
+    unsafe {
+        assert_eq!(
+            strfence_stream_clamper_copy(handle, copied.as_mut_ptr(), 5, &mut written),
+            StrfenceStatus::BufferTooSmall
+        );
+        assert_eq!(
+            strfence_stream_clamper_copy(handle, copied.as_mut_ptr(), 6, &mut written),
+            StrfenceStatus::Ok
+        );
+        strfence_stream_clamper_deinit(handle);
+    }
+    assert_eq!((written, &copied), (6, b"caf..."));
+    assert_eq!(&buf[..6], b"caf...");
+
+    // Every buffer size and suffix, in place and heap-owned, agrees with the core clamper.
+    let stream = "aé🦀 b";
+    for cap in 0..=stream.len() + 1 {
+        for suffix in ["", ".", "...", "…", "longer than all"] {
+            let mut core_buf = vec![0_u8; cap];
+            let mut core = strfence::stream::StreamClamper::with_suffix(&mut core_buf, suffix);
+            core.push(stream.as_bytes()).unwrap();
+            let core = core.finish().unwrap();
+            let expected = StrfenceStreamClampResult {
+                original_len: core.original_len(),
+                dropped_bytes: core.dropped_bytes(),
+                retained_len: core.text().len(),
+                was_truncated: core.was_truncated(),
+                retained_prefix_bytes: core.retained_prefix_bytes(),
+                suffix_applied: core.suffix_applied(),
+            };
+            let expected = (expected, core.text().as_bytes().to_vec());
+            let params = format!("cap={cap} suffix={suffix:?}");
+            let (head, tail) = stream.as_bytes().split_at(3);
+
+            let mut buf = vec![0_u8; cap];
+            assert_eq!(
+                init(&mut buf, suffix.as_bytes(), &mut err),
+                StrfenceStatus::Ok
+            );
+            assert_eq!(finish_clamper(handle, &[head, tail]), expected, "{params}");
+            unsafe { strfence_stream_clamper_deinit(handle) };
+
+            assert_eq!(
+                unsafe {
+                    strfence_stream_clamper_init_alloc_with_suffix(
+                        handle,
+                        cap,
+                        suffix.as_ptr(),
+                        suffix.len(),
+                        &mut err,
+                    )
+                },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(finish_clamper(handle, &[head, tail]), expected, "{params}");
+            unsafe { strfence_stream_clamper_deinit(handle) };
+
+            let mut status = StrfenceStatus::InternalError;
+            let boxed = unsafe {
+                strfence_stream_clamper_new_with_suffix(
+                    cap,
+                    suffix.as_ptr(),
+                    suffix.len(),
+                    &mut status,
+                    &mut err,
+                )
+            };
+            assert_eq!(status, StrfenceStatus::Ok);
+            assert_eq!(finish_clamper(boxed, &[head, tail]), expected, "{params}");
+            unsafe { strfence_stream_clamper_free(boxed) };
+        }
+    }
+
+    // A suffix longer than the buffer leaves an empty prefix and is omitted.
+    let mut tiny = [0xAA_u8; 2];
+    assert_eq!(init(&mut tiny, b"...", &mut err), StrfenceStatus::Ok);
+    let (res, text) = finish_clamper(handle, &[b"abc"]);
+    assert_eq!(text, b"");
+    assert_eq!(
+        (
+            res.retained_prefix_bytes,
+            res.was_truncated,
+            res.suffix_applied
+        ),
+        (0, true, false)
+    );
+    unsafe { strfence_stream_clamper_deinit(handle) };
+
+    // Contracts: strict UTF-8 and non-null suffixes, each with the plain constructor's own.
+    assert_eq!(
+        init(&mut tiny, b".\xff", &mut err),
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!((err.valid_up_to, err.error_len), (1, 1));
+    let base = tiny.as_mut_ptr();
+    let dot = b".".as_ptr();
+    unsafe {
+        assert_eq!(
+            strfence_stream_clamper_init_with_suffix(handle, base, 2, ptr::null(), 0, &mut err),
+            StrfenceStatus::NullPointer
+        );
+        assert_eq!(
+            strfence_stream_clamper_init_with_suffix(handle, ptr::null_mut(), 2, dot, 1, &mut err),
+            StrfenceStatus::NullPointer
+        );
+        assert_eq!(
+            strfence_stream_clamper_init_with_suffix(handle, base, usize::MAX, dot, 1, &mut err),
+            StrfenceStatus::LengthOverflow
+        );
+        assert_eq!(
+            strfence_stream_clamper_init_with_suffix(ptr::null_mut(), base, 2, dot, 1, &mut err),
+            StrfenceStatus::NullPointer
+        );
+        assert_eq!(
+            strfence_stream_clamper_init_alloc_with_suffix(handle, 4, ptr::null(), 0, &mut err),
+            StrfenceStatus::NullPointer
+        );
+        assert_eq!(
+            strfence_stream_clamper_init_alloc_with_suffix(
+                handle,
+                4,
+                b"ab\xff".as_ptr(),
+                3,
+                &mut err
+            ),
+            StrfenceStatus::InvalidUtf8
+        );
+        assert_eq!(err.valid_up_to, 2);
+        assert_eq!(
+            strfence_stream_clamper_init_alloc_with_suffix(handle, usize::MAX, dot, 1, &mut err),
+            StrfenceStatus::LengthOverflow
+        );
+    }
+    // The heap constructor reports each cause through `out_status`, and both out-pointers are
+    // optional.
+    let new = |max_bytes, suffix: *const u8, len, err: *mut StrfenceUtf8Error| {
+        let mut status = StrfenceStatus::Ok;
+        let handle = unsafe {
+            strfence_stream_clamper_new_with_suffix(max_bytes, suffix, len, &mut status, err)
+        };
+        assert!(handle.is_null());
+        status
+    };
+    assert_eq!(
+        new(4, ptr::null(), 0, &mut err),
+        StrfenceStatus::NullPointer
+    );
+    assert_eq!(
+        new(4, b"\xff".as_ptr(), 1, &mut err),
+        StrfenceStatus::InvalidUtf8
+    );
+    assert_eq!((err.valid_up_to, err.error_len), (0, 1));
+    assert_eq!(
+        new(usize::MAX, dot, 1, &mut err),
+        StrfenceStatus::LengthOverflow
+    );
+    let mut backing = aligned_in_place_storage::<8>();
+    assert_eq!(
+        new(4, dot, 1, misaligned_ptr(&mut backing)),
+        StrfenceStatus::InvalidArgument
+    );
+    assert_eq!(backing, [0; 8]);
+    let bare = unsafe {
+        strfence_stream_clamper_new_with_suffix(4, dot, 1, ptr::null_mut(), ptr::null_mut())
+    };
+    assert_eq!(finish_clamper(bare, &[b"abcdef"]).1, b"abc.");
+    unsafe { strfence_stream_clamper_free(bare) };
+}
+
+#[test]
+fn stream_clamper_copy_rejects_a_destination_inside_the_prefix_buffer() {
+    let mut store = aligned_in_place_storage::<24>();
+    let handle = store.as_mut_ptr().cast::<StrfenceStreamClamper>();
+    let mut mem = [b'#'; 12];
+    // One raw pointer for every access, as a C caller has.
+    let base = mem.as_mut_ptr();
+    assert_eq!(
+        unsafe { strfence_stream_clamper_init(handle, base, 4) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(finish_clamper(handle, &[b"abcdef"]).1, b"abcd");
+    let mut written = 99;
+    for offset in [0, 3] {
+        assert_eq!(
+            unsafe { strfence_stream_clamper_copy(handle, base.add(offset), 4, &mut written) },
+            StrfenceStatus::InvalidArgument,
+            "offset {offset}"
+        );
+    }
+    assert_eq!(written, 99);
+    assert_eq!(
+        unsafe { strfence_stream_clamper_copy(handle, base.add(4), 8, &mut written) },
+        StrfenceStatus::Ok
+    );
+    unsafe { strfence_stream_clamper_deinit(handle) };
+    assert_eq!(written, 4);
+    assert_eq!(&mem, b"abcdabcd####");
+}
+
+/// Initializes the named `*_init_with_suffix` shim of an encoded writer over `dst`.
+macro_rules! init_encoded {
+    ($init:ident, $writer:expr, $dst:expr, $dst_len:expr, $suffix:expr, $err:expr) => {{
+        let suffix: &[u8] = $suffix;
+        unsafe { $init($writer, $dst, $dst_len, suffix.as_ptr(), suffix.len(), $err) }
+    }};
+}
+
+#[test]
+fn in_place_encoded_writers_with_suffix_match_core_semantics() {
+    let mut err = StrfenceUtf8Error::default();
+
+    // JSON: `a\"bcdef` overflows 8 bytes, so the output backs off to the last item within
+    // 8 - 3 bytes; the suffix is copied verbatim and counts only in `written_bytes`.
+    let mut store = aligned_in_place_storage::<12>();
+    let writer = store.as_mut_ptr().cast::<StrfenceJsonWriter>();
+    let mut dst = [0_u8; 8];
+    assert_eq!(
+        init_encoded!(
+            strfence_json_writer_init_with_suffix,
+            writer,
+            dst.as_mut_ptr(),
+            8,
+            b"...",
+            &mut err
+        ),
+        StrfenceStatus::Ok
+    );
+    let mut n = 0;
+    let mut res = StrfenceEncodedWriteResult::default();
+    unsafe {
+        assert_eq!(
+            strfence_json_writer_write(writer, b"a\"bcd".as_ptr(), 5, &mut err),
+            StrfenceStatus::Ok
+        );
+        // Nothing is reserved before the overflow.
+        assert_eq!(
+            strfence_json_writer_written_bytes(writer, &mut n),
+            StrfenceStatus::Ok
+        );
+        assert_eq!(n, 6);
+        assert_eq!(
+            strfence_json_writer_write(writer, b"efg".as_ptr(), 3, &mut err),
+            StrfenceStatus::Ok
+        );
+        assert_eq!(
+            strfence_json_writer_finish(writer, &mut res),
+            StrfenceStatus::Ok
+        );
+    }
+    assert_eq!(
+        res,
+        StrfenceEncodedWriteResult {
+            written_bytes: 8,
+            retained_raw_bytes: 4,
+            original_len: 8,
+            dropped_bytes: 4,
+            was_truncated: true,
+            suffix_applied: true,
+        }
+    );
+    assert_eq!(&dst, b"a\\\"bc...");
+
+    // Every capacity and suffix agrees with the core writer, for input written in two parts.
+    macro_rules! matches_core {
+        ($kind:literal, $handle:ty, $core:ty, $init:ident, $write:ident, $finish:ident) => {
+            let writer = store.as_mut_ptr().cast::<$handle>();
+            let input = "a<\"é\n🦀&z";
+            for cap in 0..=40_usize {
+                for suffix in [
+                    "",
+                    ".",
+                    "%E2%80%A6",
+                    "…",
+                    "longer than every capacity used in this test",
+                ] {
+                    let params = format!("{} cap={cap} suffix={suffix:?}", $kind);
+                    let mut core_buf = vec![0_u8; cap];
+                    let mut core = <$core>::with_suffix(&mut core_buf, suffix);
+                    core::fmt::Write::write_str(&mut core, input).unwrap();
+                    let core = core.finish();
+
+                    let mut dst = vec![0_u8; cap];
+                    assert_eq!(
+                        init_encoded!(
+                            $init,
+                            writer,
+                            dst.as_mut_ptr(),
+                            cap,
+                            suffix.as_bytes(),
+                            &mut err
+                        ),
+                        StrfenceStatus::Ok
+                    );
+                    let (head, tail) = input.as_bytes().split_at(5);
+                    for part in [head, tail] {
+                        assert_eq!(
+                            unsafe { $write(writer, part.as_ptr(), part.len(), &mut err) },
+                            StrfenceStatus::Ok
+                        );
+                    }
+                    assert_eq!(unsafe { $finish(writer, &mut res) }, StrfenceStatus::Ok);
+                    assert_eq!(
+                        res,
+                        StrfenceEncodedWriteResult {
+                            written_bytes: core.written_bytes(),
+                            retained_raw_bytes: core.retained_raw_bytes(),
+                            original_len: core.original_len(),
+                            dropped_bytes: core.dropped_bytes(),
+                            was_truncated: core.was_truncated(),
+                            suffix_applied: core.suffix_applied(),
+                        },
+                        "{params}"
+                    );
+                    assert_eq!(
+                        &dst[..res.written_bytes],
+                        core.text().as_bytes(),
+                        "{params}"
+                    );
+                }
+            }
+
+            // Contracts: strict UTF-8 and non-null, like `strfence_bounded_writer_init`.
+            let mut dst = [b'#'; 8];
+            let base = dst.as_mut_ptr();
+            assert_eq!(
+                init_encoded!($init, writer, base, 8, b"ab\xff", &mut err),
+                StrfenceStatus::InvalidUtf8
+            );
+            assert_eq!((err.valid_up_to, err.error_len), (2, 1));
+            assert_eq!(
+                init_encoded!($init, ptr::null_mut(), base, 8, b".", &mut err),
+                StrfenceStatus::NullPointer
+            );
+            assert_eq!(
+                init_encoded!($init, writer, ptr::null_mut(), 8, b".", &mut err),
+                StrfenceStatus::NullPointer
+            );
+            assert_eq!(
+                init_encoded!($init, writer, base, usize::MAX, b".", &mut err),
+                StrfenceStatus::LengthOverflow
+            );
+            assert_eq!(
+                unsafe { $init(writer, base, 8, ptr::null(), 0, &mut err) },
+                StrfenceStatus::NullPointer
+            );
+            assert_eq!(dst, [b'#'; 8]);
+        };
+    }
+    matches_core!(
+        "json",
+        StrfenceJsonWriter,
+        strfence::stream_encode::BoundedJsonWriter<'_, '_>,
+        strfence_json_writer_init_with_suffix,
+        strfence_json_writer_write,
+        strfence_json_writer_finish
+    );
+    matches_core!(
+        "url",
+        StrfenceUrlWriter,
+        strfence::stream_encode::BoundedUrlWriter<'_, '_>,
+        strfence_url_writer_init_with_suffix,
+        strfence_url_writer_write,
+        strfence_url_writer_finish
+    );
+    matches_core!(
+        "xml",
+        StrfenceXmlWriter,
+        strfence::stream_encode::BoundedXmlWriter<'_, '_>,
+        strfence_xml_writer_init_with_suffix,
+        strfence_xml_writer_write,
+        strfence_xml_writer_finish
+    );
+}
+
+#[test]
+fn sanitized_cstr_writer_reports_had_nul_for_the_retained_output() {
+    let mut err = StrfenceUtf8Error::default();
+    let mut store = aligned_in_place_storage::<12>();
+    let writer = store.as_mut_ptr().cast::<StrfenceCStrWriter>();
+    let mut dst = [0_u8; 8];
+    let mut had_nul = false;
+    let mut res = StrfenceBoundedCStrResult::default();
+    let with_nul = b"abc\0";
+    unsafe {
+        assert_eq!(
+            strfence_cstr_writer_init_with_suffix(
+                writer,
+                dst.as_mut_ptr(),
+                8,
+                true,
+                b"...".as_ptr(),
+                3,
+                &mut err
+            ),
+            StrfenceStatus::Ok
+        );
+        assert_eq!(
+            strfence_cstr_writer_write(writer, with_nul.as_ptr(), with_nul.len(), &mut err),
+            StrfenceStatus::Ok
+        );
+        assert_eq!(
+            strfence_cstr_writer_had_nul(writer, &mut had_nul),
+            StrfenceStatus::Ok
+        );
+        assert!(had_nul, "the replacement is in the output so far");
+        // The overflow backs off to 7 - 3 payload bytes, dropping the only U+FFFD.
+        assert_eq!(
+            strfence_cstr_writer_write(writer, b"de".as_ptr(), 2, &mut err),
+            StrfenceStatus::Ok
+        );
+        assert_eq!(
+            strfence_cstr_writer_had_nul(writer, &mut had_nul),
+            StrfenceStatus::Ok
+        );
+        assert!(!had_nul);
+        assert_eq!(
+            strfence_cstr_writer_finish(writer, &mut res),
+            StrfenceStatus::Ok
+        );
+    }
+    assert_eq!(&dst[..7], b"abc...\0");
+    assert_eq!(
+        res,
+        StrfenceBoundedCStrResult {
+            written_bytes: 6,
+            retained_raw_bytes: 3,
+            original_len: 6,
+            dropped_bytes: 3,
+            was_truncated: true,
+            nul_terminated: true,
+            had_nul: false,
+            suffix_applied: true,
+        }
+    );
+}
+
+// The next two tests push a disjoint chunk AFTER each rejected overlapping one. That is what
+// makes them catch, under Miri, a check that runs only once `&[u8]` has been formed over the lent
+// buffer: the status is then still right, but the next legitimate call is undefined behaviour.
+// Every access goes through one raw pointer, as it does for a C caller.
+
+#[test]
+fn streaming_handles_reject_chunks_overlapping_the_borrowed_buffer() {
+    let mut serr = StrfenceStreamUtf8Error::default();
+    let mut total = 0_u64;
+    let mut store = aligned_in_place_storage::<24>();
+    let mut mem = *b"########ijklmnop";
+    let base = mem.as_mut_ptr();
+
+    let clamper = store.as_mut_ptr().cast::<StrfenceStreamClamper>();
+    let push = |chunk: *const u8, len: usize, serr: &mut StrfenceStreamUtf8Error| unsafe {
+        strfence_stream_clamper_push(clamper, chunk, len, serr)
+    };
+    assert_eq!(
+        unsafe { strfence_stream_clamper_init(clamper, base, 8) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(push(b"XYZ".as_ptr(), 3, &mut serr), StrfenceStatus::Ok);
+    for (offset, len) in [(0, 1), (2, 10), (7, 9), (0, 16)] {
+        assert_eq!(
+            push(unsafe { base.add(offset) }, len, &mut serr),
+            StrfenceStatus::InvalidArgument,
+            "offset {offset} len {len}"
+        );
+    }
+    // An empty chunk touches nothing, wherever it points.
+    assert_eq!(push(base, 0, &mut serr), StrfenceStatus::Ok);
+    // The adjacent bytes are disjoint from the buffer.
+    assert_eq!(
+        push(unsafe { base.add(8) }, 4, &mut serr),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_stream_clamper_total_bytes(clamper, &mut total) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(total, 7, "rejected chunks are not counted");
+    assert_eq!(finish_clamper(clamper, &[b"!"]).1, b"XYZijkl!");
+    // The buffer is no longer lent after `finish`, so the finish state is what is reported.
+    assert_eq!(push(base, 4, &mut serr), StrfenceStatus::StreamFinished);
+    unsafe { strfence_stream_clamper_deinit(clamper) };
+
+    let mut cerr = StrfenceStreamChunkError::default();
+    let mut acc = CollectedChunks::default();
+    let acc_ptr: *mut CollectedChunks = &mut acc;
+    let chunker = store.as_mut_ptr().cast::<StrfenceStreamChunker>();
+    let push = |chunk: *const u8, len: usize, cerr: &mut StrfenceStreamChunkError| unsafe {
+        strfence_stream_chunker_push(
+            chunker,
+            chunk,
+            len,
+            Some(record_chunk),
+            acc_ptr.cast(),
+            cerr,
+        )
+    };
+    assert_eq!(
+        unsafe { strfence_stream_chunker_init(chunker, base, 8, &mut cerr) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(push(b"XYZ".as_ptr(), 3, &mut cerr), StrfenceStatus::Ok);
+    for (offset, len) in [(0, 1), (2, 10), (7, 9), (0, 16)] {
+        assert_eq!(
+            push(unsafe { base.add(offset) }, len, &mut cerr),
+            StrfenceStatus::InvalidArgument,
+            "offset {offset} len {len}"
+        );
+    }
+    assert_eq!(
+        push(unsafe { base.add(8) }, 8, &mut cerr),
+        StrfenceStatus::Ok
+    );
+    assert_eq!(
+        unsafe { strfence_stream_chunker_total_bytes(chunker, &mut total) },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(total, 11);
+    assert_eq!(
+        unsafe {
+            strfence_stream_chunker_finish(chunker, Some(record_chunk), acc_ptr.cast(), &mut cerr)
+        },
+        StrfenceStatus::Ok
+    );
+    // The chunker borrows its buffer until `deinit`, so an overlap is still refused first.
+    assert_eq!(push(base, 4, &mut cerr), StrfenceStatus::InvalidArgument);
+    assert_eq!(
+        push(b"a".as_ptr(), 1, &mut cerr),
+        StrfenceStatus::StreamFinished
+    );
+    unsafe { strfence_stream_chunker_deinit(chunker) };
+    assert_eq!(acc.data, b"XYZijklmnop");
+    assert_eq!(acc.count, 2);
+}
+
+/// `strfence_cstr_writer_init_with_suffix` with `nul_sanitized = false`, in the parameter shape of
+/// the other suffix constructors.
+unsafe fn until_nul_writer_init_with_suffix(
+    writer: *mut StrfenceCStrWriter,
+    dst: *mut u8,
+    dst_len: usize,
+    suffix: *const u8,
+    suffix_len: usize,
+    out_error: *mut StrfenceUtf8Error,
+) -> StrfenceStatus {
+    unsafe {
+        strfence_cstr_writer_init_with_suffix(
+            writer, dst, dst_len, false, suffix, suffix_len, out_error,
+        )
+    }
+}
+
+/// Runs `$check!` once per in-place writer with its handle type, its suffix constructor, its
+/// write and finish shims, its result type, and its accessors with the type each one writes.
+macro_rules! for_each_writer {
+    ($check:ident) => {
+        $check!(
+            StrfenceJsonWriter,
+            strfence_json_writer_init_with_suffix,
+            strfence_json_writer_write,
+            strfence_json_writer_finish,
+            StrfenceEncodedWriteResult,
+            [
+                strfence_json_writer_capacity: usize,
+                strfence_json_writer_written_bytes: usize,
+                strfence_json_writer_retained_raw_bytes: usize,
+                strfence_json_writer_original_len: usize,
+                strfence_json_writer_was_truncated: bool
+            ]
+        );
+        $check!(
+            StrfenceUrlWriter,
+            strfence_url_writer_init_with_suffix,
+            strfence_url_writer_write,
+            strfence_url_writer_finish,
+            StrfenceEncodedWriteResult,
+            [
+                strfence_url_writer_capacity: usize,
+                strfence_url_writer_written_bytes: usize,
+                strfence_url_writer_retained_raw_bytes: usize,
+                strfence_url_writer_original_len: usize,
+                strfence_url_writer_was_truncated: bool
+            ]
+        );
+        $check!(
+            StrfenceXmlWriter,
+            strfence_xml_writer_init_with_suffix,
+            strfence_xml_writer_write,
+            strfence_xml_writer_finish,
+            StrfenceEncodedWriteResult,
+            [
+                strfence_xml_writer_capacity: usize,
+                strfence_xml_writer_written_bytes: usize,
+                strfence_xml_writer_retained_raw_bytes: usize,
+                strfence_xml_writer_original_len: usize,
+                strfence_xml_writer_was_truncated: bool
+            ]
+        );
+        $check!(
+            StrfenceCStrWriter,
+            until_nul_writer_init_with_suffix,
+            strfence_cstr_writer_write,
+            strfence_cstr_writer_finish,
+            StrfenceBoundedCStrResult,
+            [
+                strfence_cstr_writer_capacity: usize,
+                strfence_cstr_writer_payload_capacity: usize,
+                strfence_cstr_writer_written_bytes: usize,
+                strfence_cstr_writer_retained_raw_bytes: usize,
+                strfence_cstr_writer_original_len: usize,
+                strfence_cstr_writer_was_truncated: bool,
+                strfence_cstr_writer_had_nul: bool
+            ]
+        );
+        $check!(
+            StrfenceBoundedWriter,
+            strfence_bounded_writer_init,
+            strfence_bounded_writer_write,
+            strfence_bounded_writer_finish,
+            StrfenceBoundedWriteResult,
+            [
+                strfence_bounded_writer_capacity: usize,
+                strfence_bounded_writer_original_len: usize,
+                strfence_bounded_writer_was_truncated: bool
+            ]
+        );
+    };
+}
+
+#[test]
+fn writers_reject_input_and_suffix_overlapping_dst() {
+    macro_rules! check {
+        ($handle:ident, $init:ident, $write:ident, $finish:ident, $result:ident, $accessors:tt) => {{
+            let what = stringify!($handle);
+            let mut err = StrfenceUtf8Error::default();
+            let mut store = aligned_in_place_storage::<12>();
+            let writer = store.as_mut_ptr().cast::<$handle>();
+            let mut mem = *b"##\xff\xff\xff\xff\xff\xffcd..####";
+            let base = mem.as_mut_ptr();
+            let mut init = |dst: *mut u8, dst_len: usize, suffix: *const u8, suffix_len: usize| unsafe {
+                let status = $init(writer, dst, dst_len, suffix, suffix_len, &mut err);
+                assert_eq!(err, StrfenceUtf8Error::default(), "{what}");
+                status
+            };
+            // A suffix anywhere inside `dst` is refused, whatever bytes it holds; one starting
+            // right after it is not.
+            for (offset, len) in [(0, 1), (2, 1), (7, 2), (0, 16)] {
+                assert_eq!(
+                    init(base, 8, unsafe { base.add(offset) }, len),
+                    StrfenceStatus::InvalidArgument,
+                    "{what} suffix offset {offset} len {len}"
+                );
+            }
+            assert_eq!(
+                init(base, 10, base.wrapping_add(10), 2),
+                StrfenceStatus::Ok,
+                "{what}"
+            );
+            // Nor is one that ends where `dst` starts.
+            assert_eq!(
+                init(base.wrapping_add(2), 8, base, 2),
+                StrfenceStatus::Ok,
+                "{what}"
+            );
+            // `dst` is re-lent, with the suffix apart from it.
+            assert_eq!(
+                init(base, 8, b"..".as_ptr(), 2),
+                StrfenceStatus::Ok,
+                "{what}"
+            );
+
+            let write = |input: *const u8, len: usize| unsafe {
+                $write(writer, input, len, ptr::null_mut())
+            };
+            assert_eq!(write(b"ab".as_ptr(), 2), StrfenceStatus::Ok, "{what}");
+            for (offset, len) in [(0, 1), (2, 4), (7, 2), (0, 16)] {
+                assert_eq!(
+                    write(unsafe { base.add(offset) }, len),
+                    StrfenceStatus::InvalidArgument,
+                    "{what} input offset {offset} len {len}"
+                );
+            }
+            assert_eq!(write(base, 0), StrfenceStatus::Ok, "{what}");
+            assert_eq!(
+                write(unsafe { base.add(8) }, 2),
+                StrfenceStatus::Ok,
+                "{what}"
+            );
+            let mut res = $result::default();
+            assert_eq!(unsafe { $finish(writer, &mut res) }, StrfenceStatus::Ok);
+            assert_eq!((res.written_bytes, res.original_len), (4, 4), "{what}");
+            assert_eq!(&mem[..4], b"abcd", "{what}");
+        }};
+    }
+    for_each_writer!(check);
+}
+
+#[test]
+fn finished_writers_report_stream_finished_and_leave_dst_alone() {
+    macro_rules! check {
+        (
+            $handle:ident, $init:ident, $write:ident, $finish:ident, $result:ident,
+            [$($accessor:ident: $ty:ty),+]
+        ) => {{
+            let what = stringify!($handle);
+            let mut err = StrfenceUtf8Error::default();
+            let mut store = aligned_in_place_storage::<12>();
+            let writer = store.as_mut_ptr().cast::<$handle>();
+            let mut dst = [0_u8; 8];
+            let base = dst.as_mut_ptr();
+            let init = || unsafe { $init(writer, base, 8, b"".as_ptr(), 0, ptr::null_mut()) };
+            assert_eq!(init(), StrfenceStatus::Ok);
+            assert_eq!(
+                unsafe { $write(writer, b"abc".as_ptr(), 3, &mut err) },
+                StrfenceStatus::Ok
+            );
+            let mut res = $result::default();
+            assert_eq!(unsafe { $finish(writer, &mut res) }, StrfenceStatus::Ok);
+
+            // The caller owns `dst` again; no later call may write through the dead writer.
+            unsafe { base.write_bytes(b'#', 8) };
+            let mut second = $result::default();
+            assert_eq!(
+                unsafe { $write(writer, b"defgh".as_ptr(), 5, &mut err) },
+                StrfenceStatus::StreamFinished,
+                "{what}"
+            );
+            assert_eq!(
+                unsafe { $finish(writer, &mut second) },
+                StrfenceStatus::StreamFinished,
+                "{what}"
+            );
+            assert_eq!(second, $result::default(), "{what}");
+            $(
+                let mut out = <$ty>::default();
+                assert_eq!(
+                    unsafe { $accessor(writer, &mut out) },
+                    StrfenceStatus::StreamFinished,
+                    stringify!($accessor)
+                );
+            )+
+            assert_eq!(unsafe { base.cast::<[u8; 8]>().read() }, [b'#'; 8], "{what}");
+
+            // The storage can host a new writer.
+            assert_eq!(init(), StrfenceStatus::Ok);
+            assert_eq!(
+                unsafe { $write(writer, b"xy".as_ptr(), 2, &mut err) },
+                StrfenceStatus::Ok
+            );
+            assert_eq!(unsafe { $finish(writer, &mut second) }, StrfenceStatus::Ok);
+            assert_eq!(second.written_bytes, 2, "{what}");
+            assert_eq!(&dst[..2], b"xy", "{what}");
+        }};
+    }
+    for_each_writer!(check);
+}
+
+#[test]
+fn clamper_constructors_reject_a_suffix_inside_the_prefix_buffer() {
+    let mut err = StrfenceUtf8Error::default();
+    let mut store = aligned_in_place_storage::<24>();
+    let handle = store.as_mut_ptr().cast::<StrfenceStreamClamper>();
+    // The bytes of a refused suffix do not matter: it is not read.
+    let mut mem = *b"##\xff\xff\xff\xff\xff\xff..";
+    let base = mem.as_mut_ptr();
+    for (offset, len) in [(0, 1), (2, 1), (7, 2), (0, 10)] {
+        assert_eq!(
+            unsafe {
+                strfence_stream_clamper_init_with_suffix(
+                    handle,
+                    base,
+                    8,
+                    base.add(offset),
+                    len,
+                    &mut err,
+                )
+            },
+            StrfenceStatus::InvalidArgument,
+            "offset {offset} len {len}"
+        );
+        assert_eq!(err, StrfenceUtf8Error::default());
+    }
+    // A suffix that ends where the buffer starts is disjoint from it.
+    assert_eq!(
+        unsafe {
+            strfence_stream_clamper_init_with_suffix(handle, base.add(2), 8, base, 2, &mut err)
+        },
+        StrfenceStatus::Ok
+    );
+    unsafe { strfence_stream_clamper_deinit(handle) };
+    // So is one that starts where the buffer ends.
+    assert_eq!(
+        unsafe {
+            strfence_stream_clamper_init_with_suffix(handle, base, 8, base.add(8), 2, &mut err)
+        },
+        StrfenceStatus::Ok
+    );
+    assert_eq!(finish_clamper(handle, &[b"abcdefghij"]).1, b"abcdef..");
+    unsafe { strfence_stream_clamper_deinit(handle) };
+}
+
+#[test]
+fn a_callback_push_delivers_the_chunks_queued_in_pull_mode_first() {
+    let chunker = unsafe { strfence_stream_chunker_new(4, ptr::null_mut(), ptr::null_mut()) };
+    let mut collected: Vec<String> = Vec::new();
+    let ctx = (&raw mut collected).cast::<core::ffi::c_void>();
+    let pull: StrfenceChunkCallback = None;
+    for (chunk, cb) in [(b"abcdefghij", pull), (b"klmnopqrst", Some(collect_chunk))] {
+        assert_eq!(
+            unsafe {
+                strfence_stream_chunker_push(
+                    chunker,
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    cb,
+                    ctx,
+                    ptr::null_mut(),
+                )
+            },
+            StrfenceStatus::Ok
+        );
+    }
+    assert_eq!(collected, ["abcd", "efgh", "ijkl", "mnop", "qrst"]);
+    unsafe { strfence_stream_chunker_free(chunker) };
+}
+
+#[test]
+fn optional_out_parameters_may_be_null() {
+    use StrfenceStatus::{CharacterTooWide, InvalidUtf8, Ok};
+    let none = ptr::null_mut();
+    let (bad, crab) = (b"ab\xff".as_ptr(), "🦀".as_ptr());
+    let mut res = StrfenceClampResult::default();
+    let mut cursor = core::mem::MaybeUninit::<StrfenceChunkCursor>::uninit();
+    let cursor = cursor.as_mut_ptr();
+    unsafe {
+        // Every failure here has a detail to report and no place to put it.
+        let validator = strfence_utf8_validator_new();
+        let failed = [
+            strfence_truncate_utf8(bad, 3, 9, &mut res, none),
+            strfence_chunk_utf8_init(cursor, bad, 3, 3, none.cast()),
+            strfence_utf8_validator_push(validator, bad, 3, none.cast()),
+        ];
+        assert_eq!(failed, [InvalidUtf8; 3]);
+        strfence_utf8_validator_free(validator);
+        assert_eq!(
+            strfence_chunk_utf8_init(cursor, crab, 4, 3, none.cast()),
+            CharacterTooWide
+        );
+        assert!(strfence_stream_chunker_new(3, none.cast(), none.cast()).is_null());
+
+        let validator = strfence_utf8_validator_new();
+        assert_eq!(
+            strfence_utf8_validator_finish(validator, none.cast(), none.cast()),
+            Ok
+        );
+        strfence_utf8_validator_free(validator);
+        strfence_stream_chunker_deinit(none.cast());
+    }
+}
+
+#[test]
+fn null_and_misaligned_pointers_are_refused_by_every_family() {
+    use StrfenceStatus::{InvalidArgument, NullPointer, Ok};
+    let none = ptr::null_mut::<core::ffi::c_void>();
+    let input = b"abc".as_ptr();
+    let mut dst = [0_u8; 8];
+    let dst = dst.as_mut_ptr();
+    let mut slot = aligned_in_place_storage::<24>();
+    let slot = slot.as_mut_ptr();
+
+    let mut backing = aligned_in_place_storage::<32>();
+    let bad_err = misaligned_ptr::<StrfenceUtf8Error>(&mut backing);
+    let bad_cursor_err = misaligned_ptr::<StrfenceChunkError>(&mut backing);
+    let bad_stream_err = misaligned_ptr::<StrfenceStreamUtf8Error>(&mut backing);
+    let bad_chunk_err = misaligned_ptr::<StrfenceStreamChunkError>(&mut backing);
+    let bad_status = misaligned_ptr::<StrfenceStatus>(&mut backing);
+    let bad_total = misaligned_ptr::<u64>(&mut backing);
+    let bad_cursor = misaligned_ptr::<StrfenceChunkCursor>(&mut backing);
+    let bad_clamper = misaligned_ptr::<StrfenceStreamClamper>(&mut backing);
+
+    let (mut len, mut has, mut status) = (0, false, Ok);
+    let mut res = StrfenceClampResult::default();
+    let mut json = StrfenceEscapedClampResult::default();
+    let mut written = StrfenceEscapedWriteResult::default();
+    let mut summary = StrfenceStreamClampResult::default();
+    let mut cursor = core::mem::MaybeUninit::<StrfenceChunkCursor>::uninit();
+    let mut span = core::mem::MaybeUninit::<StrfenceChunkSpan>::uninit();
+    let (cursor, span) = (cursor.as_mut_ptr(), span.as_mut_ptr());
+    unsafe {
+        let validator = strfence_utf8_validator_new();
+        let clamper = strfence_stream_clamper_new(4);
+        let chunker = strfence_stream_chunker_new(4, none.cast(), none.cast());
+        let misaligned = [
+            strfence_truncate_utf8(input, 3, 9, &mut res, bad_err),
+            strfence_floor_char_boundary(input, 3, 1, &mut len, bad_err),
+            strfence_json_clamp(input, 3, 9, &mut json, bad_err),
+            strfence_json_write_into(dst, 8, input, 3, &mut written, bad_err),
+            strfence_chunk_utf8_init(cursor, input, 3, 4, bad_cursor_err),
+            strfence_chunk_cursor_next(bad_cursor, span, &mut has),
+            strfence_utf8_validator_push(validator, input, 3, bad_stream_err),
+            strfence_utf8_validator_finish(validator, none.cast(), bad_stream_err),
+            strfence_utf8_validator_finish(validator, bad_total, none.cast()),
+            strfence_stream_clamper_max_bytes(bad_clamper, &mut len),
+            strfence_stream_clamper_push(clamper, input, 3, bad_stream_err),
+            strfence_stream_clamper_finish(clamper, &mut summary, bad_stream_err),
+            strfence_stream_clamper_init_with_suffix(slot.cast(), dst, 8, input, 0, bad_err),
+            strfence_stream_clamper_init_alloc_with_suffix(slot.cast(), 8, input, 0, bad_err),
+            strfence_stream_chunker_push(chunker, input, 3, None, none, bad_chunk_err),
+            strfence_stream_chunker_flush(chunker, None, none, bad_chunk_err),
+            strfence_stream_chunker_finish(chunker, None, none, bad_chunk_err),
+            strfence_stream_chunker_init(slot.cast(), dst, 8, bad_chunk_err),
+            strfence_stream_chunker_init_alloc(slot.cast(), 8, none.cast(), bad_chunk_err),
+            strfence_stream_chunker_init_alloc(slot.cast(), 8, &mut status, bad_chunk_err),
+            strfence_stream_chunker_init_alloc(slot.cast(), 8, bad_status, none.cast()),
+        ];
+        assert_eq!(misaligned, [InvalidArgument; 21]);
+        assert_eq!(status, InvalidArgument, "`out_status` repeats the result");
+        let null = [
+            strfence_json_write_into(none.cast(), 0, input, 3, &mut written, none.cast()),
+            strfence_chunk_cursor_next(none.cast(), span, &mut has),
+            strfence_stream_clamper_copy(clamper, none.cast(), 0, &mut len),
+            strfence_stream_clamper_finish(clamper, none.cast(), none.cast()),
+            strfence_stream_chunker_init(slot.cast(), none.cast(), 8, none.cast()),
+            strfence_stream_chunker_init_alloc(none.cast(), 8, none.cast(), none.cast()),
+            strfence_cstr_writer_init(none.cast(), dst, 8, false),
+        ];
+        assert_eq!(null, [NullPointer; 7]);
+        // No refused `finish` consumed its handle.
+        let finished = [
+            strfence_utf8_validator_finish(validator, none.cast(), none.cast()),
+            strfence_stream_clamper_finish(clamper, &mut summary, none.cast()),
+        ];
+        assert_eq!(finished, [Ok; 2]);
+        strfence_utf8_validator_free(validator);
+        strfence_stream_clamper_free(clamper);
+        strfence_stream_chunker_free(chunker);
+    }
+    assert_eq!(backing, [0; 32], "a misaligned pointer is never written");
+}
+
+#[test]
+fn writers_refuse_null_and_misaligned_pointers() {
+    use StrfenceStatus::{InvalidArgument, NullPointer, Ok};
+    macro_rules! check {
+        ($handle:ident, $init:ident, $write:ident, $finish:ident, $result:ident, $accessors:tt) => {{
+            let what = stringify!($handle);
+            let none = ptr::null_mut::<core::ffi::c_void>();
+            let mut backing = aligned_in_place_storage::<16>();
+            let bad_writer = misaligned_ptr::<$handle>(&mut backing);
+            let bad_err = misaligned_ptr::<StrfenceUtf8Error>(&mut backing);
+            let bad_res = misaligned_ptr::<$result>(&mut backing);
+            let mut store = aligned_in_place_storage::<12>();
+            let writer = store.as_mut_ptr().cast::<$handle>();
+            let (mut dst, input) = ([0_u8; 8], b"abc".as_ptr());
+            let dst = dst.as_mut_ptr();
+            let mut res = $result::default();
+            unsafe {
+                assert_eq!($init(writer, dst, 8, input, 0, none.cast()), Ok, "{what}");
+                let misaligned = [
+                    $init(bad_writer, dst, 8, input, 0, none.cast()),
+                    $init(writer, dst, 8, input, 0, bad_err),
+                    $write(bad_writer, input, 3, none.cast()),
+                    $write(writer, input, 3, bad_err),
+                    $finish(bad_writer, &mut res),
+                    $finish(writer, bad_res),
+                ];
+                assert_eq!(misaligned, [InvalidArgument; 6], "{what}");
+                let null = [
+                    $init(none.cast(), dst, 8, input, 0, none.cast()),
+                    $init(writer, none.cast(), 0, input, 0, none.cast()),
+                    $write(none.cast(), input, 3, none.cast()),
+                    $finish(none.cast(), &mut res),
+                    $finish(writer, none.cast()),
+                ];
+                assert_eq!(null, [NullPointer; 5], "{what}");
+                // No refused `finish` consumed the writer.
+                assert_eq!($finish(writer, &mut res), Ok, "{what}");
+            }
+            assert_eq!(backing, [0; 16], "{what}");
+        }};
+    }
+    for_each_writer!(check);
+}
+
+#[test]
+fn lengths_above_ptrdiff_max_and_wrapping_ranges_are_length_overflow() {
+    let none = ptr::null_mut::<core::ffi::c_void>();
+    let input = b"..".as_ptr();
+    let mut buf = [0_u8; 8];
+    let mut slot = aligned_in_place_storage::<24>();
+    let slot = slot.as_mut_ptr();
+    let mut res = StrfenceClampResult::default();
+    let mut json = StrfenceEscapedWriteResult::default();
+    let mut written = 0;
+    // An empty text needs no byte of `dst`, yet its length is checked all the same.
+    let clamper = strfence_stream_clamper_new(4);
+    finish_clamper(clamper, &[]);
+    // The first range is only too long and the second one only wraps. Neither is dereferenced.
+    let high = ptr::without_provenance_mut::<u8>(usize::MAX - 3);
+    for (at, len) in [(buf.as_mut_ptr(), isize::MAX as usize + 1), (high, 8)] {
+        let statuses = unsafe {
+            [
+                strfence_truncate_utf8(at, len, 4, &mut res, none.cast()),
+                strfence_json_write_into(at, len, input, 2, &mut json, none.cast()),
+                strfence_stream_clamper_copy(clamper, at, len, &mut written),
+                strfence_stream_clamper_init_with_suffix(
+                    slot.cast(),
+                    at,
+                    len,
+                    input,
+                    2,
+                    none.cast(),
+                ),
+                strfence_stream_chunker_init(slot.cast(), at, len, none.cast()),
+                strfence_json_writer_init_with_suffix(slot.cast(), at, len, input, 2, none.cast()),
+                until_nul_writer_init_with_suffix(slot.cast(), at, len, input, 2, none.cast()),
+                strfence_bounded_writer_init(slot.cast(), at, len, input, 2, none.cast()),
+            ]
+        };
+        assert_eq!(statuses, [StrfenceStatus::LengthOverflow; 8], "len {len}");
+    }
+    unsafe { strfence_stream_clamper_free(clamper) };
+}
+
+#[test]
+fn rust_storage_constants_match_the_header() {
+    let header = include_str!("../include/strfence.h");
+    for (name, value) in [
+        ("UTF8_VALIDATOR_SIZE", UTF8_VALIDATOR_STORAGE_SIZE),
+        ("UTF8_VALIDATOR_ALIGN", UTF8_VALIDATOR_STORAGE_ALIGN),
+        ("STREAM_CLAMPER_SIZE", STREAM_CLAMPER_STORAGE_SIZE),
+        ("STREAM_CLAMPER_ALIGN", STREAM_CLAMPER_STORAGE_ALIGN),
+        ("STREAM_CHUNKER_SIZE", STREAM_CHUNKER_STORAGE_SIZE),
+        ("STREAM_CHUNKER_ALIGN", STREAM_CHUNKER_STORAGE_ALIGN),
+        ("WRITER_SIZE", WRITER_STORAGE_SIZE),
+        ("WRITER_ALIGN", WRITER_STORAGE_ALIGN),
+    ] {
+        let literal = define_value(header, &format!("STRFENCE_{name}_LITERAL"));
+        assert_eq!(literal.parse(), Ok(value), "{name}");
+    }
 }

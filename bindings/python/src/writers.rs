@@ -1,52 +1,64 @@
 //! Incremental bounded and encoded writers over owned, fixed-capacity buffers.
 //!
-//! Each Python class owns one heap-stable buffer and a core `core::fmt::Write` adapter
-//! borrowing it for `'static` (dropped before the buffer is released). Writes release the
+//! Each Python class owns one heap-stable buffer, a heap-stable suffix and a core
+//! `core::fmt::Write` adapter borrowing both for `'static` (dropped before them). Writes release the
 //! GIL around the core `write_str`; `finish()` consumes the writer and returns an owned
 //! result object.
 
 use core::fmt::Write;
-use core::ptr::NonNull;
 
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyString};
+use pyo3::types::PyString;
 
 use strfence::stream_encode::{
     BoundedCStrWriter, BoundedJsonWriter, BoundedUrlWriter, BoundedXmlWriter,
 };
 
 use crate::error::StreamFinishedError;
-use crate::input::with_validated_str;
-use crate::results::{BoundedCStrResult, BoundedWriteResult, EncodedWriteResult};
-use crate::stream::{allocate_buffer, free_buffer};
+use crate::input::{extract_suffix, with_validated_str};
+use crate::results::{
+    BoundedCStrResult, BoundedWriteResult, EncodedWriteResult, new_py_bytes, new_py_str,
+};
+use crate::scratch::{Stable, zeroed_buffer};
 
-/// Owns a heap-stable buffer and a core writer borrowing it for `'static`.
+/// Owns a heap-stable buffer and suffix, and a core writer borrowing them for `'static`.
 pub struct WriterState<W> {
+    // Declared first: fields drop in order, so the borrows end before the allocations are freed.
     inner: Option<W>,
-    buf_ptr: NonNull<[u8]>,
+    _buf: Stable<[u8]>,
+    suffix: Stable<str>,
 }
 
 impl<W> WriterState<W> {
-    /// Allocates `capacity` zeroed bytes and constructs the core writer over them.
+    /// Allocates `capacity` zeroed bytes and constructs the core writer over them and `suffix`.
     pub fn new(
         capacity: usize,
         what: &str,
-        build: impl FnOnce(&'static mut [u8]) -> W,
+        suffix: Box<str>,
+        build: impl FnOnce(&'static mut [u8], &'static str) -> W,
     ) -> PyResult<Self> {
         if capacity > isize::MAX as usize {
             return Err(PyOverflowError::new_err(format!(
                 "{what} capacity exceeds isize::MAX"
             )));
         }
-        let buf_ptr = allocate_buffer(capacity, what)?;
-        // SAFETY: `buf_ptr` stays at a fixed heap address until `Drop`, which drops `inner`
-        // (releasing the borrow) before freeing the buffer.
-        let buf: &'static mut [u8] = unsafe { &mut *buf_ptr.as_ptr() };
+        let mut buf = zeroed_buffer(capacity, what)?;
+        let suffix = Stable::new(suffix);
+        // SAFETY: `inner` drops before `buf` and `suffix`, and nothing else ever borrows `buf`.
+        let inner = unsafe { build(buf.borrow_mut(), suffix.borrow()) };
         Ok(Self {
-            inner: Some(build(buf)),
-            buf_ptr,
+            inner: Some(inner),
+            _buf: buf,
+            suffix,
         })
+    }
+
+    /// Copies the configured suffix into a new Python `str`.
+    fn suffix(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        // SAFETY: The borrow ends with this call.
+        let suffix = unsafe { self.suffix.borrow() };
+        Ok(new_py_str(py, suffix.as_bytes())?.unbind())
     }
 
     /// Returns the live writer, or the `StreamFinishedError` after `finish()`.
@@ -71,15 +83,6 @@ impl<W> WriterState<W> {
     }
 }
 
-impl<W> Drop for WriterState<W> {
-    fn drop(&mut self) {
-        // Drop `inner` first so the `'static` borrow ends before the buffer is freed.
-        self.inner = None;
-        // SAFETY: No live borrow of the buffer remains after `inner` was dropped.
-        unsafe { free_buffer(self.buf_ptr) };
-    }
-}
-
 /// Feeds `data` to `writer` with the GIL released; validates byte buffers before any write.
 fn write_input<W: Write + Send>(
     py: Python<'_>,
@@ -96,8 +99,8 @@ fn finished_error() -> PyErr {
 }
 
 /// Generates an incremental encoded writer class (`JsonWriter`, `UrlWriter`, `XmlWriter`)
-/// with a uniform surface: `capacity`, `written_bytes`, `retained_raw_bytes`, `original_len`,
-/// `was_truncated`, `write(data)`, `finish()`.
+/// with a uniform surface: `capacity`, `suffix`, `written_bytes`, `retained_raw_bytes`,
+/// `original_len`, `was_truncated`, `write(data)`, `finish()`.
 macro_rules! encoded_writer {
     ($name:ident, $core:ty, $module:literal, $what:literal, $doc:literal) => {
         #[doc = $doc]
@@ -106,19 +109,22 @@ macro_rules! encoded_writer {
             state: WriterState<$core>,
         }
 
-        // SAFETY: The writer owns its buffer exclusively; PyO3 enforces exclusive `&mut`
-        // access via `PyClassGuardMut` across Python threads.
-        unsafe impl Send for $name {}
-        // SAFETY: Shared `&Self` access only reads metadata; mutation requires `&mut`.
-        unsafe impl Sync for $name {}
-
         #[pymethods]
         impl $name {
             /// Creates a writer that encodes into an owned buffer of exactly `capacity` bytes.
+            ///
+            /// `suffix` is appended verbatim, not encoded, only when the encoded output
+            /// overflows `capacity`, and only then is room reserved for it. A suffix longer
+            /// than `capacity` is never appended, and overflowing output then retains nothing.
             #[new]
-            fn new(capacity: usize) -> PyResult<Self> {
+            #[pyo3(signature = (capacity, suffix = Box::default()))]
+            #[pyo3(text_signature = "(capacity, suffix='')")]
+            fn new(
+                capacity: usize,
+                #[pyo3(from_py_with = extract_suffix)] suffix: Box<str>,
+            ) -> PyResult<Self> {
                 Ok(Self {
-                    state: WriterState::new(capacity, $what, <$core>::new)?,
+                    state: WriterState::new(capacity, $what, suffix, <$core>::with_suffix)?,
                 })
             }
 
@@ -126,6 +132,12 @@ macro_rules! encoded_writer {
             #[getter]
             fn capacity(&self) -> usize {
                 self.state.peek().map_or(0, <$core>::capacity)
+            }
+
+            /// The configured truncation suffix (appended only when output overflows `capacity`).
+            #[getter]
+            fn suffix(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+                self.state.suffix(py)
             }
 
             /// Encoded bytes written so far.
@@ -153,27 +165,31 @@ macro_rules! encoded_writer {
             }
 
             /// Appends the encoded form of `data`, stopping atomically at the first scalar
-            /// or escape sequence that no longer fits.
+            /// or escape sequence that no longer fits and reserving room for `suffix` only
+            /// from that point on.
             fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
                 let writer = self.state.writer()?;
                 write_input(py, writer, data)
             }
 
-            /// Finalizes the encoded output and closes the writer.
+            /// Finalizes the encoded output, appending the suffix when applicable, and closes
+            /// the writer.
             ///
             /// After `finish()` the writer is consumed: `capacity`, `written_bytes`,
             /// `retained_raw_bytes` and `original_len` read 0, `was_truncated` reads `False`,
-            /// and the byte accounting lives on the returned result.
+            /// and the byte accounting lives on the returned result; `suffix` keeps reporting
+            /// its configured value.
             fn finish(&mut self, py: Python<'_>) -> PyResult<EncodedWriteResult> {
                 let writer = self.state.take()?;
                 let res = writer.finish();
-                let bytes = PyBytes::new(py, res.text().as_bytes());
+                let bytes = new_py_bytes(py, res.text().as_bytes())?;
                 Ok(EncodedWriteResult::from_encoded_bytes(
                     py,
                     bytes,
                     res.retained_raw_bytes(),
                     res.original_len(),
                     res.was_truncated(),
+                    res.suffix_applied(),
                 ))
             }
 
@@ -197,55 +213,53 @@ macro_rules! encoded_writer {
 
 encoded_writer!(
     JsonWriter,
-    BoundedJsonWriter<'static>,
+    BoundedJsonWriter<'static, 'static>,
     "strfence._strfence",
     "JSON writer",
-    "Incremental RFC 8259 JSON-escaping bounded writer over an owned buffer."
+    "Incremental RFC 8259 JSON-escaping bounded writer with an optional truncation suffix."
 );
 encoded_writer!(
     UrlWriter,
-    BoundedUrlWriter<'static>,
+    BoundedUrlWriter<'static, 'static>,
     "strfence._strfence",
     "URL writer",
-    "Incremental RFC 3986 percent-encoding bounded writer over an owned buffer."
+    "Incremental RFC 3986 percent-encoding bounded writer with an optional truncation suffix."
 );
 encoded_writer!(
     XmlWriter,
-    BoundedXmlWriter<'static>,
+    BoundedXmlWriter<'static, 'static>,
     "strfence._strfence",
     "XML writer",
-    "Incremental XML/HTML-escaping bounded writer over an owned buffer."
+    "Incremental XML/HTML-escaping bounded writer with an optional truncation suffix."
 );
 
 /// Incremental bounded UTF-8 writer with an optional truncation suffix.
 #[pyclass(module = "strfence._strfence")]
 pub struct BoundedWriter {
-    // Declared first so the core writer (borrowing `suffix`) drops before `suffix` is freed.
     state: WriterState<strfence::writer::BoundedWriter<'static, 'static>>,
-    suffix: Box<str>,
 }
-
-// SAFETY: The writer owns its buffer exclusively; PyO3 enforces exclusive `&mut` access
-// via `PyClassGuardMut` across Python threads.
-unsafe impl Send for BoundedWriter {}
-// SAFETY: Shared `&Self` access only reads metadata; mutation requires `&mut`.
-unsafe impl Sync for BoundedWriter {}
 
 #[pymethods]
 impl BoundedWriter {
     /// Creates a bounded UTF-8 writer of exactly `capacity` bytes with an optional truncation
     /// `suffix` appended only when output overflows the capacity.
     #[new]
-    #[pyo3(signature = (capacity, suffix = ""))]
-    fn new(capacity: usize, suffix: &str) -> PyResult<Self> {
-        let suffix: Box<str> = Box::from(suffix);
-        let state = WriterState::new(capacity, "bounded writer", |buf| {
-            // SAFETY: `suffix` lives in `self.suffix` and is dropped after `state`, so the
-            // borrowed `&'static str` never outlives its allocation.
-            let suffix_ref: &'static str = unsafe { &*(&*suffix as *const str) };
-            strfence::writer::BoundedWriter::with_suffix(buf, suffix_ref)
-        })?;
-        Ok(Self { state, suffix })
+    #[pyo3(
+        signature = (capacity, suffix = Box::default()),
+        text_signature = "(capacity, suffix='')"
+    )]
+    fn new(
+        capacity: usize,
+        #[pyo3(from_py_with = extract_suffix)] suffix: Box<str>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            state: WriterState::new(
+                capacity,
+                "bounded writer",
+                suffix,
+                strfence::writer::BoundedWriter::with_suffix,
+            )?,
+        })
     }
 
     #[getter]
@@ -257,8 +271,8 @@ impl BoundedWriter {
 
     /// The configured truncation suffix (appended only when output overflows `capacity`).
     #[getter]
-    fn suffix(&self, py: Python<'_>) -> Py<PyString> {
-        PyString::new(py, &self.suffix).unbind()
+    fn suffix(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.state.suffix(py)
     }
 
     /// Total formatted bytes passed to the writer, including dropped bytes.
@@ -291,7 +305,7 @@ impl BoundedWriter {
     fn finish(&mut self, py: Python<'_>) -> PyResult<BoundedWriteResult> {
         let writer = self.state.take()?;
         let res = writer.finish();
-        let bytes = PyBytes::new(py, res.text().as_bytes());
+        let bytes = new_py_bytes(py, res.text().as_bytes())?;
         Ok(BoundedWriteResult::from_encoded_bytes(
             py,
             bytes,
@@ -319,17 +333,9 @@ impl BoundedWriter {
 /// Incremental NUL-terminated C-FFI bounded writer with an optional truncation suffix.
 #[pyclass(module = "strfence._strfence")]
 pub struct CStrWriter {
-    // Declared first so the core writer (borrowing `suffix`) drops before `suffix` is freed.
     state: WriterState<BoundedCStrWriter<'static, 'static>>,
-    suffix: Box<str>,
     nul_sanitized: bool,
 }
-
-// SAFETY: The writer owns its buffer exclusively; PyO3 enforces exclusive `&mut` access
-// via `PyClassGuardMut` across Python threads.
-unsafe impl Send for CStrWriter {}
-// SAFETY: Shared `&Self` access only reads metadata; mutation requires `&mut`.
-unsafe impl Sync for CStrWriter {}
 
 #[pymethods]
 impl CStrWriter {
@@ -340,25 +346,25 @@ impl CStrWriter {
     /// suffix fits it; its room is reserved only once output overflows. `suffix` must not
     /// contain `\0`.
     #[new]
-    #[pyo3(signature = (capacity, nul_sanitized = false, suffix = ""))]
-    fn new(capacity: usize, nul_sanitized: bool, suffix: &str) -> PyResult<Self> {
+    #[pyo3(
+        signature = (capacity, nul_sanitized = false, suffix = Box::default()),
+        text_signature = "(capacity, nul_sanitized=False, suffix='')"
+    )]
+    fn new(
+        capacity: usize,
+        nul_sanitized: bool,
+        #[pyo3(from_py_with = extract_suffix)] suffix: Box<str>,
+    ) -> PyResult<Self> {
         if suffix.as_bytes().contains(&0) {
             return Err(PyValueError::new_err("suffix must not contain NUL"));
         }
-        let suffix: Box<str> = Box::from(suffix);
-        let state = WriterState::new(capacity, "C string writer", |buf| {
-            // SAFETY: `suffix` lives in `self.suffix` and is dropped after `state`, so the
-            // borrowed `&'static str` never outlives its allocation.
-            let suffix_ref: &'static str = unsafe { &*(&*suffix as *const str) };
-            if nul_sanitized {
-                BoundedCStrWriter::nul_sanitized_with_suffix(buf, suffix_ref)
-            } else {
-                BoundedCStrWriter::until_nul_with_suffix(buf, suffix_ref)
-            }
-        })?;
+        let build = if nul_sanitized {
+            BoundedCStrWriter::nul_sanitized_with_suffix
+        } else {
+            BoundedCStrWriter::until_nul_with_suffix
+        };
         Ok(Self {
-            state,
-            suffix,
+            state: WriterState::new(capacity, "C string writer", suffix, build)?,
             nul_sanitized,
         })
     }
@@ -380,8 +386,8 @@ impl CStrWriter {
     /// The configured truncation suffix (appended only when the payload capacity truncates
     /// the output).
     #[getter]
-    fn suffix(&self, py: Python<'_>) -> Py<PyString> {
-        PyString::new(py, &self.suffix).unbind()
+    fn suffix(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.state.suffix(py)
     }
 
     #[getter]
@@ -410,6 +416,8 @@ impl CStrWriter {
             .is_some_and(BoundedCStrWriter::was_truncated)
     }
 
+    /// Whether an interior `\0` stopped the output, or, with `nul_sanitized`, whether the output
+    /// retained so far contains a replaced `\0`.
     #[getter]
     fn had_nul(&self) -> bool {
         self.state.peek().is_some_and(BoundedCStrWriter::had_nul)
@@ -439,8 +447,8 @@ impl CStrWriter {
     fn finish(&mut self, py: Python<'_>) -> PyResult<BoundedCStrResult> {
         let writer = self.state.take()?;
         let res = writer.finish();
-        let bytes = PyBytes::new(py, res.text().as_bytes());
-        let bytes_with_nul = PyBytes::new(py, res.bytes_with_nul());
+        let bytes = new_py_bytes(py, res.text().as_bytes())?;
+        let bytes_with_nul = new_py_bytes(py, res.bytes_with_nul())?;
         Ok(BoundedCStrResult::from_encoded_bytes(
             py,
             bytes,

@@ -1,9 +1,70 @@
 # Changelog
 
-## Unreleased
+## V0.0.00401 · 2027-01-01
 
-### Core (`src/cstr.rs` and `src/stream_encode.rs`)
+Fifth official GitHub release, and the first with C and Python bindings. The
+Cargo package version is `0.0.401`, because Cargo does not accept leading zeros.
+Registry publishing remains disabled.
 
+### Project policy and documentation
+
+- **AI contribution policy:** `docs/AI_CONTRIBUTIONS.md` sets the rules for
+  changes made with AI tools (disclose them, meet the same checks, own every
+  line, one focused change per pull request), defines the `ai-generated` and
+  `ai-assisted` labels and the `Assisted-by: <tool>` commit trailer, and gives
+  maintainers a triage order. The pull request template has a matching
+  disclosure section, and `CONTRIBUTING.md` links to the policy.
+- **The documents describe a public, open source repository:** `README.md`,
+  `SECURITY.md`, `CODE_OF_CONDUCT.md`, and `docs/launch.md` no longer say the
+  project is private. `SECURITY.md` explains how to ask for a private report
+  channel when GitHub's form is unavailable, the conduct policy names GitHub's
+  abuse reports as the independent route, `README.md` has a license section,
+  and `SUPPORT.md` says where to ask for help.
+- **The C header is checked against the library:** `dev/test_c_abi.py` compares
+  every struct field, status code, and prototype in `strfence.h` with the
+  exported Rust definitions, in both directions. Two swapped fields or parameters
+  of the same type, or a declared function that is not exported, used to pass
+  every test.
+- **Install instructions that match the documented API:** the README's Cargo
+  snippet now uses `branch = "main"`. The `V0.0.004` tag it used before lacks
+  APIs that the README's own example calls, and it has no `bindings/`.
+- **Documents and manifests name the same release:** `dev/test_docs.py` compares
+  the release that the documents name with the newest one in this file and with
+  the Cargo version.
+
+### Core
+
+- **A truncation suffix on every writer and on `StreamClamper`:**
+  `stream_encode::BoundedJsonWriter::with_suffix`,
+  `BoundedUrlWriter::with_suffix`, `BoundedXmlWriter::with_suffix`, and
+  `stream::StreamClamper::with_suffix` append a suffix such as `"..."` to
+  truncated output, under the rule `BoundedWriter` and `BoundedCStrWriter`
+  already follow: output that fits the whole buffer is never shortened, the
+  suffix is copied without encoding it, and one that is longer than the buffer
+  is omitted. `EncodedWriteResult` and `StreamClampResult` gain
+  `suffix_applied()`, and `StreamClampResult` gains `retained_prefix_bytes()`.
+  **Breaking for code that names these types:** they now take two lifetimes
+  (`BoundedJsonWriter<'buf, 'suf>`, `BoundedUrlWriter<'buf, 'suf>`,
+  `BoundedXmlWriter<'buf, 'suf>`, `StreamClamper<'buf, 'suf>`). `new` keeps its
+  behavior and returns `<'buf, 'static>`.
+- **Scalar-count clamping for raw bytes:** `clamp_utf8_chars` and
+  `clamp_utf8_chars_for_suffix` validate the whole slice and return the exact
+  `core::str::from_utf8` error, including for bytes past the cap.
+- **Suffix forms of the combined line and byte cap:**
+  `preview::clamp_str_max_lines_for_suffix` and
+  `preview::clamp_utf8_max_lines_for_suffix` reserve the suffix when either cap
+  truncates. The `preview` docs now say that only LF and CRLF end a line, and
+  name the `hygiene` check for each other separator.
+- **One name for the number of input bytes kept:** every write and streaming
+  result, and every writer, has `raw_prefix_len()`. `retained_raw_bytes()` and
+  `retained_prefix_bytes()` are unchanged and return the same number.
+- **Public boundary helpers:** `floor_char_boundary_utf8` finds a scalar
+  boundary in bytes the caller has validated, and `stream::clamp_prefix_end`
+  finds where a captured stream prefix ends. Both are `const` and never panic.
+- **More `truncate_*` aliases and traits:** the suffix and scalar-count helpers
+  have `truncate_*` names at the crate root. `json::EscapedClampResult` and
+  `cstr::NulSanitizedPlan` implement `AsRef<str>`, `AsRef<[u8]>`, and `Display`
+  for their raw prefix.
 - **NUL-fenced planners with a stop reason:** `cstr::clamp_str_until_nul_plan`
   and `cstr::clamp_utf8_until_nul_plan` return an `UntilNulPlan` whose
   `stopped_at_nul()` is exactly the rule `write_cstr_prefix` applies to
@@ -40,12 +101,81 @@
   within `payload_capacity() - suffix.len()`, so a replacement is never split,
   and `BoundedCStrResult::suffix_applied()` reports the outcome while
   `written_bytes()` includes the suffix and `retained_raw_bytes()` /
-  `dropped_bytes()` do not. The plain constructors are the empty-suffix case and
+  `dropped_bytes()` do not. Under the sanitizing policy, `had_nul()` describes
+  the output that was kept, so it is `false` when making room for the suffix
+  dropped the only U+FFFD. The plain constructors are the empty-suffix case and
   stay byte-identical. `BoundedCStrResult::nul_terminated()` is now derived from
   `bytes_with_nul()` (same value).
 
 ### Language bindings (`bindings/c/` and `bindings/python/`)
 
+- **`bindings/c/` truncation suffixes:** `strfence_json_writer_init_with_suffix`,
+  `strfence_url_writer_init_with_suffix`, `strfence_xml_writer_init_with_suffix`,
+  `strfence_stream_clamper_init_with_suffix`, `_init_alloc_with_suffix`, and
+  `_new_with_suffix` mirror the core's `with_suffix` constructors, and
+  `strfence_preview_clamp_max_lines_for_suffix` completes the preview family.
+  `StrfenceEncodedWriteResult` gains `suffix_applied`, and
+  `StrfenceStreamClampResult` gains `suffix_applied` and
+  `retained_prefix_bytes`. Both structs changed size, so recompile C code that
+  was built against an earlier header.
+- **`bindings/c/` rejects input that overlaps a borrowed buffer:** pushing a
+  chunk, or writing input, from inside the buffer that the handle still borrows
+  was undefined behavior that returned `OK`. The clamper, the chunker, and all
+  five writers now return `INVALID_ARGUMENT` and stay usable. Suffixes that
+  overlap the constructor's buffer are rejected the same way, before they are
+  read.
+- **`bindings/c/` finished writers stay finished:** any call on a writer after
+  `*_finish` returns `STREAM_FINISHED` and leaves `dst` alone. It used to return
+  `OK` and could write again.
+- **`bindings/c/` a pulled chunk can be pushed back:** passing the pointer from
+  `strfence_stream_chunker_next_chunk` to `strfence_stream_chunker_push` on the
+  same handle read freed memory. The chunk now stays valid until the next pull.
+- **`bindings/c/` rules a caller could not discover:** the header now says that
+  calls on one handle must be serialised, even when they take a `const` pointer,
+  and that a `StrfenceChunkCallback` must not throw a C++ exception or `longjmp`
+  out. `strfence_utf8_validator_new` returns NULL when memory runs out, as
+  documented, instead of aborting the process.
+- **`bindings/python/` truncation suffixes:** `json.JsonWriter`,
+  `url.UrlWriter`, `xml.XmlWriter`, and `StreamClamper` take `suffix="..."` and
+  follow the core's rule. `ClampResult` and `EncodedWriteResult` gain
+  `suffix_applied`, and `preview.clamp_max_lines_for_suffix` completes the
+  preview family.
+- **`bindings/python/` input that can change is copied before it is validated:**
+  `str`, `bytes`, and a `memoryview` of `bytes` are read in place. A `bytearray`,
+  an `array.array`, an `mmap`, or a view of one can be rewritten by another
+  thread during the call, which used to be undefined behavior. The binding now
+  copies such input into private memory first: a concurrent write can mix old and
+  new bytes or raise `StrfenceUtf8Error`, but never yields invalid text.
+- **`bindings/python/` lent scratch is guarded:** the `bytearray` passed as
+  `buffer=` cannot be lent to a second chunker, used as the `dst` of a `write_*`
+  function, or passed back as input to `push` or `write`. Each raises
+  `BufferError` and changes nothing. If other code overwrites it with bytes that
+  are not UTF-8, the chunker raises `BufferError` from then on.
+- **`bindings/python/` a push that runs out of memory counts nothing:**
+  `StreamClamper.push` reserves memory before it counts the chunk, so the caller
+  can push the same chunk again. The extension installs its panic hook when it is
+  imported; installing it later could leave a forked child process stuck.
+- **`bindings/python/` the type stubs work in a type checker:** each submodule has
+  its own stub file, so `import strfence.json` is accepted. `ChunkWriter` can be
+  used as a type, `BoundedCStrResult.bytes_with_nul()` returns `bytes`, and an
+  `mmap` is accepted as input. mypy rejected the README's example before. The
+  parity test now compares constructors too.
+- **`bindings/python/` a decoding error no longer carries the input:** when an
+  `errors=` handler of `strfence.io.read_utf8_stream` rejects the input, the
+  `UnicodeDecodeError` keeps its offsets and its reason, and its `object` is empty.
+- **`bindings/python/` a `str` or `bytes` subclass is read as the text it holds:**
+  the text is copied and the object is not kept. `.text` is always a plain `str`,
+  and an object that owns its own result can be garbage collected.
+- **`bindings/python/` functions name the module they live in:**
+  `strfence.json.clamp_json` used to name the module `json`, so `pickle` and
+  `inspect` looked for it in the standard library.
+- **`bindings/python/` objects behave as Python expects:** `ChunkWriter` and
+  `StreamChunker` take part in garbage collection. `EncodedWriteResult`,
+  `BoundedWriteResult`, and `BoundedCStrResult` compare and hash their output
+  bytes as well as the counts. `ChunkWriter.write` returns the number of bytes it
+  consumed for every kind of buffer, and its `repr` shows the real state.
+  `clamp_reader` and `read_utf8_stream` raise `TypeError` when `read()` returns
+  something that is not bytes-like, such as a list of integers.
 - **`bindings/python/` binding-only behaviours pinned and documented:** the
   paths that exist only in the binding now have regression tests. A reader
   whose `read()` returns `None` raises `BlockingIOError` from `clamp_reader`,
@@ -101,12 +231,9 @@
   class that defines `__eq__` (the fifteen `*Result`/`*Plan` types and
   `OwnedStreamClamp`) now defines `__hash__` over exactly the fields `__eq__`
   compares, so results can be deduplicated in sets and used as dictionary keys
-  like the Rust results (`EncodedWriteResult`, `BoundedWriteResult`, and
-  `BoundedCStrResult` hash their metadata only and never `.bytes`). The
-  borrowed-scratch aliasing check now runs on the single buffer export the
-  chunker reads through instead of a second one, and an owned chunker skips it.
+  like the Rust results.
 - **`bindings/c/` every declaration and every struct field documented:**
-  each of the 149 `strfence_*` declarations and every field of the 25 result
+  each of the 156 `strfence_*` declarations and every field of the 25 result
   and error structs in `strfence.h` now carries its own `/** */` doc comment
   (mirroring the Rust docs), stating the units of every `*_len` and `max_*`
   parameter (UTF-8 bytes, UTF-16 code units, or escaped/encoded bytes) and
@@ -187,13 +314,6 @@
   `strfence_floor_char_boundary` no longer describes itself as its own
   mirror. No `*_trusted` form exists for the encoded, preview, `utf16`,
   `chunk`, or `nul_sanitized` entry points, which need a real `&str`.
-- **`bindings/python/` borrowed scratch can no longer alias the input:**
-  `StreamChunker.push` and `strfence.io.ChunkWriter.write` raise `BufferError`,
-  before consuming any byte, when the input is the `bytearray` lent as
-  `buffer=` or a view overlapping its first `max_bytes` bytes. The chunker
-  holds those bytes as a live exclusive scratch slice, so reading them back as
-  input was undefined behaviour (a copy between overlapping ranges). Views of
-  bytes beyond the lent prefix remain ordinary input.
 - **`bindings/c/` per-scalar hygiene and bounded writer capacity:** Adds
   `strfence_hygiene_is_bidi_control`,
   `strfence_hygiene_is_unsafe_display_control`, and
@@ -246,12 +366,12 @@
   `strfence_url_writer_init`, `strfence_xml_writer_init`,
   `strfence_cstr_writer_init`, and `strfence_bounded_writer_init`, using the
   `STRFENCE_*_STORAGE(name)` macros and the target-independent
-  `STRFENCE_*_SIZE`/`_ALIGN` lower bounds with `strfence_*_sizeof()` and
+  `STRFENCE_*_SIZE`/`_ALIGN` upper bounds with `strfence_*_sizeof()` and
   `strfence_*_alignof()` queries (the storage macros forward plain integer
   `*_LITERAL` forms because MSVC only accepts a number token inside
-  `__declspec(align(...))`); in-place handles are released with the
-  matching `*_deinit` and perform no heap allocation when the caller supplies
-  the working buffer. Adds `strfence_floor_char_boundary`,
+  `__declspec(align(...))`); in-place streaming handles are released with the
+  matching `*_deinit`, writers need no release, and none of them allocate when
+  the caller supplies the working buffer. Adds `strfence_floor_char_boundary`,
   `strfence_clamp_chars`, and `strfence_clamp_chars_for_suffix`, and the
   `StrfenceEncodedWriteResult`, `StrfenceBoundedWriteResult`, and
   `StrfenceBoundedCStrResult` types. The header keeps undefined macros out of
@@ -266,8 +386,8 @@
   `rustc --print native-static-libs`) and CMake
   (`bindings/c/cmake/strfenceConfig.cmake.in`, imported target
   `strfence::strfence`, and `strfenceConfigVersion.cmake.in`) metadata;
-  `--verify` builds and runs the C smoke test through both as a consumer of
-  the fresh prefix (`dev/c-consumer/CMakeLists.txt`).
+  `--verify` builds and runs the C smoke test as a consumer of the fresh prefix
+  (`dev/c-consumer/CMakeLists.txt`) through each of the two that is on `PATH`.
 - **`bindings/c/` smoke test on every platform:** `dev/c_smoke.py` builds the
   release library and compiles and runs the smoke test with `cc` on POSIX
   hosts and MSVC through `vswhere` and `vcvars64` on Windows, linking the
@@ -330,15 +450,17 @@
   C11 and then as strict C99, C17, C++17, and C++20 (`STANDARDS`), with
   `--cxx` selecting the POSIX C++ compiler (default `c++`) beside
   `--compiler`; MSVC has no C99 mode, so the Windows matrix is C11, C17,
-  C++17, and C++20 (`/std:c17`, `/TP /EHsc /std:c++17`, `/TP /EHsc
-  /std:c++20`). Linking rather than compiling only is what catches a header
+  C++17, and C++20 (`/std:c17`, then `/EHsc /std:c++17` and `/EHsc /std:c++20`
+  with `/Tp` on the source alone, because `/TP` makes `cl` read the static
+  library as C++ source). Linking rather than compiling only is what catches a header
   that loses its `extern "C"` guards, and the UBSan smoke run passes
   `--cxx clang++` so the C++ modes link the clang runtime. A mocked
   `main()` test pins the five build-and-run invocations and the failure
   paths, so the matrix cannot be dropped silently.
 - Run offline `bindings/c` debug/release tests, the C11 smoke test through
-  `dev/c_smoke.py`, and the install plus pkg-config/CMake consumer
-  verification on Linux, macOS, and Windows for both toolchains; replace the
+  `dev/c_smoke.py`, and the install plus consumer verification (CMake on every
+  platform, pkg-config on Linux) on Linux with Rust 1.85.0 and stable and on
+  macOS and Windows with stable; replace the
   staged-library `bindings-python` job with an eleven-entry matrix
   (`ubuntu-latest` on CPython 3.10–3.14 and free-threaded 3.14t, end-of-life
   3.9 on `ubuntu-24.04` with the last `actions/setup-python` v6 release
@@ -370,27 +492,29 @@
 
 ### Testing
 
-- Add a shared cross-language test-vector corpus: `tests/support/corpus.rs`
-  derives every expected output from the public core API (hex-encoded,
-  NUL-bearing and invalid inputs, per-step stream and writer scripts, the
-  288 vectors of `tests/support/strfence-vectors.tsv`, whose leading `#`
-  block is the schema) and `tests/vectors.rs` fails when the checked-in
-  golden file goes stale (`golden_matches_core`, `render_is_deterministic`,
-  `parse_round_trips_render`; regenerate only with
-  `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`, so a
-  normal `cargo test` never writes files). Two new consumers verify the
-  bindings against the same file: `bindings/c/tests/vectors_ffi.rs` drives
-  every record through `strfence_ffi` (in-place handles and writers, the
-  chunker in callback mode, the `*_trusted` entry points for the str-named
-  ops, status compared through `strfence_status_name`) and
-  `bindings/python/tests/test_vectors.py` maps every op to the Python call;
-  both compare against the parsed golden only. Document a
+- **Shared cross-language test vectors:** `tests/support/corpus.rs` generates the
+  383 vectors of `tests/support/strfence-vectors.tsv` (63 operations,
+  hex-encoded, with NUL-bearing and invalid inputs and per-step stream and
+  writer scripts) from the public core API. An oracle in the same file, which
+  never calls `strfence`, works out every expected output a second time, and the
+  generator refuses to write a file when the core disagrees with it.
+  `tests/vectors.rs` fails when the checked-in file is stale or has lost a
+  record. Regenerate it with
+  `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`; a normal
+  `cargo test` never writes files.
+- **Both bindings are checked against the same file:**
+  `bindings/c/tests/vectors_ffi.rs` drives every record through `strfence_ffi`,
+  and every operation that has a `*_trusted` twin through both entry points.
+  `bindings/python/tests/test_vectors.py` runs every operation that accepts both
+  types with `bytes` and with `str`, and compares every result and error
+  attribute. Both fail on an unknown operation, parameter, or field, and on any
+  record they skipped.
+- **One status vocabulary:** the
   [status and exception vocabulary](docs/architecture.md#status-and-exception-vocabulary)
-  table mapping every `StrfenceStatus` value to `strfence_status_name`, its
-  origin and the Python exception, pin the Python exception attributes in
-  `test_strfence.py`, pin the golden file to LF newlines in `.gitattributes`,
-  and add the four new files to the packaged-crate checks (43 packaged
-  files).
+  table maps every `StrfenceStatus` value to `strfence_status_name`, its origin,
+  and the Python exception. `test_strfence.py` pins the Python exception
+  attributes, `.gitattributes` pins the vector file to LF newlines, and the
+  packaged-crate checks cover the four new test files (43 packaged files).
 
 ## V0.0.004 · 2026-12-31
 
@@ -537,9 +661,12 @@ Registry publishing remains disabled.
 ## Version ordering
 
 `v0.1.0` marks an older development snapshot. It was never an official
-GitHub release. Git version sorting puts it ahead of `V0.0.001`, `V0.0.002`,
-`V0.0.003`, and `V0.0.004`, so pin the exact release tag. Future public
-versions should sort above all existing tags. None of these tags will move.
+GitHub release. Git version sorting puts it ahead of every `V0.0` release, so
+pin the exact release tag. None of these tags will move.
+
+Cargo reads `0.0.401` as patch number 401. That sorts above `0.0.4`, and it
+would also sort above a `0.0.5`, so the Cargo versions after it continue from
+`0.0.402`. A first registry version should sort above all existing tags.
 
 ## V0.0.001 · 2026-12-19
 

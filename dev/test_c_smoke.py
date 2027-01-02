@@ -1,6 +1,7 @@
 """Keep the C smoke driver portable, the header's in-place storage macros MSVC-safe, every header
-declaration and struct field documented with the unit of every length and budget parameter, and
-the CI C-FFI steps honest."""
+declaration and struct field documented with the unit of every length and budget parameter, every
+name a header comment mentions declared, and the CI C-FFI steps honest."""
+import collections
 import contextlib
 import io
 from pathlib import Path
@@ -174,6 +175,50 @@ def parameters_without_unit(header_text):
     return missing
 
 
+COMMENT_RE = re.compile(r"/\*(.*?)\*/", re.S)
+# A header name as prose writes it: a concrete identifier (`strfence_json_writer_init`,
+# `StrfenceStatus`, `STRFENCE_WRITER_SIZE`) or a form with `*` or `<placeholder>` parts
+# (`strfence_*_sizeof`, `strfence_<kind>_writer_init`, `Strfence<Kind>Writer`). Rust paths
+# (`strfence::hygiene`), file names (`strfence.h`) and the project name do not match.
+HEADER_NAME_RE = re.compile(r"(?<!\w)(?:strfence_|STRFENCE_|Strfence(?=[A-Z<*]))(?:\w|\*|<\w+>)*")
+WILDCARD_RE = re.compile(r"\*|<\w+>")
+
+
+def undeclared_comment_names(header_text):
+    """Return ``(line, name)`` pairs for every header name mentioned in a comment of
+    ``header_text`` that its code does not declare. A wildcard or placeholder form passes when
+    at least one declared name has that shape."""
+    code = COMMENT_RE.sub(" ", header_text)
+    declared = {name for name in HEADER_NAME_RE.findall(code) if not WILDCARD_RE.search(name)}
+    undeclared = []
+    for comment in COMMENT_RE.finditer(header_text):
+        for found in HEADER_NAME_RE.finditer(comment.group(1)):
+            name = found.group()
+            if WILDCARD_RE.search(name):
+                shape = re.compile(r"\w*".join(re.escape(part) for part in WILDCARD_RE.split(name)))
+                known = any(shape.fullmatch(candidate) for candidate in declared)
+            else:
+                known = name in declared
+            if not known:
+                line = header_text.count("\n", 0, comment.start(1) + found.start()) + 1
+                undeclared.append((line, name))
+    return undeclared
+
+
+def flowing_text(text):
+    """Return ``text`` on one line, without the `*` that starts each line of a C comment block."""
+    return " ".join(re.sub(r"(?m)^\s*\*(?!/)", " ", text).split())
+
+
+def c_block_names(block):
+    """Return ``(declared, uses)`` for the fenced C ``block``: the variables it declares, in
+    order, and how often every identifier occurs outside comments."""
+    code = COMMENT_RE.sub(" ", block)
+    declared = re.findall(r"^(?:Strfence\w+ \*?|uint8_t |STRFENCE_\w+_STORAGE\()(\w+)", code, re.MULTILINE)
+    uses = collections.Counter(re.findall(r"[A-Za-z_]\w*", code))
+    return declared, uses
+
+
 class SmokeDriverTests(unittest.TestCase):
     def test_static_library_and_executable_names_follow_the_platform(self):
         self.assertEqual(c_smoke.static_library("darwin").name, "libstrfence_ffi.a")
@@ -249,8 +294,8 @@ class SmokeDriverTests(unittest.TestCase):
             Path("out") / "c_smoke_c++20.exe",
         )
         self.assertEqual(
-            c_smoke.standard_executable("out/c_smoke", "c99").name,
-            c_smoke.smoke_executable("c_smoke_c99").name,
+            c_smoke.standard_executable(c_smoke.smoke_executable("c_smoke"), "c99"),
+            c_smoke.smoke_executable("c_smoke_c99"),
         )
 
     def test_native_static_libs_parsing_accepts_gnu_and_msvc_spellings(self):
@@ -290,14 +335,15 @@ class SmokeDriverTests(unittest.TestCase):
         self.assertEqual(len(compiles), 4, "C11 plus the three MSVC standards")
         self.assertTrue(compiles[0].startswith("cl /nologo /std:c11 /W4 /WX /MD "), "C11 stays the first build")
         self.assertIn("/std:c17 /W4 /WX /MD", script)
-        self.assertIn("/TP /EHsc /std:c++17", script)
-        self.assertIn("/TP /EHsc /std:c++20", script)
         self.assertNotIn("c99", script.lower(), "MSVC has no C99 mode, so C99 stays POSIX-only")
-        # /TP must precede the standard: cl treats a .c file as C regardless of /std:c++*.
-        for line in compiles[2:]:
-            self.assertRegex(line, r"^cl /nologo /TP /EHsc /std:c\+\+\d+ /W4 /WX /MD ")
-        for standard, target in (("c17", "out/c_smoke_c17.exe"), ("c++17", "out/c_smoke_c++17.exe"), ("c++20", "out/c_smoke_c++20.exe")):
-            self.assertIn(f'/Fe:"{target}"', script)
+        # cl treats a .c file as C regardless of /std:c++*. /Tp names the one source to compile as
+        # C++; /TP would make cl parse the libraries as C++ source too.
+        for line, standard in zip(compiles[2:], ("c++17", "c++20")):
+            self.assertTrue(line.startswith(f"cl /nologo /EHsc /std:{standard} /W4 /WX /MD "), line)
+            self.assertIn(' /Tp"tests/c_smoke.c" "strfence_ffi.lib" ws2_32.lib ', line)
+        self.assertNotIn("/TP", script)
+        for name in ("c_smoke_c17.exe", "c_smoke_c++17.exe", "c_smoke_c++20.exe"):
+            self.assertIn(f'/Fe:"{Path("out") / name}"', script)
         self.assertIn('"tests/c_smoke.c" "strfence_ffi.lib" ws2_32.lib', script)
         # Every compile is followed by the fail-closed guard, so the script still ends with it.
         for index, line in enumerate(lines):
@@ -414,6 +460,7 @@ class HeaderContractTests(unittest.TestCase):
     storage macros must reach it through plain integer literals, never cast expressions."""
 
     HEADER = (REPO / "bindings/c/include/strfence.h").read_text(encoding="utf-8")
+    README = (REPO / "bindings/c/README.md").read_text(encoding="utf-8")
 
     def test_storage_macros_pass_plain_literals_to_the_alignment_specifier(self):
         joined = self.HEADER.replace("\\\n", " ")
@@ -451,7 +498,7 @@ class HeaderContractTests(unittest.TestCase):
             len(re.findall(r"\bstrfence_\w+\s*\(", without_comments)),
             len(declaration_indices(self.HEADER)),
         )
-        self.assertGreaterEqual(len(declaration_indices(self.HEADER)), 149)
+        self.assertGreaterEqual(len(declaration_indices(self.HEADER)), 156)
 
     def test_every_struct_field_has_a_doc_comment(self):
         self.assertEqual(fields_without_doc(self.HEADER), [])
@@ -496,7 +543,7 @@ class HeaderContractTests(unittest.TestCase):
             for parameter in parameter_names(" ".join(lines[index:close + 1]))
             if UNIT_PARAMETER_RE.search(parameter)
         ]
-        self.assertGreaterEqual(len(checked), 126)
+        self.assertGreaterEqual(len(checked), 141)
         self.assertIn("input_len", checked)
         self.assertIn("max_bytes", checked)
         self.assertIn("chunk_len", checked)
@@ -524,6 +571,80 @@ class HeaderContractTests(unittest.TestCase):
         self.assertTrue(_states_unit("`input_len` and `max_bytes` are UTF-8 bytes", "max_bytes"))
         self.assertTrue(_states_unit("`*out_utf16_len` counts UTF-16 code units", "out_utf16_len"))
         self.assertTrue(_states_unit("`chunk_len` is the byte length of `chunk`", "chunk_len"))
+
+    def test_every_name_in_a_comment_is_declared(self):
+        self.assertEqual(undeclared_comment_names(self.HEADER), [])
+        # The scan must keep seeing the comments, or it would pass vacuously.
+        mentioned = {
+            name for comment in COMMENT_RE.findall(self.HEADER) for name in HEADER_NAME_RE.findall(comment)
+        }
+        for name in ("strfence_stream_clamper_finish", "StrfenceStreamChunker", "STRFENCE_WRITER_STORAGE",
+                     "strfence_*_sizeof", "strfence_<kind>_writer_init", "Strfence<Kind>Writer"):
+            self.assertIn(name, mentioned)
+
+    def test_comment_name_guard_rejects_undeclared_names_and_dead_wildcards(self):
+        header = """\
+/* Strfence bindings (`strfence.h`, `strfence::hygiene`, libstrfence_ffi.a): call
+ * `strfence_json_writer_init` or any `strfence_<kind>_writer_init` on `Strfence<Kind>Writer`,
+ * size it with `strfence_*_sizeof()`, and see STRFENCE_STATUS_OK. */
+#define STRFENCE_STATUS_OK 0
+/** Usage: `strfence_json_writer_t w;` or `StrfenceJsonWrite *w`. */
+typedef struct StrfenceJsonWriter StrfenceJsonWriter;
+/** Released by `strfence_*_deinit`; see
+ *  STRFENCE_STATUS_OKAY. */
+size_t strfence_json_writer_sizeof(void);
+int strfence_json_writer_init(StrfenceJsonWriter *writer); /* not `strfence_json_writer_init_` */
+"""
+        self.assertEqual(
+            undeclared_comment_names(header),
+            [
+                (5, "strfence_json_writer_t"),
+                (5, "StrfenceJsonWrite"),
+                (7, "strfence_*_deinit"),
+                (8, "STRFENCE_STATUS_OKAY"),
+                (10, "strfence_json_writer_init_"),
+            ],
+        )
+
+    def test_storage_constants_are_documented_as_upper_bounds(self):
+        for name, text in (("strfence.h", self.HEADER), ("bindings/c/README.md", self.README)):
+            with self.subTest(document=name):
+                flowing = flowing_text(text)
+                self.assertNotRegex(flowing, r"(?i)\blower[ -]bounds?\b")
+                self.assertRegex(flowing, r"`STRFENCE_\*_ALIGN` constants are upper bounds\b")
+        # The wording this replaced was split over two comment lines.
+        self.assertEqual(
+            flowing_text(" *   borrowed. The constants are lower\n *   bounds that hold; `*_sizeof()`\n */"),
+            "borrowed. The constants are lower bounds that hold; `*_sizeof()` */",
+        )
+
+    def test_header_and_readme_state_the_rules_a_caller_cannot_discover(self):
+        for name, text in (("strfence.h", self.HEADER), ("bindings/c/README.md", self.README)):
+            flowing = flowing_text(text).replace("`", "")
+            for rule in (
+                "must not let a C++ exception escape and must not longjmp out",
+                "an exception that reaches the library is undefined behaviour",
+                "must serialise all calls on one handle, including those taking a const pointer",
+                "max_bytes == 0 returns STRFENCE_STATUS_ZERO_LIMIT without validating input",
+                "writer needs no release after its *_",
+                "finished writer must not be used again before a new *_",
+            ):
+                with self.subTest(document=name, rule=rule):
+                    self.assertTrue(rule.lower() in flowing.lower(), f"{name} does not state: {rule}")
+
+    def test_readme_snippet_uses_everything_it_declares(self):
+        blocks = re.findall(r"^```c\n(.*?)^```$", self.README, re.MULTILINE | re.DOTALL)
+        self.assertEqual(len(blocks), 1)
+        declared, uses = c_block_names(blocks[0])
+        self.assertGreaterEqual(len(declared), 9)
+        # An unused variable fails the -Wall -Wextra -Werror build the smoke test enforces.
+        self.assertEqual([name for name in declared if uses[name] < 2], [])
+        exports = set(re.findall(r"\bstrfence_\w+(?=\s*\()", COMMENT_RE.sub(" ", self.HEADER)))
+        self.assertEqual({name for name in uses if name.startswith("strfence_")} - exports, set())
+        self.assertEqual(
+            c_block_names("StrfenceUtf8Error err; /* err */\nuint8_t out[4];\nf(out);\n"),
+            (["err", "out"], collections.Counter(StrfenceUtf8Error=1, err=1, uint8_t=1, out=2, f=1)),
+        )
 
 
 class SmokeDriverMainTests(unittest.TestCase):
@@ -701,6 +822,19 @@ class CIWiringTests(unittest.TestCase):
                 for standard in ("C99", "C11", "C17", "C++17", "C++20"):
                     self.assertIn(standard, text, f"{document} does not state the {standard} mode")
         self.assertIn("--cxx clang++", (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8"))
+
+    def test_c_readme_states_the_ci_matrix_and_what_verify_needs(self):
+        job = self.workflow.split("\n  test:\n")[1].split("\n    steps:\n")[0]
+        self.assertIn(
+            "        os: [ubuntu-latest, macos-latest, windows-latest]\n        rust: [stable]\n"
+            '        include:\n          - os: ubuntu-latest\n            rust: "1.85.0"',
+            job,
+        )
+        readme = flowing_text((REPO / "bindings/c/README.md").read_text(encoding="utf-8"))
+        self.assertIn("runs on Linux with Rust 1.85.0 and stable, and on macOS and Windows with stable.", readme)
+        self.assertIn("(CMake on every OS, `pkg-config` required on Linux)", readme)
+        self.assertNotIn("both supported toolchains", readme)
+        self.assertIn("through each of `pkg-config` and CMake that is on `PATH`, and fails when neither is", readme)
 
     def test_contributing_documents_the_driver_and_installer(self):
         guide = (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")

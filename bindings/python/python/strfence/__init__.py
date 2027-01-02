@@ -52,7 +52,7 @@ from ._strfence import (
     xml,
 )
 
-__version__ = "0.0.4"
+__version__ = "0.0.401"
 
 _SUBMODULES = {
     "preview": preview,
@@ -67,8 +67,14 @@ _SUBMODULES = {
     "io": io,
 }
 
+# The extension names these modules `json`, `io`, ... on their own, and their functions after them,
+# so `pickle` and `inspect` would look those functions up in the standard library.
 for _name, _mod in _SUBMODULES.items():
-    sys.modules[f"{__name__}.{_name}"] = _mod
+    _mod.__name__ = f"{__name__}.{_name}"
+    sys.modules[_mod.__name__] = _mod
+    for _obj in vars(_mod).values():
+        if getattr(_obj, "__module__", None) in (_name, _strfence.__name__):
+            _obj.__module__ = _mod.__name__
 
 __all__ = [
     "__version__",

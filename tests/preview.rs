@@ -3,10 +3,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use strfence::ClampResult;
+use strfence::hygiene::{
+    contains_bare_cr, contains_line_separator_control, contains_unsafe_display_control,
+};
 use strfence::preview::{
-    clamp_str_lines, clamp_str_lines_for_suffix, clamp_str_max_lines, clamp_str_words,
-    clamp_str_words_for_suffix, clamp_utf8_lines, clamp_utf8_lines_for_suffix,
-    clamp_utf8_max_lines, clamp_utf8_words, clamp_utf8_words_for_suffix,
+    clamp_str_lines, clamp_str_lines_for_suffix, clamp_str_max_lines,
+    clamp_str_max_lines_for_suffix, clamp_str_words, clamp_str_words_for_suffix, clamp_utf8_lines,
+    clamp_utf8_lines_for_suffix, clamp_utf8_max_lines, clamp_utf8_max_lines_for_suffix,
+    clamp_utf8_words, clamp_utf8_words_for_suffix,
 };
 
 const fn check_result_const_accessors(r: &ClampResult<'_>) -> (usize, usize, bool, usize) {
@@ -515,6 +519,92 @@ fn suffix_variants_reserve_only_when_truncated() {
 }
 
 #[test]
+fn max_lines_suffix_variant_reserves_only_when_truncated() {
+    let samples = [
+        "",
+        "a",
+        "\n",
+        "one\ntwo",
+        "one\ntwo\n",
+        "one\r\ntwo\r\nthree",
+        "caf\u{e9}\r\n\u{1f980}\r\nend",
+        "\r\nabcdef",
+        "line one\nline two\nline three\nline four",
+    ];
+    for sample in samples {
+        for max_lines in [0, 1, 2, 3, 4, usize::MAX] {
+            for max_bytes in (0..=sample.len() + 2).chain([usize::MAX]) {
+                let plain = clamp_str_max_lines(sample, max_lines, max_bytes);
+                for suffix_bytes in [0, 1, 3, 4, 8, 64, usize::MAX] {
+                    let ctx = format!(
+                        "sample={sample:?}, lines={max_lines}, max={max_bytes}, suf={suffix_bytes}"
+                    );
+                    let s =
+                        clamp_str_max_lines_for_suffix(sample, max_lines, max_bytes, suffix_bytes);
+                    let b = clamp_utf8_max_lines_for_suffix(
+                        sample.as_bytes(),
+                        max_lines,
+                        max_bytes,
+                        suffix_bytes,
+                    )
+                    .unwrap();
+                    assert_eq!(s, b, "{ctx}");
+                    assert_eq!(s.text().as_ptr(), sample.as_ptr(), "{ctx}");
+                    assert_eq!(s.original_len(), sample.len(), "{ctx}");
+                    assert!(s.text().lines().count() <= max_lines, "{ctx}");
+                    if plain.was_truncated() {
+                        // Cut by the line cap, the byte cap, or both: room is reserved.
+                        let reserved = max_bytes.saturating_sub(suffix_bytes);
+                        assert!(s.was_truncated(), "{ctx}");
+                        assert_eq!(s, clamp_str_max_lines(sample, max_lines, reserved), "{ctx}");
+                        assert!(s.text().len() <= reserved, "{ctx}");
+                    } else {
+                        assert_eq!(s, plain, "{ctx}");
+                        assert_eq!(s.text(), sample, "{ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    // The line cap alone cuts this, and the two kept lines fit beside the suffix.
+    let cut = clamp_str_max_lines_for_suffix("one\ntwo\nthree", 2, 10, 3);
+    assert_eq!((cut.text(), cut.was_truncated()), ("one\ntwo", true));
+    // Without room for both lines and the suffix, the second line gives way.
+    let cut = clamp_str_max_lines_for_suffix("one\ntwo\nthree", 2, 9, 3);
+    assert_eq!((cut.text(), cut.was_truncated()), ("one", true));
+    // Everything fits both caps, so nothing is reserved.
+    let whole = clamp_str_max_lines_for_suffix("one\ntwo", 2, 7, 3);
+    assert_eq!((whole.text(), whole.was_truncated()), ("one\ntwo", false));
+}
+
+#[test]
+fn clamp_lines_recognize_only_lf_and_crlf_separators() {
+    type Predicate = fn(&str) -> bool;
+
+    // Each with the hygiene predicate that flags it in a preview.
+    let separators: [(&str, Predicate); 4] = [
+        ("a\u{2028}b", contains_line_separator_control),
+        ("a\u{2029}b", contains_line_separator_control),
+        ("a\u{85}b", contains_unsafe_display_control),
+        ("a\rb", contains_bare_cr),
+    ];
+    for (spoofed, flags) in separators {
+        let clamped = clamp_str_max_lines(spoofed, 1, 100);
+        assert_eq!(clamped.text(), spoofed);
+        assert!(!clamped.was_truncated());
+        assert_eq!(
+            clamp_utf8_max_lines(spoofed.as_bytes(), 1, 100).unwrap(),
+            clamped
+        );
+        assert_eq!(clamp_str_max_lines_for_suffix(spoofed, 1, 100, 3), clamped);
+        assert!(flags(clamped.text()), "{spoofed:?}");
+    }
+    assert_eq!(clamp_str_lines("a\u{2028}bcdef", 5).text(), "a\u{2028}b");
+    assert_eq!(clamp_str_lines("a\rbcdef", 5).text(), "a\rbcd");
+}
+
+#[test]
 fn clamp_utf8_preview_matches_std_utf8_errors_small_and_adversarial() {
     let adversarial: &[&[u8]] = &[
         b"\x80",
@@ -555,6 +645,12 @@ fn clamp_utf8_preview_matches_std_utf8_errors_small_and_adversarial() {
                     clamp_utf8_max_lines(bad, max_lines, cap).unwrap_err(),
                     expected
                 );
+                for suffix in [0, 3, usize::MAX] {
+                    assert_eq!(
+                        clamp_utf8_max_lines_for_suffix(bad, max_lines, cap, suffix).unwrap_err(),
+                        expected
+                    );
+                }
             }
         }
     }
@@ -591,6 +687,10 @@ fn clamp_utf8_preview_matches_std_utf8_errors_across_one_mib_tail() {
                 clamp_utf8_max_lines(huge, max_lines, cap).unwrap(),
                 clamp_str_max_lines(&huge_str, max_lines, cap)
             );
+            assert_eq!(
+                clamp_utf8_max_lines_for_suffix(huge, max_lines, cap, 3).unwrap(),
+                clamp_str_max_lines_for_suffix(&huge_str, max_lines, cap, 3)
+            );
         }
     }
 
@@ -622,6 +722,10 @@ fn clamp_utf8_preview_matches_std_utf8_errors_across_one_mib_tail() {
             );
             assert_eq!(
                 clamp_utf8_max_lines(&corrupted, 0, cap).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                clamp_utf8_max_lines_for_suffix(&corrupted, 2, cap, 3).unwrap_err(),
                 expected
             );
             assert_eq!(clamp_utf8_words(&corrupted, cap).unwrap_err(), expected);
@@ -662,6 +766,10 @@ fn clamp_utf8_preview_matches_std_non_ff_and_eof_errors_at_one_mib_tail() {
                 clamp_utf8_max_lines(&bad_tail, 2, cap).unwrap_err(),
                 expected_seq
             );
+            assert_eq!(
+                clamp_utf8_max_lines_for_suffix(&bad_tail, 2, cap, 4).unwrap_err(),
+                expected_seq
+            );
             assert_eq!(clamp_utf8_words(&bad_tail, cap).unwrap_err(), expected_seq);
             assert_eq!(
                 clamp_utf8_words_for_suffix(&bad_tail, cap, 4).unwrap_err(),
@@ -683,6 +791,10 @@ fn clamp_utf8_preview_matches_std_non_ff_and_eof_errors_at_one_mib_tail() {
         );
         assert_eq!(
             clamp_utf8_max_lines(&eof_tail, 1, cap).unwrap_err(),
+            expected_eof
+        );
+        assert_eq!(
+            clamp_utf8_max_lines_for_suffix(&eof_tail, 1, cap, 4).unwrap_err(),
             expected_eof
         );
         assert_eq!(clamp_utf8_words(&eof_tail, cap).unwrap_err(), expected_eof);

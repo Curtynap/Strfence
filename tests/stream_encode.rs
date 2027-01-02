@@ -3,24 +3,32 @@ use core::fmt::{self, Write as _};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use strfence::cstr::{write_cstr_prefix, write_cstr_prefix_for_suffix, write_nul_sanitized};
-use strfence::json::write_json_escaped_into;
+use strfence::cstr::{
+    clamp_str_nul_sanitized_for_suffix, write_cstr_prefix, write_cstr_prefix_for_suffix,
+    write_nul_sanitized,
+};
+use strfence::json::{
+    clamp_str_json_escaped_for_suffix, write_json_escaped, write_json_escaped_into,
+};
 use strfence::stream_encode::{
     BoundedCStrResult, BoundedCStrWriter, BoundedJsonWriter, BoundedUrlWriter, BoundedXmlWriter,
     EncodedWriteResult,
 };
-use strfence::url::write_percent_encoded_into;
-use strfence::xml::write_xml_escaped_into;
+use strfence::url::{
+    clamp_str_percent_encoded_for_suffix, write_percent_encoded, write_percent_encoded_into,
+};
+use strfence::xml::{clamp_str_xml_escaped_for_suffix, write_xml_escaped, write_xml_escaped_into};
 
 const fn inspect_encoded_result_const(
     r: &EncodedWriteResult<'_>,
-) -> (usize, usize, usize, usize, bool) {
+) -> (usize, usize, usize, usize, bool, bool) {
     (
         r.written_bytes(),
         r.retained_raw_bytes(),
         r.original_len(),
         r.dropped_bytes(),
         r.was_truncated(),
+        r.suffix_applied(),
     )
 }
 
@@ -41,7 +49,7 @@ const fn inspect_cstr_result_const(
 }
 
 const fn inspect_json_writer_const(
-    w: &BoundedJsonWriter<'_>,
+    w: &BoundedJsonWriter<'_, '_>,
 ) -> (usize, usize, usize, usize, bool) {
     (
         w.capacity(),
@@ -52,7 +60,9 @@ const fn inspect_json_writer_const(
     )
 }
 
-const fn inspect_url_writer_const(w: &BoundedUrlWriter<'_>) -> (usize, usize, usize, usize, bool) {
+const fn inspect_url_writer_const(
+    w: &BoundedUrlWriter<'_, '_>,
+) -> (usize, usize, usize, usize, bool) {
     (
         w.capacity(),
         w.written_bytes(),
@@ -62,7 +72,9 @@ const fn inspect_url_writer_const(w: &BoundedUrlWriter<'_>) -> (usize, usize, us
     )
 }
 
-const fn inspect_xml_writer_const(w: &BoundedXmlWriter<'_>) -> (usize, usize, usize, usize, bool) {
+const fn inspect_xml_writer_const(
+    w: &BoundedXmlWriter<'_, '_>,
+) -> (usize, usize, usize, usize, bool) {
     (
         w.capacity(),
         w.written_bytes(),
@@ -420,6 +432,7 @@ fn cstr_nul_sanitized_writer_matches_write_nul_sanitized_across_all_splits_and_c
                 }
                 assert_eq!(w.written_bytes(), oracle.written_bytes());
                 assert_eq!(w.retained_raw_bytes(), oracle.raw_prefix_len());
+                assert_eq!(w.raw_prefix_len(), oracle.raw_prefix_len());
                 assert_eq!(w.original_len(), oracle.original_len());
                 assert_eq!(w.was_truncated(), oracle.was_truncated());
                 assert_eq!(w.had_nul(), oracle.had_nul());
@@ -511,6 +524,7 @@ fn cstr_suffix_writer_matches_write_cstr_prefix_for_suffix_across_all_splits_and
                     // Before `finish` the payload holds the retained prefix alone.
                     assert_eq!(w.written_bytes(), oracle.retained_prefix_bytes());
                     assert_eq!(w.retained_raw_bytes(), oracle.retained_prefix_bytes());
+                    assert_eq!(w.raw_prefix_len(), oracle.raw_prefix_len());
                     assert_eq!(w.original_len(), oracle.original_len());
                     assert_eq!(w.was_truncated(), oracle.was_truncated());
                     assert_eq!(w.had_nul(), oracle.truncated_at_nul());
@@ -523,6 +537,7 @@ fn cstr_suffix_writer_matches_write_cstr_prefix_for_suffix_across_all_splits_and
                     );
                     assert_eq!(res.written_bytes(), oracle.written_bytes());
                     assert_eq!(res.retained_raw_bytes(), oracle.retained_prefix_bytes());
+                    assert_eq!(res.raw_prefix_len(), oracle.raw_prefix_len());
                     assert_eq!(res.original_len(), oracle.original_len());
                     assert_eq!(res.was_truncated(), oracle.was_truncated());
                     assert_eq!(res.dropped_bytes(), oracle.dropped_bytes());
@@ -740,6 +755,31 @@ fn cstr_nul_sanitized_with_suffix_keeps_replacements_atomic() {
 }
 
 #[test]
+fn cstr_nul_sanitized_had_nul_describes_the_retained_output() {
+    // "abcd" + U+FFFD fills all 7 payload bytes; 'b' overflows, and making room for
+    // "..." drops the only replacement, so the result holds no replaced `\0`.
+    let mut buf = [0xAA_u8; 8];
+    let mut w = BoundedCStrWriter::nul_sanitized_with_suffix(&mut buf, "...");
+    w.write_str("abcd\0").unwrap();
+    assert!(w.had_nul());
+    w.write_str("b").unwrap();
+    assert!(!w.had_nul());
+    let r = w.finish();
+    assert_eq!(r.text(), "abcd...");
+    assert!(!r.had_nul() && r.was_truncated() && r.suffix_applied());
+    let plan = clamp_str_nul_sanitized_for_suffix("abcd\0b", 7, 3);
+    assert_eq!((plan.text(), plan.had_nul()), ("abcd", false));
+
+    // A suffix too long to apply still empties the prefix, replacement included.
+    let mut buf = [0xAA_u8; 5];
+    let mut w = BoundedCStrWriter::nul_sanitized_with_suffix(&mut buf, ".....");
+    w.write_str("\0abc").unwrap();
+    let r = w.finish();
+    assert_eq!(r.text(), "");
+    assert!(!r.had_nul() && !r.suffix_applied() && r.was_truncated());
+}
+
+#[test]
 fn cstr_suffix_writers_match_the_plain_constructors_without_a_suffix() {
     // Empty-suffix constructors are byte-identical to the plain ones for both policies.
     let mut plain_buf = [0xBB_u8; 6];
@@ -777,6 +817,328 @@ fn cstr_suffix_writers_match_the_plain_constructors_without_a_suffix() {
     assert_eq!(format!("{r1}"), "abc..");
     assert_eq!(<BoundedCStrResult<'_> as AsRef<str>>::as_ref(&r1), "abc..");
     assert_eq!(b1, b2);
+}
+
+/// The planner, the encoder, and the streaming writer of one encoded format, so one check
+/// covers the suffix rule of all three writers.
+struct EncodedFormat {
+    name: &'static str,
+    /// The retained prefix length and truncation flag of the `*_for_suffix` planner.
+    plan: fn(&str, usize, usize) -> (usize, bool),
+    encode: fn(&str) -> String,
+    write: for<'buf> fn(&'buf mut [u8], &[&str]) -> EncodedWriteResult<'buf>,
+    write_with_suffix: for<'buf> fn(&'buf mut [u8], &str, &[&str]) -> EncodedWriteResult<'buf>,
+}
+
+macro_rules! encoded_format {
+    ($writer:ident, $plan:path, $encode:path) => {
+        EncodedFormat {
+            name: stringify!($writer),
+            plan: |input, cap, suffix_bytes| {
+                let plan = $plan(input, cap, suffix_bytes);
+                (plan.text().len(), plan.was_truncated())
+            },
+            encode: |input| {
+                let mut out = String::new();
+                $encode(&mut out, input).unwrap();
+                out
+            },
+            write: |buf, chunks| {
+                let mut w = $writer::new(buf);
+                for &chunk in chunks {
+                    w.write_str(chunk).unwrap();
+                }
+                w.finish()
+            },
+            write_with_suffix: |buf, suffix, chunks| {
+                let cap = buf.len();
+                let mut w = $writer::with_suffix(buf, suffix);
+                for &chunk in chunks {
+                    w.write_str(chunk).unwrap();
+                }
+                assert_eq!(w.capacity(), cap);
+                assert_eq!(w.raw_prefix_len(), w.retained_raw_bytes());
+                let before = (w.written_bytes(), w.retained_raw_bytes());
+                let state = (w.original_len(), w.was_truncated());
+                let res = w.finish();
+                // Before `finish` the output holds the retained prefix alone.
+                let suffix_bytes = if res.suffix_applied() {
+                    suffix.len()
+                } else {
+                    0
+                };
+                assert_eq!(before.0 + suffix_bytes, res.written_bytes());
+                assert_eq!(before.1, res.retained_raw_bytes());
+                assert_eq!(state, (res.original_len(), res.was_truncated()));
+                res
+            },
+        }
+    };
+}
+
+const fn encoded_formats() -> [EncodedFormat; 3] {
+    [
+        encoded_format!(
+            BoundedJsonWriter,
+            clamp_str_json_escaped_for_suffix,
+            write_json_escaped
+        ),
+        encoded_format!(
+            BoundedUrlWriter,
+            clamp_str_percent_encoded_for_suffix,
+            write_percent_encoded
+        ),
+        encoded_format!(
+            BoundedXmlWriter,
+            clamp_str_xml_escaped_for_suffix,
+            write_xml_escaped
+        ),
+    ]
+}
+
+/// Checks a `with_suffix` writer against its planner for one input, suffix and capacity,
+/// written whole, scalar by scalar, and in every two-way split.
+fn check_encoded_suffix(format: &EncodedFormat, sample: &str, suffix: &str, cap: usize) {
+    let (retained, truncated) = (format.plan)(sample, cap, suffix.len());
+    let applied = truncated && !suffix.is_empty() && suffix.len() <= cap;
+    let mut expected = (format.encode)(&sample[..retained]);
+    if applied {
+        expected.push_str(suffix);
+    }
+
+    let check = |chunks: &[&str]| {
+        let ctx = format!(
+            "{} sample={sample:?} cap={cap} suffix={suffix:?} chunks={chunks:?}",
+            format.name
+        );
+        let mut buf = vec![0xAA_u8; cap];
+        let res = (format.write_with_suffix)(&mut buf, suffix, chunks);
+        assert_eq!(res.text(), expected, "{ctx}");
+        assert_eq!(res.written_bytes(), expected.len(), "{ctx}");
+        assert!(res.written_bytes() <= cap, "{ctx}");
+        assert_eq!(res.retained_raw_bytes(), retained, "{ctx}");
+        assert_eq!(res.raw_prefix_len(), retained, "{ctx}");
+        assert_eq!(res.original_len(), sample.len(), "{ctx}");
+        assert_eq!(res.dropped_bytes(), sample.len() - retained, "{ctx}");
+        assert_eq!(res.was_truncated(), truncated, "{ctx}");
+        assert_eq!(res.suffix_applied(), applied, "{ctx}");
+
+        // An empty suffix is the plain constructor, down to the untouched buffer tail.
+        if suffix.is_empty() {
+            let mut plain_buf = vec![0xAA_u8; cap];
+            let plain = (format.write)(&mut plain_buf, chunks);
+            assert_eq!(res, plain, "{ctx}");
+            assert_eq!(hash_of(&res), hash_of(&plain), "{ctx}");
+            assert_eq!(buf, plain_buf, "{ctx}");
+            assert!(buf[expected.len()..].iter().all(|&b| b == 0xAA), "{ctx}");
+        }
+    };
+
+    let bounds = char_boundaries(sample);
+    check(&[sample]);
+    let mut scalars = vec![""];
+    for pair in bounds.windows(2) {
+        scalars.push(&sample[pair[0]..pair[1]]);
+        scalars.push("");
+    }
+    check(&scalars);
+    for &split in &bounds {
+        check(&[&sample[..split], &sample[split..]]);
+    }
+}
+
+#[test]
+fn encoded_suffix_writers_match_their_planners_for_every_small_input() {
+    // Between them these scalars take every width each encoding can give a scalar, and the
+    // multi-byte ones are split by neither the capacity nor the suffix reservation.
+    let alphabet = ['a', '"', '&', '<', '\0', '\u{e9}', '\u{20ac}', '\u{1f980}'];
+    let mut samples = vec![String::new()];
+    let mut start = 0;
+    for _ in 0..3 {
+        let end = samples.len();
+        for i in start..end {
+            for ch in alphabet {
+                let mut longer = samples[i].clone();
+                longer.push(ch);
+                samples.push(longer);
+            }
+        }
+        start = end;
+    }
+    assert_eq!(samples.len(), 1 + 8 + 64 + 512);
+
+    for format in &encoded_formats() {
+        for sample in &samples {
+            let full = (format.encode)(sample).len();
+            for suffix in ["", ".", "...", "\u{2026}!", ".........."] {
+                for cap in 0..=full + 1 {
+                    check_encoded_suffix(format, sample, suffix, cap);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn encoded_suffix_writers_match_their_planners_on_longer_inputs() {
+    let samples = [
+        "plain ascii 123",
+        "a\"b\\c\nd\0\u{e9}\u{20ac}\u{1f980}",
+        "\u{1f980}<&>\"'\u{e9} tail of plain text",
+        "ab\u{65e5}\u{672c}\u{8a9e}&&&&xyz",
+    ];
+    for format in &encoded_formats() {
+        for sample in samples {
+            let full = (format.encode)(sample).len();
+            for suffix in ["", "...", "\u{2026}", "..........", "&hellip;"] {
+                for cap in 0..=full + 2 {
+                    check_encoded_suffix(format, sample, suffix, cap);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn encoded_suffix_reserves_room_only_once_output_overflows() {
+    for format in &encoded_formats() {
+        // Nine plain bytes fit ten, although ten minus the suffix would not hold them.
+        let mut buf = [0_u8; 10];
+        let res = (format.write_with_suffix)(&mut buf, "...", &["abcde", "fghi"]);
+        assert_eq!(res.text(), "abcdefghi", "{}", format.name);
+        assert!(!res.was_truncated() && !res.suffix_applied());
+
+        // Exactly full is not an overflow, and neither is an empty write after it.
+        let mut buf = [0_u8; 10];
+        let res = (format.write_with_suffix)(&mut buf, "...", &["abcde", "fghij", ""]);
+        assert_eq!(res.text(), "abcdefghij", "{}", format.name);
+        assert!(!res.was_truncated() && !res.suffix_applied());
+
+        // One more byte is: three bytes already written give way to the suffix.
+        let mut buf = [0_u8; 10];
+        let res = (format.write_with_suffix)(&mut buf, "...", &["abcde", "fghij", "k"]);
+        assert_eq!(res.text(), "abcdefg...", "{}", format.name);
+        assert_eq!(res.retained_raw_bytes(), 7);
+        assert_eq!(res.dropped_bytes(), 4);
+        assert!(res.was_truncated() && res.suffix_applied());
+
+        // Later writes that would fit the freed room stay dropped.
+        let mut buf = [0_u8; 10];
+        let res = (format.write_with_suffix)(&mut buf, "...", &["abcdefghijk", "l", "m"]);
+        assert_eq!(res.text(), "abcdefg...", "{}", format.name);
+        assert_eq!(res.original_len(), 13);
+
+        // A suffix that fills the buffer leaves no prefix; a longer one is left out too.
+        let mut buf = [0_u8; 3];
+        let res = (format.write_with_suffix)(&mut buf, "...", &["abcd"]);
+        assert_eq!((res.text(), res.suffix_applied()), ("...", true));
+        assert_eq!(res.retained_raw_bytes(), 0);
+        let mut buf = [0_u8; 2];
+        let res = (format.write_with_suffix)(&mut buf, "...", &["abcd"]);
+        assert_eq!((res.text(), res.suffix_applied()), ("", false));
+        assert_eq!((res.retained_raw_bytes(), res.dropped_bytes()), (0, 4));
+        assert!(res.was_truncated());
+    }
+}
+
+#[test]
+fn encoded_suffix_back_off_keeps_escapes_and_scalars_whole() {
+    // Capacity 8 with a 3-byte suffix leaves 5: each escape below starts before byte 5 and
+    // ends after it, so the back-off drops it whole.
+    let mut buf = [0_u8; 8];
+    let mut w = BoundedJsonWriter::with_suffix(&mut buf, "...");
+    w.write_str("abcd\"efg").unwrap();
+    let res = w.finish();
+    assert_eq!((res.text(), res.retained_raw_bytes()), ("abcd...", 4));
+
+    let mut buf = [0_u8; 8];
+    let mut w = BoundedUrlWriter::with_suffix(&mut buf, "...");
+    w.write_str("ab\u{e9}x").unwrap();
+    let res = w.finish();
+    assert_eq!((res.text(), res.retained_raw_bytes()), ("ab...", 2));
+
+    let mut buf = [0_u8; 8];
+    let mut w = BoundedXmlWriter::with_suffix(&mut buf, "...");
+    w.write_str("ab&xy").unwrap();
+    let res = w.finish();
+    assert_eq!((res.text(), res.retained_raw_bytes()), ("ab...", 2));
+
+    // JSON and XML copy a multi-byte scalar verbatim; it is not split either.
+    let mut buf = [0_u8; 8];
+    let mut w = BoundedJsonWriter::with_suffix(&mut buf, "...");
+    w.write_str("abcd\u{1f980}").unwrap();
+    assert_eq!(w.written_bytes(), 8);
+    w.write_str("x").unwrap();
+    assert_eq!((w.written_bytes(), w.retained_raw_bytes()), (4, 4));
+    assert_eq!(w.finish().text(), "abcd...");
+
+    // The suffix is copied verbatim, not encoded.
+    let mut buf = [0_u8; 6];
+    let mut w = BoundedXmlWriter::with_suffix(&mut buf, "<&>");
+    w.write_str("abcdefg").unwrap();
+    assert_eq!(w.finish().text(), "abc<&>");
+}
+
+#[test]
+fn encoded_results_outlive_a_non_static_suffix() {
+    for format in &encoded_formats() {
+        let mut buf = [0_u8; 8];
+        let res = {
+            let suffix = String::from("...");
+            (format.write_with_suffix)(&mut buf, &suffix, &["hello world!"])
+        };
+        // `suffix` has already been dropped, while `res` borrows only `buf`.
+        assert_eq!(res.text(), "hello...", "{}", format.name);
+        assert!(res.suffix_applied());
+    }
+}
+
+#[test]
+fn encoded_suffix_is_part_of_the_text_but_not_of_the_counts() {
+    let mut buf = [0_u8; 8];
+    let mut w = BoundedJsonWriter::with_suffix(&mut buf, "...");
+    w.write_str("a\"bcdefgh").unwrap();
+    let res = w.finish();
+    assert_eq!(inspect_encoded_result_const(&res), (8, 4, 9, 5, true, true));
+    assert_eq!(format!("{res}"), "a\\\"bc...");
+    assert_eq!(
+        <EncodedWriteResult<'_> as AsRef<str>>::as_ref(&res),
+        res.text()
+    );
+    assert_eq!(
+        <EncodedWriteResult<'_> as AsRef<[u8]>>::as_ref(&res),
+        b"a\\\"bc..."
+    );
+}
+
+#[test]
+fn encoded_suffix_writers_redact_the_suffix_in_debug_output() {
+    let mut json_buf = [0_u8; 32];
+    let mut json = BoundedJsonWriter::with_suffix(&mut json_buf, "SECRET_SUFFIX");
+    let mut url_buf = [0_u8; 32];
+    let mut url = BoundedUrlWriter::with_suffix(&mut url_buf, "SECRET_SUFFIX");
+    let mut xml_buf = [0_u8; 32];
+    let mut xml = BoundedXmlWriter::with_suffix(&mut xml_buf, "SECRET_SUFFIX");
+    let payload = "opaque-payload-opaque-payload-opaque";
+    for w in [&mut json as &mut dyn fmt::Write, &mut url, &mut xml] {
+        w.write_str(payload).unwrap();
+    }
+
+    let writers = [format!("{json:?}"), format!("{url:#?}"), format!("{xml:?}")];
+    for output in &writers {
+        assert!(output.contains("suffix_len: 13"), "missing in: {output}");
+    }
+    for res in [json.finish(), url.finish(), xml.finish()] {
+        assert!(res.text().ends_with("SECRET_SUFFIX"));
+        let output = format!("{res:?} {res:#?}");
+        assert!(output.contains("suffix_applied: true"));
+        assert!(!output.contains("SECRET"), "leaked in: {output}");
+        assert!(!output.contains("opaque"), "leaked in: {output}");
+    }
+    for output in &writers {
+        assert!(!output.contains("SECRET"), "leaked in: {output}");
+        assert!(!output.contains("opaque"), "leaked in: {output}");
+    }
 }
 
 #[test]
@@ -1378,7 +1740,10 @@ fn trait_impls_const_accessors_and_equality_semantics() {
     assert_eq!(as_str, "a\\\"b");
     assert_eq!(as_bytes, b"a\\\"b");
     assert_eq!(format!("{res_a}"), "a\\\"b");
-    assert_eq!(inspect_encoded_result_const(&res_a), (4, 3, 3, 0, false));
+    assert_eq!(
+        inspect_encoded_result_const(&res_a),
+        (4, 3, 3, 0, false, false)
+    );
 
     // Truncated vs untruncated empty results are not equal.
     let mut e1 = [];
@@ -1558,4 +1923,43 @@ fn debug_formatting_redacts_buffer_contents_on_all_writers_and_results() {
     assert!(cstr3_writer_after.contains("BoundedCStrWriter"));
     assert!(cstr3_writer_after.contains("suffix_len: 21"));
     assert!(cstr3_res_dbg.contains("suffix_applied: false"));
+}
+
+#[test]
+fn debug_prints_each_counter_under_its_own_name() {
+    // One raw byte is written as several, so the written and the raw count differ.
+    let (mut b1, mut b2, mut b3, mut b4) = ([0_u8; 8], [0_u8; 8], [0_u8; 8], [0_u8; 8]);
+    let mut json = BoundedJsonWriter::new(&mut b1);
+    let mut url = BoundedUrlWriter::new(&mut b2);
+    let mut xml = BoundedXmlWriter::new(&mut b3);
+    let mut cstr = BoundedCStrWriter::nul_sanitized(&mut b4);
+    json.write_str("a\"b").unwrap();
+    url.write_str("a b").unwrap();
+    xml.write_str("a<b").unwrap();
+    cstr.write_str("a\0b").unwrap();
+    for (debug, fields) in [
+        (
+            format!("{json:?}"),
+            " capacity: 8, written_bytes: 4, retained_raw_bytes: 3,",
+        ),
+        (
+            format!("{url:?}"),
+            " capacity: 8, written_bytes: 5, retained_raw_bytes: 3,",
+        ),
+        (
+            format!("{xml:?}"),
+            " capacity: 8, written_bytes: 6, retained_raw_bytes: 3,",
+        ),
+        (
+            format!("{cstr:?}"),
+            " capacity: 8, payload_capacity: 7, written_bytes: 5, retained_raw_bytes: 3,",
+        ),
+    ] {
+        assert!(debug.contains(fields), "`{fields}` missing in: {debug}");
+    }
+    // Truncated without a suffix, so the two flags differ.
+    json.write_str("cdefg").unwrap();
+    let result = format!("{:?}", json.finish());
+    let flags = "was_truncated: true, suffix_applied: false";
+    assert!(result.contains(flags), "`{flags}` missing in: {result}");
 }

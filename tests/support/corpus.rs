@@ -3,8 +3,10 @@
 //! [`corpus`] lists every vector in a fixed order and [`evaluate`] derives each
 //! expected output through the public `strfence` API only, never crate
 //! internals, so a core behaviour change fails the freshness test in
-//! `tests/vectors.rs` instead of silently updating an expectation. Only this
-//! module needs the core; the schema it renders lives in `vectors`.
+//! `tests/vectors.rs` instead of silently updating an expectation. [`oracle`]
+//! works every answer out a second time without the core and the two must agree,
+//! so regenerating the file cannot turn a core bug into an expectation. Only
+//! this module needs the core; the schema it renders lives in `vectors`.
 
 use core::fmt;
 use core::str::{Utf8Error, from_utf8};
@@ -28,17 +30,19 @@ use strfence::writer::{BoundedWriteResult, BoundedWriter};
 use strfence::xml::{XmlClampResult, XmlWriteResult};
 use strfence::{
     ChunkError, ClampResult, chunk_utf8, clamp_str_chars, clamp_str_chars_for_suffix,
-    clamp_str_for_suffix, clamp_utf8, clamp_utf8_for_suffix, cstr, csv, floor_char_boundary,
-    hygiene, json, preview, truncate_str, url, utf16, xml,
+    clamp_str_for_suffix, clamp_utf8, clamp_utf8_chars, clamp_utf8_chars_for_suffix,
+    clamp_utf8_for_suffix, cstr, csv, floor_char_boundary, hygiene, json, preview, truncate_str,
+    url, utf16, xml,
 };
 
-use crate::vectors::{Item, Param, Record, Step, Value};
+use crate::vectors::{self, Item, Param, Record, Step, Value};
 
 /// The byte every writer destination is prefilled with, so a zero byte can only
 /// come from a written terminator.
 const FILL: u8 = 0xAA;
 
 /// One vector to evaluate: a single call or a script over one handle.
+#[derive(Debug)]
 pub struct Case {
     op: &'static str,
     input: Vec<u8>,
@@ -168,18 +172,9 @@ fn script(op: &'static str, params: Vec<(&'static str, Param)>, steps: Vec<Step>
             );
         }
     }
-    let input = steps
-        .iter()
-        .filter_map(|step| match step {
-            Step::Push(bytes) | Step::Write(bytes) => Some(bytes.as_slice()),
-            _ => None,
-        })
-        .flatten()
-        .copied()
-        .collect();
     Case {
         op,
-        input,
+        input: vectors::payloads(&steps),
         params,
         steps,
     }
@@ -406,16 +401,23 @@ fn bounded_fields(result: &BoundedWriteResult<'_>) -> Fields {
     ]
 }
 
-/// The `EncodedWriteResult` accessors.
-fn encoded_fields(result: &EncodedWriteResult<'_>) -> Fields {
-    vec![
+/// The `EncodedWriteResult` accessors; `suffix_applied` is listed only for a
+/// case that configures a suffix.
+fn encoded_fields(result: &EncodedWriteResult<'_>, suffix: Option<&str>) -> Fields {
+    let mut fields = vec![
         f_text(result.text()),
         f("written_bytes", result.written_bytes()),
         f("retained_raw_bytes", result.retained_raw_bytes()),
         f("original_len", result.original_len()),
         f("dropped_bytes", result.dropped_bytes()),
         f_bool("was_truncated", result.was_truncated()),
-    ]
+    ];
+    if suffix.is_some() {
+        fields.push(f_bool("suffix_applied", result.suffix_applied()));
+    } else {
+        assert!(!result.suffix_applied(), "no suffix was configured");
+    }
+    fields
 }
 
 /// The `BoundedCStrResult` accessors; the raw byte count is listed as
@@ -435,14 +437,26 @@ fn cstr_writer_fields(result: &BoundedCStrResult<'_>) -> Fields {
     ]
 }
 
-/// The `StreamClampResult` accessors.
-fn stream_clamp_fields(result: &StreamClampResult<'_>) -> Fields {
-    vec![
+/// The `StreamClampResult` accessors; the three about a suffix are listed only
+/// for a case that configures one.
+fn stream_clamp_fields(result: &StreamClampResult<'_>, suffix: Option<&str>) -> Fields {
+    let mut fields = vec![
         f_text(result.text()),
         f("original_len", narrow(result.original_len())),
         f("dropped_bytes", narrow(result.dropped_bytes())),
         f_bool("was_truncated", result.was_truncated()),
-    ]
+    ];
+    if suffix.is_some() {
+        fields.extend([
+            f("retained_prefix_bytes", result.retained_prefix_bytes()),
+            f("written_bytes", result.text().len()),
+            f_bool("suffix_applied", result.suffix_applied()),
+        ]);
+    } else {
+        assert!(!result.suffix_applied(), "no suffix was configured");
+        assert_eq!(result.retained_prefix_bytes(), result.text().len());
+    }
+    fields
 }
 
 /// A fresh destination of `dst_len` bytes for a writer.
@@ -510,12 +524,14 @@ pub fn corpus() -> Vec<Case> {
     cases
 }
 
-/// Renders the whole corpus through the core: the generator proper.
+/// Renders the whole corpus through the core: the generator proper. Every answer
+/// of the core has to be the one the oracle gives.
 pub fn records() -> Vec<Record> {
     corpus()
         .into_iter()
         .map(|case| {
             let expected = evaluate(&case);
+            oracle::check(&case, &expected);
             let mut pairs = Vec::new();
             if !expected.steps.is_empty() {
                 pairs.push(("steps".to_owned(), Value::Steps(expected.steps.clone())));
@@ -626,7 +642,7 @@ macro_rules! try_fields {
     };
 }
 
-/// `truncate_*`, `clamp_str_chars*`, `floor_char_boundary` and `chunk_utf8`.
+/// `truncate_*`, `clamp_*_chars*`, `floor_char_boundary` and `chunk_utf8`.
 fn evaluate_core(case: &Case) -> Option<Outcome> {
     let input = case.input.as_slice();
     Some(match case.op {
@@ -653,6 +669,13 @@ fn evaluate_core(case: &Case) -> Option<Outcome> {
             case.num("max_chars"),
             case.num("suffix_chars"),
         ))),
+        "clamp_utf8_chars" => {
+            try_fields!(clamp_utf8_chars(input, case.num("max_chars")), clamp_fields)
+        }
+        "clamp_utf8_chars_for_suffix" => try_fields!(
+            clamp_utf8_chars_for_suffix(input, case.num("max_chars"), case.num("suffix_chars")),
+            clamp_fields
+        ),
         "floor_char_boundary" => Ok(vec![f(
             "boundary",
             floor_char_boundary(case.text(), case.num("index")),
@@ -675,7 +698,7 @@ fn evaluate_core(case: &Case) -> Option<Outcome> {
     })
 }
 
-/// Whether `op` belongs to `evaluate_preview_utf16`, which takes `&str` input.
+/// Whether `op` is one of the `evaluate_preview_utf16` ops that take `&str` input.
 fn is_preview_utf16_op(op: &str) -> bool {
     matches!(
         op,
@@ -692,6 +715,17 @@ fn is_preview_utf16_op(op: &str) -> bool {
 
 /// `preview::*` and `utf16::*`.
 fn evaluate_preview_utf16(case: &Case) -> Option<Outcome> {
+    if case.op == "clamp_utf8_max_lines_for_suffix" {
+        return Some(try_fields!(
+            preview::clamp_utf8_max_lines_for_suffix(
+                &case.input,
+                case.num("max_lines"),
+                case.num("max_bytes"),
+                case.num("suffix_bytes"),
+            ),
+            clamp_fields
+        ));
+    }
     if !is_preview_utf16_op(case.op) {
         return None;
     }
@@ -977,11 +1011,15 @@ fn evaluate_validator(case: &Case) -> Expected {
     finish_script(steps, fields, failure)
 }
 
-/// `StreamClamper` over a prefix buffer of `max_bytes` bytes; a successful
-/// finish adds the `StreamClampResult` accessors.
+/// `StreamClamper` over a prefix buffer of `max_bytes` bytes, with an optional
+/// suffix; a successful finish adds the `StreamClampResult` accessors.
 fn evaluate_clamper(case: &Case) -> Expected {
     let mut prefix = vec![FILL; case.num("max_bytes")];
-    let mut clamper = Some(StreamClamper::new(&mut prefix));
+    let suffix = case.suffix();
+    let mut clamper = Some(match suffix {
+        Some(suffix) => StreamClamper::with_suffix(&mut prefix, suffix),
+        None => StreamClamper::new(&mut prefix),
+    });
     let mut steps = Vec::new();
     let mut fields = Vec::new();
     let mut failure = None;
@@ -995,7 +1033,7 @@ fn evaluate_clamper(case: &Case) -> Expected {
             }
             Step::Finish => match clamper.take().expect("finish once").finish() {
                 Ok(result) => {
-                    fields.extend(stream_clamp_fields(&result));
+                    fields.extend(stream_clamp_fields(&result, suffix));
                     vec![Item::Ok]
                 }
                 Err(error) => {
@@ -1077,11 +1115,12 @@ fn run_writer<W: fmt::Write>(
     finish_script(steps, fields, None)
 }
 
-/// The five incremental writers.
+/// The five incremental writers, each with an optional suffix.
 fn evaluate_writer(case: &Case) -> Expected {
     let mut dst = destination(case);
+    let suffix = case.suffix();
     match case.op {
-        "BoundedWriter" => match case.suffix() {
+        "BoundedWriter" => match suffix {
             Some(suffix) => run_writer(
                 case,
                 BoundedWriter::with_suffix(&mut dst, suffix),
@@ -1091,15 +1130,33 @@ fn evaluate_writer(case: &Case) -> Expected {
                 bounded_fields(&writer.finish())
             }),
         },
-        "BoundedJsonWriter" => run_writer(case, BoundedJsonWriter::new(&mut dst), |writer| {
-            encoded_fields(&writer.finish())
-        }),
-        "BoundedUrlWriter" => run_writer(case, BoundedUrlWriter::new(&mut dst), |writer| {
-            encoded_fields(&writer.finish())
-        }),
-        "BoundedXmlWriter" => run_writer(case, BoundedXmlWriter::new(&mut dst), |writer| {
-            encoded_fields(&writer.finish())
-        }),
+        "BoundedJsonWriter" => {
+            let writer = match suffix {
+                Some(suffix) => BoundedJsonWriter::with_suffix(&mut dst, suffix),
+                None => BoundedJsonWriter::new(&mut dst),
+            };
+            run_writer(case, writer, |writer| {
+                encoded_fields(&writer.finish(), suffix)
+            })
+        }
+        "BoundedUrlWriter" => {
+            let writer = match suffix {
+                Some(suffix) => BoundedUrlWriter::with_suffix(&mut dst, suffix),
+                None => BoundedUrlWriter::new(&mut dst),
+            };
+            run_writer(case, writer, |writer| {
+                encoded_fields(&writer.finish(), suffix)
+            })
+        }
+        "BoundedXmlWriter" => {
+            let writer = match suffix {
+                Some(suffix) => BoundedXmlWriter::with_suffix(&mut dst, suffix),
+                None => BoundedXmlWriter::new(&mut dst),
+            };
+            run_writer(case, writer, |writer| {
+                encoded_fields(&writer.finish(), suffix)
+            })
+        }
         "BoundedCStrWriter" => evaluate_cstr_writer(case, &mut dst),
         _ => panic!("{} is not a writer op", case.op),
     }
@@ -1221,6 +1278,41 @@ fn truncate_cases() -> Vec<Case> {
     ]
 }
 
+/// Scalar-count truncation of raw bytes, whose tail is validated past the cut.
+fn utf8_chars_cases() -> Vec<Case> {
+    let plain = |input: &[u8], max_chars: usize| {
+        call("clamp_utf8_chars", input, vec![("max_chars", n(max_chars))])
+    };
+    let suffixed = |input: &[u8], max_chars: usize, suffix_chars: usize| {
+        let params = vec![
+            ("max_chars", n(max_chars)),
+            ("suffix_chars", n(suffix_chars)),
+        ];
+        call("clamp_utf8_chars_for_suffix", input, params)
+    };
+    let scalars = b"a\xc3\xa9\xe2\x82\xac\xf0\x9f\xa6\x80z";
+    let crabs = b"\xf0\x9f\xa6\x80\xf0\x9f\xa6\x80\xf0\x9f\xa6\x80";
+    vec![
+        plain(scalars, 3),
+        plain(scalars, 5),
+        plain(scalars, 0),
+        plain(scalars, usize::MAX),
+        plain(crabs, 2),
+        plain(crabs, 3),
+        plain(b"ok\xff", 1),
+        plain(b"ok\xc3", 2),
+        plain(b"ok\xc3", 0),
+        suffixed(scalars, 4, 3),
+        suffixed(scalars, 5, 3),
+        suffixed(scalars, 4, 0),
+        suffixed(scalars, 4, 1),
+        suffixed(crabs, 2, 1),
+        suffixed(b"hello", 2, 5),
+        suffixed(b"hello", 3, 3),
+        suffixed(b"ok\xff", 1, 3),
+    ]
+}
+
 /// `floor_char_boundary` and complete-input chunking.
 fn boundary_chunk_cases() -> Vec<Case> {
     let cafe = b"caf\xc3\xa9!";
@@ -1257,6 +1349,7 @@ fn boundary_chunk_cases() -> Vec<Case> {
 fn core_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     cases.extend(truncate_cases());
+    cases.extend(utf8_chars_cases());
     cases.extend(boundary_chunk_cases());
     cases
 }
@@ -1339,6 +1432,46 @@ fn clamper_cases() -> Vec<Case> {
             chunker(1),
             vec![push(b"\xc3\xa9"), Step::Finish],
         ),
+    ]
+}
+
+/// `StreamClamper` scripts with a truncation suffix, which a stream that fits never gains.
+fn suffixed_clamper_cases() -> Vec<Case> {
+    let clamper = |max_bytes: usize, suffix: &[u8], steps: Vec<Step>| {
+        let params = vec![("max_bytes", n(max_bytes)), ("suffix_hex", bx(suffix))];
+        script("StreamClamper", params, steps)
+    };
+    vec![
+        clamper(
+            7,
+            b"...",
+            vec![push(b"caf\xc3\xa9"), push(b" world"), Step::Finish],
+        ),
+        clamper(
+            7,
+            b"...",
+            vec![push(b"caf\xc3\xa9"), push(b"!!"), Step::Finish],
+        ),
+        clamper(
+            8,
+            b"...",
+            vec![push(b"abcde"), push(b"fghij"), Step::Finish],
+        ),
+        clamper(
+            6,
+            b"\xe2\x80\xa6",
+            vec![push(b"ab\xc3"), push(b"\xa9cdef"), Step::Finish],
+        ),
+        clamper(4, b"", vec![push(b"caf\xc3\xa9"), Step::Finish]),
+        clamper(2, b".....", vec![push(b"abc"), Step::Finish]),
+        clamper(3, b"...", vec![push(b"abcd"), Step::Finish]),
+        clamper(
+            4,
+            b"...",
+            vec![push(b"abcdef"), push(b"\xff"), Step::Finish],
+        ),
+        clamper(4, b"...", vec![push(b"abcde\xc3"), Step::Finish]),
+        clamper(4, b"...", vec![push(b"abcdef")]),
     ]
 }
 
@@ -1431,6 +1564,7 @@ fn stream_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     cases.extend(validator_cases());
     cases.extend(clamper_cases());
+    cases.extend(suffixed_clamper_cases());
     cases.extend(chunker_cases());
     cases
 }
@@ -1486,6 +1620,32 @@ fn preview_cases() -> Vec<Case> {
     ]
 }
 
+/// The combined line and byte cap of raw bytes, with a reserved suffix.
+fn utf8_max_lines_cases() -> Vec<Case> {
+    let suffixed = |input: &[u8], max_lines: usize, max_bytes: usize, suffix_bytes: usize| {
+        let params = vec![
+            ("max_lines", n(max_lines)),
+            ("max_bytes", n(max_bytes)),
+            ("suffix_bytes", n(suffix_bytes)),
+        ];
+        call("clamp_utf8_max_lines_for_suffix", input, params)
+    };
+    let lines = b"one\ntwo\nthree";
+    vec![
+        suffixed(lines, 2, 64, 3),
+        suffixed(lines, 2, usize::MAX, 3),
+        suffixed(lines, 2, 8, 3),
+        suffixed(lines, 2, 7, 0),
+        suffixed(lines, 2, 3, 5),
+        suffixed(lines, 0, 9, 3),
+        suffixed(b"one\ntwo", 2, 7, 3),
+        suffixed(b"caf\xc3\xa9-long-line", 1, 7, 3),
+        suffixed(b"ab\r\ncd\r\nef", 2, 6, 3),
+        suffixed(b"a\nb\xff", 1, 1, 0),
+        suffixed(b"a\n\xff", 0, 8, 3),
+    ]
+}
+
 /// UTF-16 code-unit budgets.
 fn utf16_cases() -> Vec<Case> {
     let japanese = b"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e";
@@ -1506,6 +1666,11 @@ fn utf16_cases() -> Vec<Case> {
         call(
             "clamp_str_utf16",
             b"a\xf0\x9f\xa6\x80b",
+            vec![("max_units", n(3))],
+        ),
+        call(
+            "clamp_str_utf16",
+            b"a\xf0\x9f\xa6\x80b",
             vec![("max_units", n(usize::MAX))],
         ),
         call("clamp_str_utf16", japanese, vec![("max_units", n(3))]),
@@ -1518,6 +1683,11 @@ fn utf16_cases() -> Vec<Case> {
             "clamp_str_utf16_for_suffix",
             b"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e!",
             vec![("max_units", n(3)), ("suffix_units", n(1))],
+        ),
+        call(
+            "clamp_str_utf16_for_suffix",
+            b"a\xf0\x9f\xa6\x80bc",
+            vec![("max_units", n(4)), ("suffix_units", n(1))],
         ),
         call(
             "clamp_str_utf16_for_suffix",
@@ -1536,6 +1706,7 @@ fn utf16_cases() -> Vec<Case> {
 fn preview_utf16_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     cases.extend(preview_cases());
+    cases.extend(utf8_max_lines_cases());
     cases.extend(utf16_cases());
     cases
 }
@@ -1687,6 +1858,7 @@ fn csv_cases() -> Vec<Case> {
 fn url_cases() -> Vec<Case> {
     vec![
         call("percent_encoded_len", b"\xf0\x9f\xa6\x80", none()),
+        call("percent_encoded_len", b"-._~/", none()),
         call(
             "clamp_utf8_percent_encoded",
             b"a\xf0\x9f\xa6\x80",
@@ -1711,6 +1883,11 @@ fn url_cases() -> Vec<Case> {
             "write_percent_encoded_into",
             b"a \xc3\xa9",
             vec![("dst_len", n(8))],
+        ),
+        call(
+            "write_percent_encoded_into",
+            b"-._~/",
+            vec![("dst_len", n(7))],
         ),
         call(
             "write_percent_encoded_into",
@@ -1891,6 +2068,9 @@ fn hygiene_cases() -> Vec<Case> {
         call("is_bidi_control", b"\xe2\x80\xae", none()),
         call("is_bidi_control", b"\xd8\x9c", none()),
         call("is_bidi_control", b"\xe2\x80\xa8", none()),
+        call("is_bidi_control", b"\xe2\x81\xa6", none()),
+        call("is_bidi_control", b"\xe2\x81\xa9", none()),
+        call("is_bidi_control", b"\xe2\x81\xaa", none()),
         call("is_unsafe_display_control", b"\x1b", none()),
         call("is_unsafe_display_control", b"\x7f", none()),
         call("is_line_separator_control", b"\xe2\x80\xa9", none()),
@@ -2026,6 +2206,54 @@ fn encoded_writer_cases() -> Vec<Case> {
     ]
 }
 
+/// A script that writes `parts` into `dst_len` bytes with a truncation suffix.
+fn suffixed_writer(op: &'static str, dst_len: usize, suffix: &[u8], parts: &[&[u8]]) -> Case {
+    let params = vec![("dst_len", n(dst_len)), ("suffix_hex", bx(suffix))];
+    let mut steps: Vec<Step> = parts.iter().map(|part| write(part)).collect();
+    steps.push(Step::Finish);
+    script(op, params, steps)
+}
+
+/// The JSON, URL and XML writers with a truncation suffix: no escape is split by
+/// the back-off, and the suffix itself is never escaped.
+fn suffixed_encoded_writer_cases() -> Vec<Case> {
+    let json = |dst_len, suffix: &[u8], parts: &[&[u8]]| {
+        suffixed_writer("BoundedJsonWriter", dst_len, suffix, parts)
+    };
+    let url = |dst_len, suffix: &[u8], parts: &[&[u8]]| {
+        suffixed_writer("BoundedUrlWriter", dst_len, suffix, parts)
+    };
+    let xml = |dst_len, suffix: &[u8], parts: &[&[u8]]| {
+        suffixed_writer("BoundedXmlWriter", dst_len, suffix, parts)
+    };
+    vec![
+        json(4, b"...", &[b"a\"b"]),
+        json(5, b"...", &[b"a\"bcd"]),
+        json(4, b"...", &[b"a\"", b"bc"]),
+        json(8, b"...", &[b"abcde", b"fghij"]),
+        json(10, b"...", &[b"ab\x01", b"cdefgh"]),
+        json(7, b"...", &[b"caf\xc3\xa9 world"]),
+        json(9, b"\\u2026", &[b"abcdefghij"]),
+        json(3, b"", &[b"ab\""]),
+        json(3, b".....", &[b"abcd"]),
+        json(3, b"...", &[b"abcd"]),
+        url(10, b"...", &[b"a \xc3\xa9"]),
+        url(6, b"...", &[b"a bcd"]),
+        url(7, b"...", &[b"a\xc3\xa9z"]),
+        url(10, b"%E2%80%A6", &[b"a\xc3\xa9", b" b"]),
+        url(9, b"%E2%80%A6", &[b"abcdefghij"]),
+        url(5, b"", &[b"a b c"]),
+        url(3, b"%E2%80%A6", &[b"abcd"]),
+        xml(5, b"...", &[b"a<"]),
+        xml(7, b"...", &[b"a<bcd"]),
+        xml(8, b"...", &[b"ab\xf0\x9f\xa6\x80", b"cde"]),
+        xml(12, b"&#8230;", &[b"a<", b"bcdefghi"]),
+        xml(4, b"", &[b"ab<"]),
+        xml(3, b"&#8230;", &[b"abcd"]),
+        xml(3, b"...", &[b"abcd"]),
+    ]
+}
+
 /// `BoundedCStrWriter` under both NUL policies, with an optional suffix.
 fn cstr_writer_cases() -> Vec<Case> {
     let dots = bx(b"...");
@@ -2096,9 +2324,28 @@ fn cstr_writer_cases() -> Vec<Case> {
             vec![
                 ("dst_len", n(6)),
                 ("nul_sanitized", flag(true)),
-                ("suffix_hex", dots),
+                ("suffix_hex", dots.clone()),
             ],
             vec![write(b"a\x00b"), write(b"c"), Step::Finish],
+        ),
+        // The back-off drops the only replaced NUL here, and keeps it below.
+        script(
+            "BoundedCStrWriter",
+            vec![
+                ("dst_len", n(8)),
+                ("nul_sanitized", flag(true)),
+                ("suffix_hex", dots.clone()),
+            ],
+            vec![write(b"abcd\x00b"), Step::Finish],
+        ),
+        script(
+            "BoundedCStrWriter",
+            vec![
+                ("dst_len", n(8)),
+                ("nul_sanitized", flag(true)),
+                ("suffix_hex", dots),
+            ],
+            vec![write(b"a\x00bcdefg"), Step::Finish],
         ),
     ]
 }
@@ -2108,6 +2355,7 @@ fn writer_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     cases.extend(bounded_writer_cases());
     cases.extend(encoded_writer_cases());
+    cases.extend(suffixed_encoded_writer_cases());
     cases.extend(cstr_writer_cases());
     cases
 }
@@ -2332,6 +2580,33 @@ fn fuzz_budget_cases(rng: &mut XorShift64, cases: &mut Vec<Case>) {
     }
 }
 
+/// Deterministic generated inputs for the scalar and line caps of raw bytes;
+/// the caps are small because an input has at most five atoms.
+fn fuzz_utf8_cases(rng: &mut XorShift64, cases: &mut Vec<Case>) {
+    for _ in 0..8 {
+        let input = generated_input(rng, true);
+        let cap = 1 + rng.below(3);
+        let suffix = rng.below(3);
+        generate!(cases, "clamp_utf8_chars", input, "max_chars" = cap);
+        generate!(
+            cases,
+            "clamp_utf8_chars_for_suffix",
+            input,
+            "max_chars" = cap,
+            "suffix_chars" = suffix
+        );
+        let max_bytes = generated_cap(rng, input.len(), true);
+        generate!(
+            cases,
+            "clamp_utf8_max_lines_for_suffix",
+            input,
+            "max_lines" = cap,
+            "max_bytes" = max_bytes,
+            "suffix_bytes" = suffix
+        );
+    }
+}
+
 /// Deterministic generated inputs for the ops whose semantics are cheap to
 /// vary: every byte-level clamp, chunking, and the encoded budgets.
 fn fuzz_cases() -> Vec<Case> {
@@ -2339,5 +2614,598 @@ fn fuzz_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     fuzz_clamp_cases(&mut rng, &mut cases);
     fuzz_budget_cases(&mut rng, &mut cases);
+    fuzz_utf8_cases(&mut rng, &mut cases);
     cases
+}
+
+/// What every record must hold, worked out by brute force from the documented rules.
+///
+/// Nothing in here calls `strfence`: text is cut by trying every prefix, encoded as a whole by
+/// string replacement and validated by [`from_utf8`]. An op without a rule here stops the
+/// generator.
+mod oracle {
+    use core::fmt::Write as _;
+    use core::mem;
+    use core::str::{Utf8Error, from_utf8};
+
+    use super::{Case, Expected, Fields, f, f_bool, f_text};
+    use crate::vectors::{Item, Step, Value};
+
+    /// Every character with the Unicode property `Bidi_Control`.
+    const BIDI: &str = "\u{61C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\
+        \u{2066}\u{2067}\u{2068}\u{2069}";
+
+    /// Requires the core's answer to `case` to be the oracle's, in any field order.
+    pub fn check(case: &Case, core: &Expected) {
+        let own = answer(case);
+        let sorted = |expected: &Expected| {
+            let mut fields = expected.fields.clone();
+            fields.sort_by(|(left, _), (right, _)| left.cmp(right));
+            fields
+        };
+        assert_eq!(
+            (&core.steps, sorted(core), core.status, &core.detail),
+            (&own.steps, sorted(&own), own.status, &own.detail),
+            "the core (left) and its oracle (right) disagree on {case:?}"
+        );
+    }
+
+    fn answer(case: &Case) -> Expected {
+        match case.op {
+            "Utf8StreamValidator" | "StreamClamper" => stream(case),
+            "StreamChunker" => chunker(case),
+            "chunk_utf8" => chunks(case),
+            _ => match from_utf8(&case.input) {
+                // No write can fail, so every step of a writer script is `ok`.
+                Ok(text) => ok(vec![vec![Item::Ok]; case.steps.len()], fields(case, text)),
+                Err(error) => failed("INVALID_UTF8", utf8_detail(error)),
+            },
+        }
+    }
+
+    fn ok(steps: Vec<Vec<Item>>, fields: Fields) -> Expected {
+        Expected {
+            steps,
+            fields,
+            status: "OK",
+            detail: String::from("-"),
+        }
+    }
+
+    fn failed(status: &'static str, detail: String) -> Expected {
+        Expected {
+            steps: Vec::new(),
+            fields: Vec::new(),
+            status,
+            detail,
+        }
+    }
+
+    fn utf8_detail(error: Utf8Error) -> String {
+        let incomplete = error.error_len().is_none();
+        let error_len = error.error_len().unwrap_or(0);
+        format!("{},{error_len},{incomplete}", error.valid_up_to())
+    }
+
+    /// Every split of `text` at a scalar boundary, the longest prefix first.
+    fn splits(text: &str) -> impl Iterator<Item = (&str, &str)> {
+        (0..=text.len())
+            .rev()
+            .filter_map(|end| text.split_at_checked(end))
+    }
+
+    /// All of `text` if it measures at most `cap`, otherwise its longest prefix that measures
+    /// at most `cap` less the `reserved` room.
+    fn fit(text: &str, cap: usize, reserved: usize, measure: impl Fn(&str) -> usize) -> &str {
+        let budget = if measure(text) <= cap {
+            cap
+        } else {
+            cap.saturating_sub(reserved)
+        };
+        splits(text)
+            .map(|(prefix, _)| prefix)
+            .find(|prefix| measure(prefix) <= budget)
+            .expect("an empty prefix measures 0")
+    }
+
+    /// The longest split `allowed` accepts whose non-empty prefix ends where `is_end` says, or
+    /// for want of one the longest that `allowed` accepts at all.
+    fn fit_end(
+        text: &str,
+        allowed: impl Fn(&str, &str) -> bool,
+        is_end: impl Fn(&str, &str) -> bool,
+    ) -> &str {
+        let fitting = || splits(text).filter(|(prefix, rest)| allowed(prefix, rest));
+        fitting()
+            .find(|(prefix, rest)| !prefix.is_empty() && is_end(prefix, rest))
+            .or_else(|| fitting().next())
+            .map_or("", |(prefix, _)| prefix)
+    }
+
+    /// The line previews: a cut falls before a line ending if it can, never inside a CRLF, and
+    /// leaves at most `max_lines` lines.
+    fn fit_lines(text: &str, max_lines: usize, max_bytes: usize, reserved: usize) -> &str {
+        if text.len() <= max_bytes && text.lines().count() <= max_lines {
+            return text;
+        }
+        let budget = max_bytes.saturating_sub(reserved);
+        fit_end(
+            text,
+            |prefix, rest| {
+                prefix.len() <= budget
+                    && prefix.matches('\n').count() < max_lines
+                    && !(prefix.ends_with('\r') && rest.starts_with('\n'))
+            },
+            |_, rest| rest.starts_with('\n') || rest.starts_with("\r\n"),
+        )
+    }
+
+    /// The word previews: a cut falls between a word and the whitespace after it if it can.
+    fn fit_words(text: &str, max_bytes: usize, reserved: usize) -> &str {
+        if text.len() <= max_bytes {
+            return text;
+        }
+        let budget = max_bytes.saturating_sub(reserved);
+        fit_end(
+            text,
+            |prefix, _| prefix.len() <= budget,
+            |prefix, rest| {
+                !prefix.ends_with(char::is_whitespace) && rest.starts_with(char::is_whitespace)
+            },
+        )
+    }
+
+    fn until_nul(text: &str) -> &str {
+        text.split_once('\0').map_or(text, |(fenced, _)| fenced)
+    }
+
+    fn json(text: &str) -> String {
+        let mut out = text.replace('\\', "\\\\").replace('"', "\\\"");
+        for (control, escape) in [
+            ('\u{8}', "\\b"),
+            ('\t', "\\t"),
+            ('\n', "\\n"),
+            ('\u{C}', "\\f"),
+            ('\r', "\\r"),
+        ] {
+            out = out.replace(control, escape);
+        }
+        for control in '\0'..' ' {
+            out = out.replace(control, &format!("\\u{:04x}", u32::from(control)));
+        }
+        out
+    }
+
+    fn xml(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+    }
+
+    fn url(text: &str) -> String {
+        let mut out = String::new();
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                out.push(char::from(byte));
+            } else {
+                write!(out, "%{byte:02X}").expect("a String takes any write");
+            }
+        }
+        out
+    }
+
+    fn csv(text: &str) -> String {
+        if text.contains([',', '"', '\r', '\n']) {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn nul_sanitized(text: &str) -> String {
+        text.replace('\0', "\u{FFFD}")
+    }
+
+    /// The final fields of a single call or a writer script over valid input.
+    fn fields(case: &Case, text: &str) -> Fields {
+        clamped(case, text)
+            .or_else(|| written(case, text))
+            .or_else(|| measured(case, text))
+            .or_else(|| scanned(case, text))
+            .unwrap_or_else(|| panic!("no oracle for op {}", case.op))
+    }
+
+    /// The accounting of every result: what `kept` leaves out of `input`.
+    fn counts(input: &str, kept: &str) -> Fields {
+        let dropped = input.len() - kept.len();
+        vec![
+            f("original_len", input.len()),
+            f("dropped_bytes", dropped),
+            f_bool("was_truncated", dropped > 0),
+        ]
+    }
+
+    /// The planners, which return a prefix of the input.
+    fn clamped(case: &Case, text: &str) -> Option<Fields> {
+        let reserved = |key| {
+            if case.op.ends_with("_for_suffix") {
+                case.num(key)
+            } else {
+                0
+            }
+        };
+        let encoded = |cap, suffix, len, encode: fn(&str) -> String| {
+            let kept = fit(text, case.num(cap), reserved(suffix), |prefix| {
+                encode(prefix).len()
+            });
+            (kept, vec![f(len, encode(kept).len())])
+        };
+        let (kept, extra) = match case.op.trim_end_matches("_for_suffix") {
+            "truncate_utf8" | "truncate_str" | "clamp_utf8" | "clamp_str" => {
+                let (cap, reserved) = (case.num("max_bytes"), reserved("suffix_bytes"));
+                (fit(text, cap, reserved, str::len), Vec::new())
+            }
+            "clamp_str_chars" | "clamp_utf8_chars" => {
+                let (cap, reserved) = (case.num("max_chars"), reserved("suffix_chars"));
+                let chars = |prefix: &str| prefix.chars().count();
+                (fit(text, cap, reserved, chars), Vec::new())
+            }
+            "clamp_str_utf16" => {
+                let (cap, reserved) = (case.num("max_units"), reserved("suffix_units"));
+                let units = |prefix: &str| prefix.encode_utf16().count();
+                let kept = fit(text, cap, reserved, units);
+                (kept, vec![f("utf16_len", units(kept))])
+            }
+            "clamp_str_lines" => {
+                let (cap, reserved) = (case.num("max_bytes"), reserved("suffix_bytes"));
+                (fit_lines(text, usize::MAX, cap, reserved), Vec::new())
+            }
+            "clamp_str_max_lines" | "clamp_utf8_max_lines" => {
+                let (cap, reserved) = (case.num("max_bytes"), reserved("suffix_bytes"));
+                let max_lines = case.num("max_lines");
+                (fit_lines(text, max_lines, cap, reserved), Vec::new())
+            }
+            "clamp_str_words" => {
+                let (cap, reserved) = (case.num("max_bytes"), reserved("suffix_bytes"));
+                (fit_words(text, cap, reserved), Vec::new())
+            }
+            "clamp_utf8_json_escaped" => encoded(
+                "max_escaped_bytes",
+                "suffix_escaped_bytes",
+                "escaped_len",
+                json,
+            ),
+            "clamp_utf8_xml_escaped" => encoded(
+                "max_escaped_bytes",
+                "suffix_escaped_bytes",
+                "escaped_len",
+                xml,
+            ),
+            "clamp_utf8_percent_encoded" => encoded(
+                "max_encoded_bytes",
+                "suffix_encoded_bytes",
+                "encoded_len",
+                url,
+            ),
+            "clamp_utf8_csv_field" => {
+                let (kept, mut extra) =
+                    encoded("max_encoded_bytes", "suffix_bytes", "encoded_len", csv);
+                extra.push(f_bool("needs_quoting", csv(kept) != kept));
+                (kept, extra)
+            }
+            "clamp_utf8_nul_sanitized" => {
+                let (kept, mut extra) =
+                    encoded("max_bytes", "suffix_bytes", "sanitized_len", nul_sanitized);
+                extra.push(f_bool("had_nul", kept.contains('\0')));
+                (kept, extra)
+            }
+            "clamp_utf8_until_nul" | "clamp_utf8_until_nul_plan" => {
+                let fenced = until_nul(text);
+                let (cap, reserved) = (case.num("max_bytes"), reserved("suffix_bytes"));
+                let kept = fit(fenced, cap, reserved, str::len);
+                let stopped = f_bool("stopped_at_nul", kept == fenced && fenced != text);
+                // The plain op returns a `ClampResult`, which does not say why it stopped.
+                let is_plan = case.op != "clamp_utf8_until_nul";
+                (kept, is_plan.then_some(stopped).into_iter().collect())
+            }
+            _ => return None,
+        };
+        let mut fields = vec![f_text(kept)];
+        fields.extend(extra);
+        fields.extend(counts(text, kept));
+        Some(fields)
+    }
+
+    /// What a destination of `cap` bytes receives: the prefix of `text` that is kept, its
+    /// encoding with the `suffix` after it if that applies, and whether it does.
+    fn fit_suffixed<'a>(
+        text: &'a str,
+        cap: usize,
+        suffix: &str,
+        encode: fn(&str) -> String,
+    ) -> (&'a str, String, bool) {
+        let kept = fit(text, cap, suffix.len(), |prefix| encode(prefix).len());
+        let applied = kept != text && !suffix.is_empty() && suffix.len() <= cap;
+        let tail = if applied { suffix } else { "" };
+        (kept, encode(kept) + tail, applied)
+    }
+
+    /// The writers, over one call or many.
+    fn written(case: &Case, text: &str) -> Option<Fields> {
+        let (encode, retained): (fn(&str) -> String, &str) = match case.op {
+            "write_json_escaped_into" => (json, "raw_prefix_len"),
+            "write_xml_escaped_into" => (xml, "raw_prefix_len"),
+            "write_percent_encoded_into" => (url, "raw_prefix_len"),
+            "write_csv_field_into" => (csv, "raw_prefix_len"),
+            "write_nul_sanitized" => (nul_sanitized, "raw_prefix_len"),
+            "BoundedJsonWriter" => (json, "retained_raw_bytes"),
+            "BoundedXmlWriter" => (xml, "retained_raw_bytes"),
+            "BoundedUrlWriter" => (url, "retained_raw_bytes"),
+            "BoundedCStrWriter" if case.boolean("nul_sanitized") => {
+                (nul_sanitized, "retained_prefix_bytes")
+            }
+            "BoundedWriter"
+            | "BoundedCStrWriter"
+            | "write_cstr_prefix"
+            | "write_cstr_prefix_for_suffix" => (str::to_owned, "retained_prefix_bytes"),
+            _ => return None,
+        };
+        let fenced = match case.op {
+            "BoundedCStrWriter" => !case.boolean("nul_sanitized"),
+            op => op.starts_with("write_cstr_prefix"),
+        };
+        let terminated = match case.op {
+            "BoundedCStrWriter" => true,
+            "write_nul_sanitized" => case.boolean("nul_terminate"),
+            _ => fenced,
+        };
+        // The terminator takes a byte; an empty destination cannot even hold that.
+        let dst_len = case.num("dst_len");
+        let nul_terminated = terminated && dst_len > 0;
+        let cap = dst_len - usize::from(nul_terminated);
+
+        let source = if fenced { until_nul(text) } else { text };
+        let suffix = case.suffix();
+        let (kept, payload, suffix_applied) =
+            fit_suffixed(source, cap, suffix.unwrap_or_default(), encode);
+        let stopped_at_nul = nul_terminated && kept == source && source != text;
+        let mut fields = vec![
+            f_text(&payload),
+            f("written_bytes", payload.len()),
+            f(retained, kept.len()),
+        ];
+        fields.extend(counts(text, kept));
+        match case.op {
+            "write_csv_field_into" => fields.push(f_bool("quoted", payload != kept)),
+            "write_cstr_prefix" | "write_cstr_prefix_for_suffix" => fields.extend([
+                f_bool("nul_terminated", nul_terminated),
+                f_bool("truncated_at_nul", stopped_at_nul),
+            ]),
+            "write_nul_sanitized" | "BoundedCStrWriter" => fields.extend([
+                f_bool("nul_terminated", nul_terminated),
+                f_bool("had_nul", stopped_at_nul || kept.contains('\0')),
+            ]),
+            _ => {}
+        }
+        if suffix.is_some() || matches!(case.op, "BoundedWriter" | "BoundedCStrWriter") {
+            fields.push(f_bool("suffix_applied", suffix_applied));
+        }
+        Some(fields)
+    }
+
+    /// The length functions, `needs_csv_quoting` and `floor_char_boundary`.
+    fn measured(case: &Case, text: &str) -> Option<Fields> {
+        Some(vec![match case.op {
+            "utf16_len" => f("utf16_len", text.encode_utf16().count()),
+            "json_escaped_len" => f("escaped_len", json(text).len()),
+            "xml_escaped_len" => f("escaped_len", xml(text).len()),
+            "csv_field_len" => f("encoded_len", csv(text).len()),
+            "percent_encoded_len" => f("encoded_len", url(text).len()),
+            "needs_csv_quoting" => f_bool("needs_quoting", csv(text) != text),
+            "floor_char_boundary" => {
+                let kept = fit(text, case.num("index"), 0, str::len);
+                f("boundary", kept.len())
+            }
+            _ => return None,
+        }])
+    }
+
+    /// The hygiene scans, and the predicates over the one scalar of their input.
+    fn scanned(case: &Case, text: &str) -> Option<Fields> {
+        let (verb, class) = case.op.split_once('_')?;
+        let find = |flagged: fn(char) -> bool| text.char_indices().find(|&(_, c)| flagged(c));
+        let hit = match class {
+            "bidi_control" => find(|c| BIDI.contains(c)),
+            "unsafe_display_control" => {
+                find(|c| BIDI.contains(c) || (c.is_control() && !"\t\n\r".contains(c)))
+            }
+            "line_separator_control" => find(|c| "\u{2028}\u{2029}".contains(c)),
+            // What is left once every CRLF is gone is bare.
+            "bare_cr" => text
+                .replace("\r\n", "\n\n")
+                .find('\r')
+                .map(|offset| (offset, '\r')),
+            _ => return None,
+        };
+        let mut fields = match verb {
+            "is" => return Some(vec![f_bool("result", hit.is_some())]),
+            "contains" | "first" => vec![f_bool("found", hit.is_some())],
+            _ => return None,
+        };
+        if let ("first", Some((offset, c))) = (verb, hit) {
+            fields.push(f("offset", offset));
+            if class != "bare_cr" {
+                fields.push(("char".to_owned(), Value::Bytes(c.to_string().into_bytes())));
+            }
+        }
+        Some(fields)
+    }
+
+    /// `chunk_utf8`: the three refusals in their documented order, then greedy chunks.
+    fn chunks(case: &Case) -> Expected {
+        let max_bytes = case.num("max_bytes");
+        if max_bytes == 0 {
+            return failed("ZERO_LIMIT", String::from("-"));
+        }
+        let mut rest = match from_utf8(&case.input) {
+            Ok(text) => text,
+            Err(error) => return failed("INVALID_UTF8", utf8_detail(error)),
+        };
+        if let Some((offset, c)) = rest.char_indices().find(|(_, c)| c.len_utf8() > max_bytes) {
+            let detail = format!("{offset},{},{max_bytes}", c.len_utf8());
+            return failed("CHARACTER_TOO_WIDE", detail);
+        }
+        let mut chunks = Vec::new();
+        while !rest.is_empty() {
+            let chunk = fit(rest, max_bytes, 0, str::len);
+            chunks.push(chunk.as_bytes().to_vec());
+            rest = &rest[chunk.len()..];
+        }
+        ok(Vec::new(), vec![("chunks".to_owned(), Value::List(chunks))])
+    }
+
+    /// Closes a stream with the error that every later call repeats.
+    fn fail(expected: &mut Expected, error: Utf8Error) {
+        expected.status = "INVALID_UTF8";
+        expected.detail = utf8_detail(error);
+    }
+
+    /// The validator and the clamper: the error is the one `from_utf8` finds in everything
+    /// pushed so far, where a character may stay incomplete until the stream is finished.
+    fn stream(case: &Case) -> Expected {
+        let mut expected = ok(Vec::new(), Vec::new());
+        let mut seen: Vec<u8> = Vec::new();
+        let mut total = 0;
+        let mut clamped = Vec::new();
+        for step in &case.steps {
+            match step {
+                _ if expected.status != "OK" => {}
+                Step::Push(bytes) => {
+                    let before = seen.len();
+                    seen.extend(bytes);
+                    total = seen.len();
+                    if let Some(error) = provable_error(&seen) {
+                        fail(&mut expected, error);
+                        // A failed push counts only bytes that completed a pending character.
+                        total = (before..=error.valid_up_to())
+                            .find(|&end| from_utf8(&seen[..end]).is_ok())
+                            .unwrap_or(before);
+                    }
+                }
+                Step::Finish => match from_utf8(&seen) {
+                    Ok(text) if case.op == "StreamClamper" => clamped = clamped_stream(case, text),
+                    Ok(_) => {}
+                    Err(error) => fail(&mut expected, error),
+                },
+                other => panic!("no oracle for the step {other:?}"),
+            }
+            expected.steps.push(vec![match expected.status {
+                "OK" => Item::Ok,
+                _ => Item::Err,
+            }]);
+        }
+        expected.fields.push(f("total_bytes", total));
+        expected.fields.extend(clamped);
+        expected
+    }
+
+    /// The error in `seen` that no further byte can mend.
+    fn provable_error(seen: &[u8]) -> Option<Utf8Error> {
+        from_utf8(seen)
+            .err()
+            .filter(|error| error.error_len().is_some())
+    }
+
+    /// What a successful `StreamClamper::finish` adds.
+    fn clamped_stream(case: &Case, text: &str) -> Fields {
+        let suffix = case.suffix();
+        let (kept, payload, suffix_applied) = fit_suffixed(
+            text,
+            case.num("max_bytes"),
+            suffix.unwrap_or_default(),
+            str::to_owned,
+        );
+        let mut fields = vec![f_text(&payload)];
+        fields.extend(counts(text, kept));
+        if suffix.is_some() {
+            fields.extend([
+                f("retained_prefix_bytes", kept.len()),
+                f("written_bytes", payload.len()),
+                f_bool("suffix_applied", suffix_applied),
+            ]);
+        }
+        fields
+    }
+
+    /// The chunker, character by character: a chunk leaves once it is full or cannot take the
+    /// next one. An error or a finish closes it, and only an error leaves text to recover.
+    fn chunker(case: &Case) -> Expected {
+        let max_bytes = case.num("max_bytes");
+        if max_bytes < 4 {
+            return failed("BUFFER_TOO_SMALL", max_bytes.to_string());
+        }
+        let mut expected = ok(Vec::new(), Vec::new());
+        let mut seen: Vec<u8> = Vec::new();
+        let mut pending = String::new();
+        let mut finished = false;
+        for step in &case.steps {
+            let mut items = Vec::new();
+            match step {
+                Step::Recover if expected.status == "INVALID_UTF8" => {
+                    deliver(&mut pending, &mut items);
+                }
+                Step::Recover => {}
+                _ if finished => {
+                    expected.status = "STREAM_FINISHED";
+                    items.push(Item::Err);
+                }
+                _ if expected.status != "OK" => items.push(Item::Err),
+                Step::Push(bytes) => {
+                    let gathered = valid_up_to(&seen);
+                    seen.extend(bytes);
+                    let new = &seen[gathered..valid_up_to(&seen)];
+                    for c in from_utf8(new).expect("whole characters").chars() {
+                        if pending.len() + c.len_utf8() > max_bytes {
+                            deliver(&mut pending, &mut items);
+                        }
+                        pending.push(c);
+                        if pending.len() == max_bytes {
+                            deliver(&mut pending, &mut items);
+                        }
+                    }
+                    if let Some(error) = provable_error(&seen) {
+                        fail(&mut expected, error);
+                        items.push(Item::Err);
+                    }
+                }
+                Step::Flush => deliver(&mut pending, &mut items),
+                Step::Finish => match from_utf8(&seen) {
+                    Ok(_) => {
+                        deliver(&mut pending, &mut items);
+                        finished = true;
+                    }
+                    Err(error) => {
+                        fail(&mut expected, error);
+                        items.push(Item::Err);
+                    }
+                },
+                Step::Write(_) => panic!("no oracle for the step {step:?}"),
+            }
+            expected.steps.push(items);
+        }
+        expected
+    }
+
+    fn valid_up_to(seen: &[u8]) -> usize {
+        from_utf8(seen).map_or_else(|error| error.valid_up_to(), str::len)
+    }
+
+    /// Delivers the characters a chunker gathered, if any.
+    fn deliver(pending: &mut String, items: &mut Vec<Item>) {
+        if !pending.is_empty() {
+            items.push(Item::Bytes(mem::take(pending).into_bytes()));
+        }
+    }
 }

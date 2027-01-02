@@ -31,7 +31,9 @@ starts at that same offset. Empty input yields no chunks.
 ## Truncation and validation
 
 `clamp_str` and `clamp_utf8` are aliases of `truncate_str` and
-`truncate_utf8`. For an already valid string, computing a cutoff takes
+`truncate_utf8`. The suffix and scalar-count helpers have both spellings too
+(`clamp_str_for_suffix` / `truncate_str_for_suffix`, `clamp_utf8_chars` /
+`truncate_utf8_chars`, and so on). For an already valid string, computing a cutoff takes
 constant time. Starting at the requested offset or the end of the string,
 `floor_char_boundary` backs up at most three bytes. Raw bytes also require
 whole-input validation.
@@ -67,13 +69,19 @@ whole-input validation.
   `strfence::hygiene`.
 - `clamp_str_for_suffix` and `clamp_utf8_for_suffix` reserve `suffix_bytes` only
   when truncation occurs; and `clamp_str_chars` / `clamp_str_chars_for_suffix`
-  bound Unicode scalar count in a single pass.
+  bound Unicode scalar count in a single pass. `clamp_utf8_chars` and
+  `clamp_utf8_chars_for_suffix` do the same for raw bytes and validate the whole
+  slice, as `clamp_utf8` does.
+- `floor_char_boundary_utf8` is `floor_char_boundary` for bytes that the caller
+  has already validated. It never panics, but on malformed input the offset it
+  returns may not be a boundary.
 - For human-readable line- and word-boundary previews, `strfence::preview`
   provides single-pass `O(max_bytes)` LF/CRLF whole-line clamping
   (`clamp_str_lines`, `clamp_str_lines_for_suffix`, `clamp_utf8_lines`,
   `clamp_utf8_lines_for_suffix`) that backs up before `\r` when a cap lands
   between `\r` and `\n` (preventing orphan bare `\r`), combined line-count and
-  byte-count capping (`clamp_str_max_lines`, `clamp_utf8_max_lines`), and
+  byte-count capping (`clamp_str_max_lines`, `clamp_utf8_max_lines`, and their
+  `*_for_suffix` forms, which reserve the suffix when either cap truncates), and
   Unicode-whitespace word-boundary clamping (`clamp_str_words`,
   `clamp_str_words_for_suffix`, `clamp_utf8_words`,
   `clamp_utf8_words_for_suffix`) with clean `floor_char_boundary` fallback for
@@ -164,14 +172,19 @@ whole-input validation.
   empty writes at exact capacity as no-ops, track saturating `original_len()`,
   guarantee trailing `\0` termination on non-empty C-FFI buffers, match
   single-shot `json`/`url`/`xml`/`cstr` writers byte-for-byte, and emit
-  metadata-only `Debug`. `BoundedCStrWriter<'buf, 'suf>` also has
-  `until_nul_with_suffix` and `nul_sanitized_with_suffix` constructors: the
-  suffix is reserved only once payload capacity overflows, by restoring a mark
-  of the last scalar (or U+FFFD) boundary within
-  `payload_capacity() - suffix.len()`, and `finish()` writes it before the `\0`
-  only for a capacity truncation (`BoundedCStrResult::suffix_applied()`); the
-  result's `written_bytes()` includes the suffix while `retained_raw_bytes()`
-  and `dropped_bytes()` do not, matching `write_cstr_prefix_for_suffix`.
+  metadata-only `Debug`.
+- All four writers take an optional truncation suffix (`with_suffix`, or
+  `until_nul_with_suffix` and `nul_sanitized_with_suffix` on
+  `BoundedCStrWriter`). They share one private cursor that reserves the suffix
+  only once output overflows: it then restores a mark of the last scalar,
+  escape, or U+FFFD boundary within the capacity minus `suffix.len()`.
+  `finish()` appends the suffix, before the `\0` for C strings, when capacity
+  truncated the input and the suffix fits; a longer suffix is omitted and leaves
+  the retained output empty. The suffix is copied as it is, not encoded, so the
+  caller passes text that is already valid in the target format.
+  `written_bytes()` includes the suffix. `retained_raw_bytes()` and
+  `dropped_bytes()` do not, and `suffix_applied()` reports the outcome. An
+  interior `\0` that stops an `until_nul` writer never gains a suffix.
 
 ## Live streams
 
@@ -203,10 +216,13 @@ on the complete byte slice instead.
   `0xED 0xA0` at chunk boundaries), latches errors fail-closed, and reports the
   exact `StreamUtf8Error` (`valid_up_to: u64`, `error_len: Option<u8>`) matching
   `core::str::from_utf8` on the concatenated stream.
-- **`StreamClamper<'buf>`** borrows a caller-supplied `&'buf mut [u8]` prefix
+- **`StreamClamper<'buf, 'suf>`** borrows a caller-supplied `&'buf mut [u8]` prefix
   buffer, copies only the leading bytes that fit plus a single `first_dropped_byte`
   sentinel, and backs off at most 3 bytes on `finish()` to guarantee a valid
   scalar boundary in `O(prefix_buf.len())` memory with zero heap allocation.
+  `with_suffix` marks a truncated prefix under the same rule as the writers
+  above. The boundary step is public as `stream::clamp_prefix_end`, which the
+  Python binding uses for its own capture buffer.
 - **`ChunkWriter<'buf, F>`** (behind the opt-in `std` Cargo feature, off by
   default) wraps `StreamChunker<'buf>` via internal `no_std` fallible push,
   flush, and finish helpers to implement `std::io::Write` (`write`,
@@ -237,8 +253,10 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   wrapper exposing C99/C11 entrypoints in `bindings/c/include/strfence.h`. All
   `unsafe` pointer manipulation is isolated in `bindings/c/src/lib.rs`, which
   validates non-null pointers even for zero-length slices, rejects byte lengths
-  above `PTRDIFF_MAX` (`isize::MAX`) or address-space wraparound, checks
-  non-overlapping `dst`/`input` ranges on `*_write_*` calls, zeroes optional
+  above `PTRDIFF_MAX` (`isize::MAX`) or address-space wraparound, rejects
+  overlapping ranges (`dst` and `input` on `*_write_*` calls, a pushed chunk or
+  written input and the buffer that the handle still borrows, and a suffix and
+  its constructor's buffer) before it forms a reference to either, zeroes optional
   out-parameters (`out_error`, `out_status`) on entry, guards every
   `extern "C"` boundary against panics (`STRFENCE_STATUS_INTERNAL_ERROR`), and
   exposes stack-allocated `StrfenceChunkCursor` iteration alongside opaque
@@ -249,13 +267,19 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   no-ops. Every handle and writer also has a heap-free in-place constructor
   (`strfence_*_init`) that builds it directly inside storage declared with the
   `STRFENCE_*_STORAGE(name)` macros and borrows a caller-provided working
-  buffer; such handles are released with `*_deinit` instead of `*_free`, and
-  the `STRFENCE_*_SIZE`/`_ALIGN` constants are target-independent lower
-  bounds with `strfence_*_sizeof()`/`alignof()` reporting exact values.
+  buffer. Such a streaming handle is released with `*_deinit` instead of
+  `*_free`; a writer needs no release, and every call on it after `*_finish`
+  returns `STRFENCE_STATUS_STREAM_FINISHED`. The `*_with_suffix` constructors of
+  the clamper and the encoded writers apply the core's truncation-suffix rule;
+  `retained_len` and `written_bytes` then include the suffix, and
+  `retained_prefix_bytes` and `retained_raw_bytes` do not. The
+  `STRFENCE_*_SIZE`/`_ALIGN` constants are target-independent upper bounds with
+  `strfence_*_sizeof()`/`alignof()` reporting exact values.
   `strfence_floor_char_boundary` and `strfence_clamp_chars*` mirror the
   core scalar-boundary helpers. Every `(input, input_len)` entry point
   validates the whole buffer first (`O(input_len)`, the header's Validation
-  contract); the byte-level `*_trusted` variants
+  contract), except that `strfence_chunk_utf8_init` rejects a zero limit before
+  validating, as the core does; the byte-level `*_trusted` variants
   (`strfence_truncate_utf8_trusted`,
   `strfence_clamp_utf8_for_suffix_trusted`,
   `strfence_floor_char_boundary_trusted`, `strfence_clamp_chars_trusted`,
@@ -276,15 +300,22 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   exclude it. `dev/install_c_bindings.py` installs the
   header and static library with pkg-config (`strfence.pc`) and CMake
   (`strfenceConfig.cmake`, imported target `strfence::strfence`) metadata,
-  and `--verify` builds and runs the C smoke test through both as a consumer.
+  and `--verify` builds and runs the C smoke test as a consumer through each of
+  the two tools that is on `PATH`. The library does no locking: the caller
+  serialises all calls on one handle, including those taking a `const` pointer.
 - **`bindings/python/` (`strfence-py`):** PyO3 (`0.29.3`, locked) `cdylib`/`rlib`
   wrapper exposing the `strfence` Python package (`strfence._strfence` plus
   submodules `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`,
   `hygiene`, `writer`, and `io`, with `.pyi` stubs and `py.typed`). It
   accepts `str` (via PEP 393 ASCII/UTF-8 fast paths) and 1D C-contiguous
-  byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`),
-  releases the GIL (`py.detach`) across validation, clamping, writing, and
-  streaming pushes, retains large immutable `bytes` prefixes without copying
+  byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`);
+  the byte-stream classes take byte buffers only. It releases the GIL
+  (`py.detach`) across validation, clamping, writing, and streaming pushes.
+  `str`, `bytes`, and a `memoryview` of `bytes` are read in place. Every other
+  exporter can be rewritten by another thread meanwhile, so
+  `bindings/python/src/input.rs` copies it into private memory and validates only
+  the copy; no unchecked `&str` is ever built over memory that Python code can
+  still write. The binding retains large immutable `bytes` prefixes without copying
   (`BYTES_BORROW_THRESHOLD = 4096`), exposes zero-copy `.slice(buf)`
   `memoryview` slicing, rejects unpaired UTF-16 surrogates with a
   payload-free `UnicodeEncodeError` (empty `.object`) and invalid UTF-8 with
@@ -296,13 +327,18 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   and the matching `ChunkWriter` parameter borrow the first `max_bytes` bytes
   of a caller's `bytearray` as the chunker's scratch buffer under a held
   buffer export (the export keeps the storage alive and forbids resizing, so
-  the `'static` borrow stays valid until the chunker is dropped);
+  the `'static` borrow stays valid until the chunker is dropped). A
+  process-wide registry in `bindings/python/src/scratch.rs` records the lent
+  ranges, so lending them twice, writing a `write_*` result into them, or passing
+  them back as input raises `BufferError`, and a chunker whose scratch was
+  overwritten with invalid UTF-8 fails with `BufferError` instead of emitting it;
   `floor_char_boundary` and `truncate_chars*`
   mirror the core scalar helpers; `strfence.writer` and the per-encoding
   submodules expose incremental writers (`JsonWriter`, `UrlWriter`,
-  `XmlWriter`, `CStrWriter`, `BoundedWriter`) whose `finish()` returns the
-  encoded bytes plus `EncodedWriteResult`/`BoundedWriteResult`/
-  `BoundedCStrResult` byte accounting; and `strfence.cstr` mirrors the NUL-fenced
+  `XmlWriter`, `CStrWriter`, `BoundedWriter`), each with an optional `suffix`,
+  whose `finish()` returns the encoded bytes plus
+  `EncodedWriteResult`/`BoundedWriteResult`/`BoundedCStrResult` byte accounting;
+  and `strfence.cstr` mirrors the NUL-fenced
   planners (`clamp_until_nul_plan`, `clamp_until_nul_for_suffix` returning
   `UntilNulPlan` with `stopped_at_nul`), `write_cstr_prefix_for_suffix`, and
   `CStrWriter(capacity, nul_sanitized=False, suffix="")`, where `end`,
@@ -312,10 +348,11 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   file-like `ChunkWriter`) with bounded reads and an `InputLimitExceededError`
   guard. `read_utf8_stream` is the only lossy path and only by opt-in: its
   `errors` parameter defaults to the fail-fast strict validation, and any
-  other stdlib handler decodes the bounded bytes through CPython's decoder. `dev/verify_wheel.py` installs a built wheel into a temporary
-  directory and runs the suite against the installed package; the wheel carries
-  `py.typed`, the stub, and both license files, and the sdist bundles the
-  core crate so it builds without the repository root.
+  other stdlib handler decodes the bounded bytes through CPython's decoder.
+  `dev/verify_wheel.py` installs a built wheel into a temporary directory and runs
+  the suite against the installed package; the wheel carries `py.typed`, the stub,
+  and both license files. Building from `bindings/python` needs the full checkout;
+  the sdist bundles the core crate, so it builds on its own.
 
 ### Status and exception vocabulary
 
@@ -329,13 +366,13 @@ pins to the `StrfenceStatus` discriminants.
 | 0 | `STRFENCE_STATUS_OK` | `OK` | Core: every operation on success | none |
 | 1 | `STRFENCE_STATUS_NULL_POINTER` | `NULL_POINTER` | C boundary only: the non-null pointer checks in `bindings/c/src/lib.rs` | no strfence class; the builtin `TypeError` or `BufferError` for the equivalent argument error |
 | 2 | `STRFENCE_STATUS_LENGTH_OVERFLOW` | `LENGTH_OVERFLOW` | C boundary only: a length above `PTRDIFF_MAX` or wrapping the address space | no strfence class; the builtin `OverflowError` for the equivalent argument error |
-| 3 | `STRFENCE_STATUS_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | C boundary only: overlapping `dst`/`input` ranges, misaligned out-pointers, invalid handle state | no strfence class; the builtin `ValueError` for the equivalent argument error |
+| 3 | `STRFENCE_STATUS_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | C boundary only: overlapping ranges (`dst` and `input`, input and a borrowed buffer, suffix and a constructor's buffer), misaligned out-pointers, invalid handle state | no strfence class; the builtin `ValueError` for the equivalent argument error |
 | 4 | `STRFENCE_STATUS_INVALID_UTF8` | `INVALID_UTF8` | Core: `core::str::Utf8Error` and `StreamUtf8Error` through `ChunkError::InvalidUtf8` and `StreamChunkError::InvalidUtf8` | `StrfenceUtf8Error(valid_up_to, error_len, chunks)`; `error_len` is `None` for an incomplete sequence |
 | 5 | `STRFENCE_STATUS_ZERO_LIMIT` | `ZERO_LIMIT` | Core: `ChunkError::ZeroLimit` | `ZeroLimitError` |
 | 6 | `STRFENCE_STATUS_CHARACTER_TOO_WIDE` | `CHARACTER_TOO_WIDE` | Core: `ChunkError::CharacterTooWide` | `CharacterTooWideError(offset, required, limit)` |
 | 7 | `STRFENCE_STATUS_BUFFER_TOO_SMALL` | `BUFFER_TOO_SMALL` | Core: `StreamChunkError::BufferTooSmall { provided }` (a chunker buffer under 4 bytes); also `strfence_stream_clamper_copy` with `dst_len < retained_len`, which carries no payload | `BufferTooSmallError(provided)` |
 | 8 | `STRFENCE_STATUS_OFFSET_OVERFLOW` | `OFFSET_OVERFLOW` | Core-typed: `StreamChunkError::OffsetOverflow`, not realizable through any public API | the builtin `OverflowError` (no strfence class) |
-| 9 | `STRFENCE_STATUS_STREAM_FINISHED` | `STREAM_FINISHED` | Core: `StreamChunkError::Finished`; the C handle finish-state checks | `StreamFinishedError` |
+| 9 | `STRFENCE_STATUS_STREAM_FINISHED` | `STREAM_FINISHED` | Core: `StreamChunkError::Finished`; the C finish-state checks on streaming handles and in-place writers | `StreamFinishedError` |
 | 10 | `STRFENCE_STATUS_INTERNAL_ERROR` | `INTERNAL_ERROR` | C boundary only: the `ffi_guard` panic catch and unreachable handle states | no strfence class (the binding has no panic guard) |
 | — | — | — | Core: `StreamReadError::InputLimitExceeded` in the `std` readers; the C binding exposes no reader API, so it has no status | `InputLimitExceededError(max_input_bytes)` |
 
@@ -557,18 +594,23 @@ and Windows (`stable`) with pinned Python `3.14`:
   result to equal the checked-in golden file
   `tests/support/strfence-vectors.tsv` byte for byte (`golden_matches_core`),
   renders it twice to prove determinism, and parses it back
-  (`parse_round_trips_render`); a normal `cargo test` never writes the file,
-  and `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored`
-  regenerates it after a deliberate core behaviour change. The same file has
-  two more consumers: `bindings/c/tests/vectors_ffi.rs` drives every record
-  through `strfence_ffi` (in-place handles and writers on aligned stack
-  storage, the chunker in callback mode, the `*_trusted` entry points for the
-  str-named ops, status compared through `strfence_status_name`), and
-  `bindings/python/tests/test_vectors.py` maps every op to the Python call
-  and compares text, `end`, the byte counts, the encoded lengths and the
-  `StrfenceUtf8Error` attributes; both compare against the parsed golden only,
-  never against freshly computed core output, so the three surfaces agree on
-  one set of known outputs under the status vocabulary above.
+  (`parse_round_trips_render`). An oracle in `corpus.rs`, which never calls
+  `strfence`, works out every output a second time, and the generator stops when
+  the two disagree, so a core defect cannot become the expected value. The file
+  states its record count, and parsing fails when a record is missing. A normal
+  `cargo test` never writes the file, and
+  `STRFENCE_UPDATE_VECTORS=1 cargo test --test vectors -- --ignored` regenerates
+  it after a deliberate core behaviour change. The same file has two more
+  consumers. `bindings/c/tests/vectors_ffi.rs` drives every record through
+  `strfence_ffi` (in-place handles and writers on aligned stack storage, the
+  chunker in callback mode, every op that has a `*_trusted` twin through both
+  entry points, status compared through `strfence_status_name`).
+  `bindings/python/tests/test_vectors.py` maps every op to the Python call, runs
+  it with `bytes` and with `str` where the op accepts both, and compares every
+  result and error attribute. Both compare against the parsed golden only, never
+  against freshly computed core output, and fail on an unknown op, parameter, or
+  field and on any record they skipped, so the three surfaces agree on one set of
+  known outputs under the status vocabulary above.
 - **`diagnostic_preview` smoke check:** builds the example in a temporary
   directory and verifies `-h`/`--help`, single-shot UTF-8 boundary truncation
   (`original_bytes=4097`), `--batch`, `--batch-size-bound`, and `--release`
@@ -594,8 +636,9 @@ and Windows (`stable`) with pinned Python `3.14`:
   driver's `STANDARDS` matrix: strict C99, C17, C++17, and C++20 are linked
   and run on Linux/macOS with `cc -std=c17` / `c++ -std=c++17` (the same
   warning flags, `-x c++` before the source and `-x none` before the static
-  library), and MSVC runs `/std:c17`, `/TP /EHsc /std:c++17`, and
-  `/TP /EHsc /std:c++20` (`/W4 /WX /MD`) inside the Visual Studio developer
+  library), and MSVC runs `/std:c17`, `/EHsc /std:c++17`, and
+  `/EHsc /std:c++20` (`/W4 /WX /MD`, with `/Tp` on the source for the C++
+  modes) inside the Visual Studio developer
   environment located through `vswhere` on Windows, where C99 is skipped
   because MSVC has no C99 mode. Each mode is linked rather than only
   compiled, so dropping the header's `extern "C"` guards fails there; the
