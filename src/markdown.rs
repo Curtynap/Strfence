@@ -1,10 +1,14 @@
-//! Zero-allocation Markdown previews that never leave a fenced code block open.
+//! Zero-allocation Markdown previews and chunks that close their fenced code blocks.
 //!
 //! A byte or line clamp can stop inside a fenced code block, and the unclosed
 //! fence then swallows whatever follows the preview. [`clamp_str_markdown`] and
 //! its siblings track fences, pick a readable break, and close an open fence
 //! within the byte budget. The result is a [`MarkdownPiece`]: a borrowed
 //! [`MarkdownPiece::body`] plus the closing fence its `Display` output adds.
+//!
+//! [`chunk_str_markdown`] splits a whole document instead, for example into chat
+//! messages. Each [`MarkdownChunk`] closes the code block it splits, and the next one
+//! reopens it. The rest of this page describes both, except where it says otherwise.
 //!
 //! Breaks are chosen in this order:
 //!
@@ -17,6 +21,7 @@
 //!    the line's own part fills at least half of the budget and the cut is not in a tag.
 //! 4. The last line end, however short.
 //!
+//! A chunk also cuts a long code line at whitespace, and keeps the rest in its block.
 //! When no earlier line fits at all, any line can be cut, not only a paragraph.
 //!
 //! The scanner follows the `CommonMark` rules for block structure: block quotes,
@@ -25,8 +30,8 @@
 //! LF, CRLF and a bare CR all end a line.
 //!
 //! A break never falls inside an HTML comment, or inside another HTML block that
-//! only its end marker closes, such as `<pre>` or `<script>`. The piece ends before
-//! it instead, which leaves an empty body when nothing precedes it.
+//! only its end marker closes, such as `<pre>` or `<script>`. The text ends before it
+//! instead. When nothing precedes it, a preview is empty and a chunk splits it.
 //!
 //! An inline `<!--` counts as an open comment until its paragraph ends, unless it is
 //! escaped or in a code span that closes on the same line. An underlined heading is
@@ -34,8 +39,8 @@
 //! before it, even one made up only of link reference definitions.
 //!
 //! Inline code, emphasis, links and inline HTML tags are not repaired when a line
-//! has to be cut. Scanning stops at the first line nested more than 32 containers
-//! deep, and the break is chosen from the text before it.
+//! has to be cut. A preview ends before the first line nested more than 32 containers
+//! deep, and a chunk holds such a line on its own.
 //!
 //! ```
 //! use strfence::markdown::clamp_str_markdown;
@@ -51,6 +56,12 @@ use core::str::Utf8Error;
 
 use crate::{clamp_utf8, floor_char_boundary};
 
+mod chunk;
+
+pub use chunk::{
+    MarkdownChunk, MarkdownChunkError, MarkdownChunks, chunk_str_markdown, chunk_utf8_markdown,
+};
+
 /// An open fence: its marker run and the text before the run on its own line.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Fence<'a> {
@@ -59,15 +70,21 @@ struct Fence<'a> {
     closing_prefix_len: usize,
     marker: u8,
     len: usize,
+    /// Columns between the innermost container's content and the marker run.
+    indent: usize,
+    /// The info string, without trailing whitespace.
+    info: &'a str,
 }
 
 impl<'a> Fence<'a> {
-    fn new(prefix: &'a str, marker: u8, len: usize) -> Self {
+    fn new(prefix: &'a str, marker: u8, len: usize, indent: usize, info: &'a str) -> Self {
         Self {
             prefix,
             closing_prefix_len: closing_prefix(prefix).count(),
             marker,
             len,
+            indent,
+            info,
         }
     }
 
@@ -204,10 +221,22 @@ impl fmt::Display for MarkdownPiece<'_> {
 const MAX_DEPTH: usize = 32;
 
 /// A block quote, or a list item whose content starts `width` columns in.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Container {
     Quote,
-    Item { width: u8, empty: bool },
+    Item {
+        width: u8,
+        empty: bool,
+        marker: ListMarker,
+    },
+}
+
+/// A list marker: `number` in `digits` digits, if any, and then `symbol`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ListMarker {
+    symbol: u8,
+    digits: u8,
+    number: u32,
 }
 
 /// What ends an open HTML block.
@@ -243,6 +272,7 @@ enum Kind {
     FenceOpen,
     FenceClose,
     Html,
+    IndentedCode,
     Other,
 }
 
@@ -342,6 +372,28 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Returns whether no block is open.
+    const fn is_empty(&self) -> bool {
+        self.depth == 0
+            && !self.paragraph
+            && self.fence.is_none()
+            && self.html.is_none()
+            && self.comment.is_none()
+    }
+
+    /// Becomes a copy of `other`, without copying the unused part of the stack.
+    fn copy_from(&mut self, other: &Self) {
+        let depth = other.depth;
+        self.stack[..depth].copy_from_slice(&other.stack[..depth]);
+        self.depth = depth;
+        self.paragraph = other.paragraph;
+        self.fence = other.fence;
+        self.html = other.html;
+        self.comment = other.comment;
+        self.continues = other.continues;
+        self.lost = other.lost;
+    }
+
     /// Returns whether text after the current line keeps its own meaning.
     fn can_break(&self) -> bool {
         !self.lost && self.comment.is_none() && matches!(self.html, None | Some(HtmlEnd::Blank))
@@ -361,7 +413,7 @@ impl<'a> Scanner<'a> {
                     ahead.eat_column();
                     *cursor = ahead;
                 }
-                Container::Item { width, empty } => {
+                Container::Item { width, empty, .. } => {
                     let blank = ahead.rest().is_empty();
                     // An item can start with only one blank line.
                     if blank && empty {
@@ -399,14 +451,26 @@ impl<'a> Scanner<'a> {
 
     /// Advances over `input[start..end]`, one line without its terminator.
     fn line(&mut self, input: &'a str, start: usize, end: usize) -> Kind {
-        let line = &input.as_bytes()[start..end];
-        let mut cursor = Cursor::new(line);
+        let mut cursor = Cursor::new(&input.as_bytes()[start..end]);
         let matched = self.match_containers(&mut cursor);
+        self.line_content(input, start, end, cursor, matched)
+    }
+
+    /// Advances over a line whose first `matched` containers `cursor` has passed.
+    fn line_content(
+        &mut self,
+        input: &'a str,
+        start: usize,
+        end: usize,
+        mut cursor: Cursor<'a>,
+        matched: usize,
+    ) -> Kind {
+        let line = cursor.line;
         let all_matched = matched == self.depth;
         self.continues = false;
 
         if all_matched {
-            if let Some(kind) = self.continue_leaf(cursor) {
+            if let Some(kind) = self.continue_leaf(cursor, 0) {
                 return kind;
             }
         } else {
@@ -434,19 +498,26 @@ impl<'a> Scanner<'a> {
                 break if may_continue {
                     None
                 } else {
-                    Some(Kind::Other)
+                    Some(Kind::IndentedCode)
                 };
             }
             if rest[0] == b'>' {
                 ahead.eat_bytes(1);
                 ahead.eat_column();
                 self.push(Container::Quote);
-            } else if let Some(kind) = self.open_leaf(input, start + ahead.pos, rest, may_continue)
+            } else if let Some(kind) =
+                self.open_leaf(&input[start..end], ahead.pos, indent, may_continue)
             {
                 break Some(kind);
-            } else if let Some(width) = eat_list_marker(&mut ahead, indent, self.paragraph) {
+            } else if let Some((width, marker)) =
+                eat_list_marker(&mut ahead, indent, self.paragraph)
+            {
                 let empty = is_blank(ahead.rest());
-                self.push(Container::Item { width, empty });
+                self.push(Container::Item {
+                    width,
+                    empty,
+                    marker,
+                });
             } else {
                 break None;
             }
@@ -481,9 +552,11 @@ impl<'a> Scanner<'a> {
     }
 
     /// Feeds a line to the open fence or HTML block, if there is one.
-    fn continue_leaf(&mut self, mut cursor: Cursor<'_>) -> Option<Kind> {
+    ///
+    /// `indent` columns of added text already precede the cursor.
+    fn continue_leaf(&mut self, mut cursor: Cursor<'_>, indent: usize) -> Option<Kind> {
         if let Some(fence) = self.fence {
-            let closes = cursor.skip_indent() <= 3
+            let closes = indent + cursor.skip_indent() <= 3
                 && fence_run(cursor.rest()).is_some_and(|(marker, len, info)| {
                     marker == fence.marker && len >= fence.len && is_blank(info)
                 });
@@ -508,22 +581,23 @@ impl<'a> Scanner<'a> {
         Some(Kind::Html)
     }
 
-    /// Opens a heading, fence, HTML block or thematic break at `rest`.
+    /// Opens a heading, fence, HTML block or thematic break at `line[offset..]`.
     fn open_leaf(
         &mut self,
-        input: &'a str,
+        line: &'a str,
         offset: usize,
-        rest: &[u8],
+        indent: usize,
         may_continue: bool,
     ) -> Option<Kind> {
+        let rest = &line.as_bytes()[offset..];
         if is_heading(rest) {
             return Some(Kind::Heading);
         }
         if let Some((marker, len, info)) = fence_run(rest) {
             // A backtick in the info string makes the line inline code, not a fence.
             if marker == b'~' || !info.contains(&b'`') {
-                let line_start = input[..offset].rfind(['\n', '\r']).map_or(0, |at| at + 1);
-                self.fence = Some(Fence::new(&input[line_start..offset], marker, len));
+                let info = line[offset + len..].trim_end();
+                self.fence = Some(Fence::new(&line[..offset], marker, len, indent, info));
                 return Some(Kind::FenceOpen);
             }
         }
@@ -567,7 +641,11 @@ fn is_thematic_break(line: &[u8]) -> bool {
 }
 
 /// Consumes a list marker and its padding, and returns the item's content width.
-fn eat_list_marker(cursor: &mut Cursor<'_>, indent: usize, in_paragraph: bool) -> Option<u8> {
+fn eat_list_marker(
+    cursor: &mut Cursor<'_>,
+    indent: usize,
+    in_paragraph: bool,
+) -> Option<(u8, ListMarker)> {
     let rest = cursor.rest();
     let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
     let len = match rest.get(digits)? {
@@ -593,13 +671,23 @@ fn eat_list_marker(cursor: &mut Cursor<'_>, indent: usize, in_paragraph: bool) -
         padding = 1;
     }
     cursor.eat_columns(padding);
-    u8::try_from(indent + len + padding).ok()
+    let marker = ListMarker {
+        symbol: rest[digits],
+        digits: u8::try_from(digits).ok()?,
+        number: rest[..digits]
+            .iter()
+            .fold(0, |number, digit| number * 10 + u32::from(digit - b'0')),
+    };
+    Some((u8::try_from(indent + len + padding).ok()?, marker))
 }
 
 /// Returns the offset of an HTML comment that `line[from..]` leaves open.
 ///
 /// Skips backslash escapes and code spans that close on the same line.
 fn open_comment(line: &[u8], from: usize, base: usize, open: Option<usize>) -> Option<usize> {
+    if open.is_none() && !line[from..].contains(&b'<') {
+        return None;
+    }
     let mut open = open;
     let mut at = from;
     // Lengths of backtick runs already known to have no match later in the line.

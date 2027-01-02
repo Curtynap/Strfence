@@ -23,8 +23,9 @@
 //!   lines (never leaving an orphan bare `\r`), caps combined line and byte
 //!   budgets (`clamp_str_max_lines`), and breaks on Unicode whitespace word
 //!   boundaries with clean scalar fallback and optional suffix reservation.
-//! - **Markdown previews:** [`markdown`] breaks at block or line boundaries and
-//!   closes an open fenced code block within the byte budget.
+//! - **Markdown previews & chunks:** [`markdown`] breaks at block or line
+//!   boundaries, closes an open fenced code block within the byte budget, and can
+//!   split a whole document into chunks that reopen it.
 //! - **Wire & FFI byte budgets:** [`json`] fits RFC 8259 JSON-escaped output
 //!   within an escaped byte cap; [`csv`] fits RFC 4180 CSV fields (tracking
 //!   surrounding `"..."` transitions and doubled `""` quotes) within an encoded
