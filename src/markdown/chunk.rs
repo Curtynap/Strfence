@@ -5,7 +5,9 @@ use core::fmt;
 use core::iter::FusedIterator;
 use core::str::Utf8Error;
 
-use super::{Container, Cursor, Fence, Kind, ListMarker, MAX_DEPTH, Scanner, closing_prefix};
+use super::{
+    Container, Cursor, Fence, Kind, ListMarker, MAX_DEPTH, Scanner, closing_prefix, is_blank,
+};
 use crate::floor_char_boundary;
 
 /// Longest UTF-8 encoding of one scalar.
@@ -535,9 +537,15 @@ fn is_delimiter_row(text: &[u8]) -> bool {
 
 /// Returns whether a list item is open.
 fn in_list(state: &Scanner<'_>) -> bool {
-    state.stack[..state.depth]
+    last_item(&state.stack[..state.depth]).is_some()
+}
+
+/// Returns how many of `containers` lead up to the innermost list item, with that item.
+fn last_item(containers: &[Container]) -> Option<usize> {
+    containers
         .iter()
-        .any(|container| matches!(container, Container::Item { .. }))
+        .rposition(|container| matches!(container, Container::Item { .. }))
+        .map(|index| index + 1)
 }
 
 /// A line of the current chunk and the rendered structure before it.
@@ -612,8 +620,9 @@ impl<'a> MarkdownChunks<'a> {
             lead: None,
         };
         let room = |fence: Fence<'_>| self.limit.saturating_sub(fence.closing_len() + MAX_SCALAR);
-        let reopened = Lead::reopen(state, mid_line, state.fence.map_or(0, room));
-        if let (Some(fence), Some(mut lead)) = (state.fence, reopened) {
+        let fence = state.fence.filter(|_| mid_line || self.stays_in(state));
+        let reopened = fence.and_then(|fence| Lead::reopen(state, mid_line, room(fence)));
+        if let (Some(fence), Some(mut lead)) = (fence, reopened) {
             if lead.len() + fence.closing_len() > self.limit / 2 {
                 lead = lead.without_info();
             }
@@ -633,20 +642,75 @@ impl<'a> MarkdownChunks<'a> {
         if rest.starts_with(['\n', '\r']) {
             return (Lead::quotes(0), 0, line);
         }
-        if let Some(found) = self
-            .items_needed(state, self.pos)
-            .filter(|_| !rest.starts_with([' ', '\t']))
-            .and_then(|depth| Lead::containers(&state.stack[..depth], false, 0))
-            .and_then(|lead| self.continued_line(&lead))
-        {
-            return found;
-        }
-        let quotes = state.stack[..state.depth]
+        let containers = &state.stack[..state.depth];
+        let quotes = containers
             .iter()
             .filter(|container| matches!(container, Container::Quote))
             .count();
-        self.continued_line(&Lead::quotes(quotes))
-            .unwrap_or((Lead::quotes(0), 0, line))
+        let plain =
+            self.continued_line(&Lead::quotes(quotes))
+                .unwrap_or((Lead::quotes(0), 0, line));
+        if rest.starts_with([' ', '\t']) || !self.misses_items(&plain.2) {
+            return plain;
+        }
+        last_item(containers)
+            .and_then(|depth| Lead::containers(&containers[..depth], false, 0))
+            .and_then(|lead| self.continued_line(&lead))
+            .unwrap_or(plain)
+    }
+
+    /// Returns whether the line at `pos` is in the containers of `state`. Otherwise it
+    /// ends the code block that is open there.
+    fn stays_in(&self, state: &Scanner<'a>) -> bool {
+        let (end, _) = self.line_end(self.pos);
+        let mut cursor = Cursor::new(&self.input.as_bytes()[self.pos..end]);
+        state.match_containers(&mut cursor) == state.depth
+    }
+
+    /// Returns whether a chunk that starts with `first` would show some of its text as
+    /// something else, because it lacks a list item that is open there.
+    fn misses_items(&self, first: &Line<'a>) -> bool {
+        let input = self.input;
+        let bytes = input.as_bytes();
+        let stop = self.pos.saturating_add(self.limit).min(bytes.len());
+        let (mut start, mut source, mut shown) = (self.pos, self.source, first.before);
+        if let Some((_, after)) = &self.partial {
+            let (end, whole) = self.line_end(self.pos);
+            if !whole {
+                return false;
+            }
+            start = after_terminator(bytes, end);
+            source = *after;
+            shown = first.scan(input, end).1;
+        }
+        // Containers that have been open since the chunk's start. The check ends with the
+        // last item among them.
+        let mut open = source.depth;
+        while start < stop && last_item(&source.stack[..open]).is_some() {
+            let (end, whole) = self.line_end(start);
+            let mut cursor = Cursor::new(&bytes[start..end]);
+            let matched = source.match_containers(&mut cursor);
+            let kind = source.line_content(input, start, end, cursor, matched);
+            let shown_kind = shown.line(input, start, end);
+            // For example, an item numbered 2 would continue the paragraph before it, and a
+            // rule would underline it.
+            if shown.continues && !source.continues
+                || shown_kind == Kind::SetextUnderline && kind != Kind::SetextUnderline
+                || source.fence.is_some() != shown.fence.is_some()
+                || source.html.is_some() != shown.html.is_some()
+                || (kind == Kind::IndentedCode) != (shown_kind == Kind::IndentedCode)
+            {
+                return true;
+            }
+            if !whole {
+                break;
+            }
+            if !source.continues {
+                open = open.min(matched);
+            }
+            start = after_terminator(bytes, end);
+        }
+        false
     }
 
     /// Puts the containers of `lead` before the rest of a line, if that works.
@@ -675,79 +739,75 @@ impl<'a> MarkdownChunks<'a> {
         fits.then_some((*lead, len, line))
     }
 
-    /// Returns how many containers the next line of text needs to keep its meaning.
+    /// Returns whether the next line of text would become indented code without its item.
     ///
-    /// `after` is the structure after the line that contains `pos`. Returns `None` if
-    /// that text would not turn into indented code, or is out of this chunk's reach.
-    fn items_needed(&self, after: &Scanner<'a>, pos: usize) -> Option<usize> {
+    /// `after` is the structure after the line that contains `pos`. Text out of this
+    /// chunk's reach does not count.
+    fn next_needs_item(&self, after: &Scanner<'a>, pos: usize) -> bool {
+        let input = self.input;
         // Far enough for a chunk that holds the rest of this line and some of the next block.
         let stop = pos.saturating_add(self.limit.saturating_mul(2));
         let mut before = *after;
         let (mut end, mut whole) = self.line_end(pos);
         while whole {
-            let start = after_terminator(self.input.as_bytes(), end);
-            if start >= stop.min(self.input.len()) {
+            let start = after_terminator(input.as_bytes(), end);
+            if start >= stop.min(input.len()) {
                 break;
             }
             (end, whole) = self.line_end(start);
             let mut after = before;
-            if after.line(self.input, start, end) != Kind::Blank {
-                return Self::item_depth(&before, self.input, start, end);
+            let kind = after.line(input, start, end);
+            if kind != Kind::Blank {
+                let matched =
+                    before.match_containers(&mut Cursor::new(&input.as_bytes()[start..end]));
+                return kind != Kind::IndentedCode
+                    && before.html.is_none()
+                    && last_item(&before.stack[..matched]).is_some()
+                    && Scanner::new().line(input, start, end) == Kind::IndentedCode;
             }
             before = after;
         }
-        None
+        false
     }
 
-    /// Returns how many containers, up to a list item, keep a line from turning into
-    /// indented code. Returns `None` if it would not, or if it already is.
-    fn item_depth(before: &Scanner<'a>, input: &'a str, start: usize, end: usize) -> Option<usize> {
-        let mut after = *before;
-        if before.html.is_some()
-            || Scanner::new().line(input, start, end) != Kind::IndentedCode
-            || after.line(input, start, end) == Kind::IndentedCode
-        {
-            return None;
-        }
-        let mut cursor = Cursor::new(&input.as_bytes()[start..end]);
-        let matched = before.match_containers(&mut cursor);
-        before.stack[..matched]
-            .iter()
-            .rposition(|container| matches!(container, Container::Item { .. }))
-            .map(|index| index + 1)
-    }
-
-    /// Adds the list marker of a body that would otherwise become indented code.
+    /// Adds the list marker of a body in which text would otherwise become code.
     fn marker_line(&self) -> Option<(Lead<'a>, usize, Line<'a>)> {
         let input = self.input;
+        let bytes = input.as_bytes();
         let mut start = self.pos;
         let (mut end, whole) = self.line_end(start);
         let mut before = self.source;
         // One blank line can follow the marker, if it ends the marker's own line.
-        let joins_body = whole && input[start..end].bytes().all(|b| b == b' ' || b == b'\t');
+        let joins_body = whole && is_blank(&bytes[start..end]);
         if joins_body {
             before.line(input, start, end);
-            start = after_terminator(input.as_bytes(), end);
+            start = after_terminator(bytes, end);
             (end, _) = self.line_end(start);
         }
-        let depth = Self::item_depth(&before, input, start, end)?;
-        let mut after = before;
-        after.line(input, start, end);
+        let mut cursor = Cursor::new(&bytes[start..end]);
+        let matched = before.match_containers(&mut cursor);
+        let depth = last_item(&before.stack[..matched])?;
         // The marker can move left as long as the text still counts as unindented.
-        let mut cursor = Cursor::new(&input.as_bytes()[start..end]);
-        before.match_containers(&mut cursor);
         let spare = 3_usize.saturating_sub(cursor.skip_indent());
+        let plain = Line {
+            start: self.pos,
+            before: Scanner::new(),
+            lead: None,
+        };
+        if is_blank(&bytes[start..end]) || !self.misses_items(&plain) {
+            return None;
+        }
         let mut lead = Lead::containers(&before.stack[..depth], true, spare)?;
         lead.joins_body = joins_body;
-        before.stack = lead.stack;
-        if let Container::Item { empty, .. } = &mut before.stack[depth - 1] {
+        let mut shown = Scanner::new();
+        shown.stack = lead.stack;
+        shown.depth = depth;
+        if let Container::Item { empty, .. } = &mut shown.stack[depth - 1] {
             *empty = true;
         }
-        before.depth = depth;
-        before.paragraph = false;
-        before.comment = None;
         let len = lead.len();
-        let opener = after.fence.map_or(0, |fence| {
+        before.line(input, start, end);
+        let opener = before.fence.map_or(0, |fence| {
             fence.prefix.len() + fence.len + fence.closing_len()
         });
         if len > self.limit / 2 || len + opener + MAX_SCALAR > self.limit {
@@ -755,7 +815,7 @@ impl<'a> MarkdownChunks<'a> {
         }
         let line = Line {
             start: self.pos,
-            before,
+            before: shown,
             lead: joins_body.then(|| lead.column()),
         };
         Some((lead, len, line))
@@ -810,16 +870,17 @@ impl<'a> MarkdownChunks<'a> {
                 after.comment = None;
             }
 
+            let text = self.text_start(&line, end, kind, &after);
             if line.start > self.pos && fits(line.start, before.fence.as_ref()) {
                 if kind != Kind::Blank {
                     joins_blank = false;
                 } else if let Some((_, false)) = previous {
                     // The next chunk could not add a list marker before a blank line.
                     joins_blank = line.start >= self.text_end
-                        || in_list(before) && self.items_needed(&after, line.start).is_some();
+                        || in_list(before) && self.next_needs_item(&after, line.start);
                     before_blank = joins_blank.then_some(previous_line);
                 }
-                if joins_blank {
+                if joins_blank || text.is_none_or(|text| text > last) {
                     breaks.weak = Some(line.start);
                 } else {
                     let block = breaks.block;
@@ -887,13 +948,41 @@ impl<'a> MarkdownChunks<'a> {
             .choose(&breaks, &lines, last, lead_len)
             .unwrap_or_else(|| self.forced_cut(first, last));
         let from = if mark.start <= end { &mark } else { first };
-        self.end_at(from, end)
+        self.end_at(from, end, last)
+    }
+
+    /// Returns where the next chunk starts if this one ends before `line`.
+    ///
+    /// A line that continues a paragraph or HTML block can be indented by any amount, but
+    /// at the start of a chunk that would make it code. So this chunk keeps the
+    /// indentation. Returns `None` if the text after it would not stay text.
+    fn text_start(
+        &self,
+        line: &Line<'a>,
+        end: usize,
+        kind: Kind,
+        after: &Scanner<'a>,
+    ) -> Option<usize> {
+        let in_html = kind == Kind::Html;
+        let mut cursor = Cursor::new(&self.input.as_bytes()[line.start..end]);
+        line.before.match_containers(&mut cursor);
+        if !(after.continues || in_html) || cursor.skip_indent() < 4 {
+            return Some(line.start);
+        }
+        let text = Line {
+            start: line.start + cursor.pos,
+            before: Scanner::new(),
+            lead: None,
+        };
+        let (kind, after) = text.scan(self.input, end);
+        let stays = in_html && kind == Kind::Html || after.paragraph && after.depth == 0;
+        stays.then_some(text.start)
     }
 
     /// Returns whether the chunk could end at `end`, before the line's terminator.
     fn can_end_line(&self, after: &Scanner<'a>, end: usize) -> bool {
         // The next chunk could not add a list marker before the terminator.
-        let splits_item = || in_list(after) && self.items_needed(after, end).is_some();
+        let splits_item = || in_list(after) && self.next_needs_item(after, end);
         after.fence.is_none() && after.can_break() && end < self.text_end && !splits_item()
     }
 
@@ -938,7 +1027,7 @@ impl<'a> MarkdownChunks<'a> {
     }
 
     /// Describes the end of a chunk at `end`, given an earlier line of it.
-    fn end_at(&self, from: &Line<'a>, end: usize) -> End<'a> {
+    fn end_at(&self, from: &Line<'a>, end: usize, last: usize) -> End<'a> {
         let mut line = *from;
         let mut after = Scanner::new();
         while line.start < end {
@@ -954,7 +1043,16 @@ impl<'a> MarkdownChunks<'a> {
             }
             line.move_to(next, &after);
         }
-        End::of_line(end, &line.before)
+        let (line_end, _) = self.line_end(end);
+        let kind = line.scan_into(self.input, line_end, &mut after);
+        match self.text_start(&line, line_end, kind, &after) {
+            Some(at) if end < at && at <= last => End {
+                at,
+                fence: None,
+                after: None,
+            },
+            _ => End::of_line(end, &line.before),
+        }
     }
 
     /// Cuts within `line`, which cannot be kept whole, at a place that reads well.
@@ -1215,11 +1313,15 @@ impl FusedIterator for MarkdownChunks<'_> {}
 /// - The info string is dropped from a reopened fence when the added text would take
 ///   more than half of `max_bytes`.
 /// - A chunk that starts in the middle of a quoted line repeats its `>` markers.
-/// - A chunk that starts inside a list item repeats its list marker if the item's
-///   next block would otherwise turn into indented code. Nothing else is added outside
-///   code blocks, so other list text that starts a chunk reads as a plain paragraph.
-///   The marker is left out, and the block turns into indented code, if it would take
-///   more than half of `max_bytes` or was itself indented unusually far.
+/// - A chunk that starts inside a list item repeats its list marker if the text up to
+///   the end of the item would otherwise read as something else. Indented blocks could
+///   turn into code, a following `2.` into text, and a `---` line could make the text a
+///   heading. Nothing else is added outside code blocks, so other list text that starts
+///   a chunk reads as a plain paragraph. The marker is left out if it would take more
+///   than half of `max_bytes` or was itself indented unusually far.
+/// - A chunk that ends before an indented line of the same paragraph or HTML block
+///   keeps that line's indentation, which would turn the next chunk's text into code.
+/// - An indented code line longer than a chunk continues as plain text.
 /// - A table can be split between its rows, and its header is not repeated.
 /// - A chunk can hold only blank lines, when they or the word before them do not fit
 ///   elsewhere. Skip it when sending chunks as messages.

@@ -266,8 +266,8 @@ assert_eq!(
 
 ## Split Markdown into messages
 
-`chunk_str_markdown` returns pieces that each render correctly on their own.
-Here the limit falls inside a code block:
+`chunk_str_markdown` returns pieces that each render on their own. Here the limit
+falls inside a code block:
 
 ```rust
 use strfence::markdown::chunk_str_markdown;
@@ -296,8 +296,11 @@ that counts those.
 `clamp_str_markdown_for_suffix` and start the suffix with a line break: a closing
 fence has to be alone on its line.
 
-The scanner follows the CommonMark rules for blocks. It does not repair
-emphasis, links or inline code when a long paragraph has to be cut.
+The scanner follows the CommonMark rules for blocks. A chunk that starts inside
+a list item repeats the list marker when its text would otherwise read as
+something else, such as code. Emphasis, links and inline code are not repaired
+when a long paragraph has to be cut, and neither is an HTML block longer than a
+chunk. The function's documentation lists these exceptions.
 
 ## Chunk a live stream
 

@@ -300,6 +300,92 @@ fn chunks_that_start_inside_containers_keep_their_meaning() {
 }
 
 #[test]
+fn text_stays_text_when_a_chunk_starts_inside_it() {
+    for (input, limit, expected) in [
+        // The chunk's first line is fine without the marker, but a later one is not.
+        (
+            "- A `Display` impl is generated.\n\n  The messages support this:\n\n    - one\n    - two\n",
+            60,
+            &[
+                "- A `Display` impl is generated.\n\n",
+                "-\n  The messages support this:\n\n    - one\n    - two\n",
+            ][..],
+        ),
+        (
+            "* To skip a macro, name it.\n\n  Example:\n\n    ```rust\n    x\n    ```\n",
+            48,
+            &[
+                "* To skip a macro, name it.\n\n",
+                "*\n  Example:\n\n    ```rust\n    x\n    ```\n",
+            ],
+        ),
+        // Only a list item can be followed by `2.`, which would continue other text.
+        (
+            "1. Read the whole file and then sort it\n2. Close it\n3. Stop\n",
+            36,
+            &[
+                "1. Read the whole file and then ",
+                "1. sort it\n2. Close it\n3. Stop\n",
+            ],
+        ),
+        // Without the marker, the rule would turn the cut text into a heading.
+        (
+            "- One bullet that is cut in the middle\n---\n\nNext section.\n",
+            36,
+            &[
+                "- One bullet that is cut in the ",
+                "- middle\n---\n\nNext section.\n",
+            ],
+        ),
+        // The marker is not repeated for lines that are out of the item, or of reach.
+        (
+            "- One item that has to be split here\n- Two\n\n      - Three\n",
+            32,
+            &[
+                "- One item that has to be split ",
+                "here\n- Two\n\n      - Three\n",
+            ],
+        ),
+        // The earlier chunk keeps indentation that would make the next one code.
+        (
+            "- `ENDJMP`: Use one jump.\n            This is bad for speed,\n            but small.\n",
+            50,
+            &[
+                "- `ENDJMP`: Use one jump.\n            ",
+                "This is bad for speed,\n            but small.\n",
+            ],
+        ),
+        (
+            "> one two three\n>       four five six\n> seven\n",
+            30,
+            &["> one two three\n>       ", "> four five six\n> seven\n"],
+        ),
+        (
+            "<p align=\"center\">\n    <a href=\"https://a.example\">One</a>\n    <a href=\"https://b.example\">Two</a>\n</p>\n",
+            70,
+            &[
+                "<p align=\"center\">\n    <a href=\"https://a.example\">One</a>\n    ",
+                "<a href=\"https://b.example\">Two</a>\n</p>\n",
+            ],
+        ),
+        // But not if a heading would be left. Then the chunk ends elsewhere.
+        (
+            "Install it first\n    with pip\n    # from a file\n",
+            46,
+            &["Install it first\n    with pip\n    # from a ", "file\n"],
+        ),
+        // The next item has already ended this block.
+        (
+            "- ```\n  code one two three\n- next item here\n",
+            36,
+            &["- ```\n  code one two three\n  ```", "- next item here\n"],
+        ),
+    ] {
+        assert_eq!(split(input, limit), expected, "{input:?}, limit {limit}");
+    }
+}
+
+#[test]
 fn code_in_list_items_stays_exact() {
     // Each layout has `def f():` and an indented `return 1`, split between the two.
     for (open, prefix, reopened) in [
@@ -439,7 +525,7 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
     (
         "  - 日本<!--\n\t---\n",
         8,
-        &["  - 日", "-   本", "-   <!", "-   --\n", "  -\n\t---", "\n"],
+        &["  - 日", "本", "-   <!", "-   --\n", "  -\n\t---", "\n"],
     ),
     (
         "10. </pre>\n\n\tb c***",
@@ -486,8 +572,8 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
             "- \t<br>\n",
             "  -  \t  \n",
             "  -\n  \t<sea",
-            "rch>\n",
-            "  \t>>\n\n",
+            "-   rch>\n",
+            "  -\n  \t>>\n\n",
         ],
     ),
     (
@@ -522,6 +608,22 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
             "-   ```\n    本\n    ```",
         ],
     ),
+    ("\n\r\n- # x\n\\", 6, &["\n\r\n- #", " x\n\\"]),
+    ("* a\n  2. ~~~", 7, &["* a\n", "*\n  2. ", "~~~\n~~~"]),
+    ("* \n  é🦀", 6, &["* \n", "  é", "🦀"]),
+    ("- 日本\na\n* ", 7, &["- 日", "- 本\na", "\n* "]),
+    ("\n- é\n\n\t  `", 5, &["\n- é", "\n\n", "\t  `"]),
+    ("\n- <b>\r\n\t> ", 6, &["\n- <b>", "\r\n\t> "]),
+    ("  1. \\\n    > ", 6, &["  1. \\", "\n", "    > "]),
+    ("- - \n\n\n\t`", 5, &["- - \n", "\n\n\t`"]),
+    ("* \\\n\t2. > ", 7, &["* \\\n", "*\n\t2. >", " "]),
+    ("`\n   a", 5, &["`\n", "   a"]),
+    ("<b>\n\t<b>", 5, &["<b>\n\t", "<b>"]),
+    ("\\\na\r\n\ta", 5, &["\\\n", "a\r\n\ta"]),
+    ("b c\n\t\\", 4, &["b c\n", "\t\\"]),
+    ("- <!--\n\n", 6, &["- <", "- !", "- --\n\n"]),
+    ("- \\# xa\n  - ", 6, &["- \\# ", "xa\n", "  - "]),
+    ("a\n\t* \\", 4, &["a\n\t*", " \\"]),
     (
         "3456789\n- > 3) 1.\r\n    >\r  >     ` \n\n    a",
         24,
