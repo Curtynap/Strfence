@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### New features
+
 - **Command line, MCP server and plugins (`cli/`):** the `strfence` program offers
   `clamp`, `chunk`, `code-blocks`, `measure` and `inspect` in a terminal, to other
   programs as JSON lines (`batch`) and to AI assistants (`mcp`). Plugins in Rust or
@@ -11,6 +13,23 @@
   code. Each `CodeBlock` gives its language tag as written, looks it up in a
   table that the caller owns, and writes its exact code without list or quote
   markers. There is no built-in list of languages.
+
+### `bindings/python/` is faster
+
+- **Long strings:** clamping an ASCII `str` takes the same time at any length,
+  because the binding no longer scans it. Of a longer non-ASCII `str`, clamp
+  functions and `write_*_into` encode only the start that they can keep. Before,
+  the first call encoded all of it, which could also triple the memory of the
+  string object.
+- **Short strings:** inputs under 2 KiB keep the GIL, because releasing it took
+  longer than the work, and a cut result builds its `text` once.
+- `truncate(s, 256).text` on a new string takes 1.1 to 1.6 times fewer
+  instructions for strings up to 200 characters, 1.3 to 7 times fewer for 4,000,
+  and 4 to 22 times fewer for 100,000.
+- **`StreamClamper.finish()` can be repeated** if it ran out of memory.
+- **Tests:** new ones cover input limits that several reads exceed together,
+  every result field in comparisons and `repr`, and streams after their end. The
+  earlier GIL tests passed even if no scan released the GIL.
 
 ## V0.0.00402 · 2027-01-02
 
