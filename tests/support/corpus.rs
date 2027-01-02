@@ -16,6 +16,7 @@ use std::vec::Vec;
 use strfence::cstr::{CStrWriteResult, NulSanitizedPlan, NulSanitizedWriteResult, UntilNulPlan};
 use strfence::csv::{CsvClampResult, CsvWriteResult};
 use strfence::json::{EscapedClampResult, EscapedWriteResult};
+use strfence::markdown::{MarkdownChunkError, MarkdownChunks, MarkdownPiece};
 use strfence::stream::{
     StreamChunkError, StreamChunker, StreamClampResult, StreamClamper, StreamUtf8Error,
     Utf8StreamValidator,
@@ -31,8 +32,8 @@ use strfence::xml::{XmlClampResult, XmlWriteResult};
 use strfence::{
     ChunkError, ClampResult, chunk_utf8, clamp_str_chars, clamp_str_chars_for_suffix,
     clamp_str_for_suffix, clamp_utf8, clamp_utf8_chars, clamp_utf8_chars_for_suffix,
-    clamp_utf8_for_suffix, cstr, csv, floor_char_boundary, hygiene, json, preview, truncate_str,
-    url, utf16, xml,
+    clamp_utf8_for_suffix, cstr, csv, floor_char_boundary, hygiene, json, markdown, preview,
+    truncate_str, url, utf16, xml,
 };
 
 use crate::vectors::{self, Item, Param, Record, Step, Value};
@@ -71,6 +72,7 @@ enum Failure {
     StreamUtf8(StreamUtf8Error),
     Chunk(ChunkError),
     StreamChunk(StreamChunkError),
+    Markdown(MarkdownChunkError),
 }
 
 impl From<Utf8Error> for Failure {
@@ -97,6 +99,12 @@ impl From<StreamChunkError> for Failure {
     }
 }
 
+impl From<MarkdownChunkError> for Failure {
+    fn from(error: MarkdownChunkError) -> Self {
+        Self::Markdown(error)
+    }
+}
+
 impl Failure {
     /// The `strfence_status_name` string of the error.
     fn status(&self) -> &'static str {
@@ -104,9 +112,13 @@ impl Failure {
             Self::Utf8(_)
             | Self::StreamUtf8(_)
             | Self::Chunk(ChunkError::InvalidUtf8(_))
-            | Self::StreamChunk(StreamChunkError::InvalidUtf8(_)) => "INVALID_UTF8",
-            Self::Chunk(ChunkError::ZeroLimit) => "ZERO_LIMIT",
+            | Self::StreamChunk(StreamChunkError::InvalidUtf8(_))
+            | Self::Markdown(MarkdownChunkError::InvalidUtf8(_)) => "INVALID_UTF8",
+            Self::Chunk(ChunkError::ZeroLimit) | Self::Markdown(MarkdownChunkError::ZeroLimit) => {
+                "ZERO_LIMIT"
+            }
             Self::Chunk(ChunkError::CharacterTooWide { .. }) => "CHARACTER_TOO_WIDE",
+            Self::Markdown(MarkdownChunkError::LimitTooSmall { .. }) => "LIMIT_TOO_SMALL",
             Self::StreamChunk(StreamChunkError::BufferTooSmall { .. }) => "BUFFER_TOO_SMALL",
             Self::StreamChunk(StreamChunkError::Finished) => "STREAM_FINISHED",
             Self::StreamChunk(StreamChunkError::OffsetOverflow) => {
@@ -130,13 +142,19 @@ impl Failure {
         match self {
             Self::Utf8(error) => utf8(error.valid_up_to(), error.error_len()),
             Self::StreamUtf8(error) => incomplete(error.valid_up_to(), error.error_len()),
-            Self::Chunk(ChunkError::InvalidUtf8(error)) => {
+            Self::Chunk(ChunkError::InvalidUtf8(error))
+            | Self::Markdown(MarkdownChunkError::InvalidUtf8(error)) => {
                 utf8(error.valid_up_to(), error.error_len())
             }
             Self::StreamChunk(StreamChunkError::InvalidUtf8(error)) => {
                 incomplete(error.valid_up_to(), error.error_len())
             }
             Self::Chunk(ChunkError::CharacterTooWide {
+                offset,
+                required,
+                limit,
+            })
+            | Self::Markdown(MarkdownChunkError::LimitTooSmall {
                 offset,
                 required,
                 limit,
@@ -478,6 +496,54 @@ fn check_terminator(dst: &[u8], written: usize, nul_terminated: bool) {
     );
 }
 
+/// What `write` puts into a destination of exactly `len` bytes, which has to be the `shown` text.
+fn rendered(shown: &str, len: usize, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> Vec<u8> {
+    let mut dst = vec![FILL; len];
+    assert_eq!(write(&mut dst), Some(len), "rendered_len is what it takes");
+    assert_eq!(dst, shown.as_bytes(), "write_into and Display agree");
+    dst
+}
+
+fn markdown_fields(piece: &MarkdownPiece<'_>) -> Fields {
+    let text = rendered(&piece.to_string(), piece.rendered_len(), |dst| {
+        piece.write_into(dst)
+    });
+    vec![
+        f_payload(&text),
+        (
+            "body".to_owned(),
+            Value::Bytes(piece.body().as_bytes().to_vec()),
+        ),
+        f("rendered_len", piece.rendered_len()),
+        f("original_len", piece.original_len()),
+        f("dropped_bytes", piece.dropped_bytes()),
+        f_bool("was_truncated", piece.was_truncated()),
+        f_bool("closes_fence", piece.closes_fence()),
+    ]
+}
+
+fn markdown_chunk_fields(chunks: &MarkdownChunks<'_>) -> Fields {
+    let (mut texts, mut bodies) = (Vec::new(), Vec::new());
+    let (mut reopens, mut closes) = (Vec::new(), Vec::new());
+    let mut offset = 0;
+    for chunk in chunks.clone() {
+        assert_eq!(chunk.offset(), offset, "the bodies follow each other");
+        offset += chunk.body().len();
+        texts.push(rendered(&chunk.to_string(), chunk.rendered_len(), |dst| {
+            chunk.write_into(dst)
+        }));
+        bodies.push(chunk.body().as_bytes().to_vec());
+        reopens.push(chunk.reopens_fence());
+        closes.push(chunk.closes_fence());
+    }
+    vec![
+        ("chunks".to_owned(), Value::List(texts)),
+        ("bodies".to_owned(), Value::List(bodies)),
+        ("reopens".to_owned(), Value::Flags(reopens)),
+        ("closes".to_owned(), Value::Flags(closes)),
+    ]
+}
+
 impl Case {
     fn num(&self, key: &str) -> usize {
         match self.params.iter().find(|(name, _)| *name == key) {
@@ -520,6 +586,7 @@ pub fn corpus() -> Vec<Case> {
     cases.extend(cstr_cases());
     cases.extend(hygiene_cases());
     cases.extend(writer_cases());
+    cases.extend(markdown_cases());
     cases.extend(fuzz_cases());
     cases
 }
@@ -568,6 +635,7 @@ pub fn evaluate(case: &Case) -> Expected {
                 .or_else(|| evaluate_wire(case))
                 .or_else(|| evaluate_cstr(case))
                 .or_else(|| evaluate_hygiene(case))
+                .or_else(|| evaluate_markdown(case))
                 .unwrap_or_else(|| panic!("unknown op {}", case.op));
             finish(outcome)
         }
@@ -913,6 +981,38 @@ fn evaluate_cstr(case: &Case) -> Option<Outcome> {
 }
 
 /// Whether `op` is one of the hygiene scans or predicates, which take `&str`.
+fn evaluate_markdown(case: &Case) -> Option<Outcome> {
+    let input = case.input.as_slice();
+    let max_bytes = || case.num("max_bytes");
+    let suffix_bytes = || case.num("suffix_bytes");
+    Some(match case.op {
+        "clamp_str_markdown" => Ok(markdown_fields(&markdown::clamp_str_markdown(
+            case.text(),
+            max_bytes(),
+        ))),
+        "clamp_str_markdown_for_suffix" => Ok(markdown_fields(
+            &markdown::clamp_str_markdown_for_suffix(case.text(), max_bytes(), suffix_bytes()),
+        )),
+        "clamp_utf8_markdown" => try_fields!(
+            markdown::clamp_utf8_markdown(input, max_bytes()),
+            markdown_fields
+        ),
+        "clamp_utf8_markdown_for_suffix" => try_fields!(
+            markdown::clamp_utf8_markdown_for_suffix(input, max_bytes(), suffix_bytes()),
+            markdown_fields
+        ),
+        "chunk_str_markdown" => try_fields!(
+            markdown::chunk_str_markdown(case.text(), max_bytes()),
+            markdown_chunk_fields
+        ),
+        "chunk_utf8_markdown" => try_fields!(
+            markdown::chunk_utf8_markdown(input, max_bytes()),
+            markdown_chunk_fields
+        ),
+        _ => return None,
+    })
+}
+
 fn is_hygiene_op(op: &str) -> bool {
     op.starts_with("first_") || op.starts_with("contains_") || op.starts_with("is_")
 }
@@ -2359,6 +2459,186 @@ fn writer_cases() -> Vec<Case> {
     cases.extend(cstr_writer_cases());
     cases
 }
+/// Markdown previews written out by hand: `max_bytes`, `suffix_bytes`, and the document as the
+/// body that is kept, the fence added to close it (which is not in the document), and the rest.
+const MARKDOWN_CUTS: &[(usize, usize, [&str; 3])] = &[
+    // An input that fits is not changed, whatever it holds.
+    (15, 0, ["# Title\n\nText.\n", "", ""]),
+    (usize::MAX, 0, ["```\nopen", "", ""]),
+    (8, 9, ["```\nopen", "", ""]),
+    // The budget ends inside the code, with and without room for a suffix.
+    (
+        48,
+        0,
+        [
+            "Run the checks:\n\n```sh\ncargo fmt --check",
+            "\n```",
+            "\ncargo test\n```\n\nThen push.\n",
+        ],
+    ),
+    (
+        48,
+        4,
+        [
+            "Run the checks:\n\n```sh\ncargo fmt --check",
+            "\n```",
+            "\ncargo test\n```\n\nThen push.\n",
+        ],
+    ),
+    // A closing fence repeats the marker, its length, and the list item or quote it is in.
+    (16, 0, ["~~~~\nfirst", "\n~~~~", "\nsecond\n~~~~\n"]),
+    (
+        36,
+        0,
+        [
+            "- Step one:\n\n  ```sh\n  make",
+            "\n  ```",
+            "\n  make test\n  ```\n",
+        ],
+    ),
+    (
+        24,
+        0,
+        ["> ```\n> one\n> two", "\n> ```", "\n> three\n> ```\n"],
+    ),
+    (
+        20,
+        0,
+        ["```\r\none\r\ntwo", "\n```", "\r\nthree\r\n```\r\n"],
+    ),
+    // A heading goes with its text, and an HTML comment stays whole.
+    (
+        24,
+        0,
+        ["Intro text.", "", "\n\n## Details\nMore text here.\n"],
+    ),
+    (14, 0, ["Text.", "", "\n\n<!-- a\nb -->\n\nMore.\n"]),
+    // A long paragraph is cut after a word, and a long word between characters.
+    (15, 0, ["One two three", "", " four five six seven.\n"]),
+    (5, 0, ["\u{e9}\u{e9}", "", "\u{e9}\u{e9}\u{e9}"]),
+    // Nothing useful fits.
+    (6, 0, ["", "", "```\ncode\n```\n"]),
+    (0, 0, ["", "", "abc"]),
+    (9, 10, ["", "", "one two\nthree\n"]),
+];
+
+/// Markdown chunks written out by hand: `max_bytes` and, for each chunk, the text added before
+/// its body, the body, and the fence added to close it. The bodies join to the document.
+const MARKDOWN_CHUNKS: &[(usize, &[[&str; 3]])] = &[
+    (1, &[]),
+    // An input that fits is one unchanged chunk, whatever it holds.
+    (usize::MAX, &[["", "# Title\n\nText.\n", ""]]),
+    (8, &[["", "```\nopen", ""]]),
+    // The limit falls inside the code.
+    (
+        48,
+        &[
+            ["", "Run the checks:\n\n```sh\ncargo fmt --check\n", "```"],
+            ["```sh\n", "cargo test\n```\n\nThen push.\n", ""],
+        ],
+    ),
+    // A line of code longer than the limit.
+    (
+        20,
+        &[
+            ["", "```\nabcdefghijkl", "\n```"],
+            ["```\n", "mnopqrstuvwx", "\n```"],
+            ["```\n", "yz\n```\n", ""],
+        ],
+    ),
+    // A code block in a list item and one in a quote.
+    (
+        32,
+        &[
+            ["", "1. Run:\n\n   ```sh\n   make\n", "   ```"],
+            ["1. ```sh\n", "   make test\n   ```\n", ""],
+        ],
+    ),
+    (
+        24,
+        &[
+            ["", "> ```\n> one\n> two\n", "> ```"],
+            ["> ```\n", "> three\n> ```\n", ""],
+        ],
+    ),
+    // A heading goes with its text.
+    (
+        24,
+        &[
+            ["", "First part.\n\n", ""],
+            ["", "## Next\n\nMore text.\n", ""],
+        ],
+    ),
+    // A paragraph is split between words, and a long word between characters.
+    (
+        12,
+        &[
+            ["", "one two ", ""],
+            ["", "three four ", ""],
+            ["", "five six", ""],
+        ],
+    ),
+    (
+        3,
+        &[["", "\u{e9}", ""], ["", "\u{e9}", ""], ["", "\u{e9}", ""]],
+    ),
+    // The rest of a quoted line is still a quote.
+    (
+        20,
+        &[
+            ["", "> A quoted line that", ""],
+            ["> ", " is too long.\n", ""],
+        ],
+    ),
+];
+
+/// Markdown that chunks of `max_bytes` cannot hold, with the `offset` and `required` limit of the
+/// place that is too large: a character, and a code block that has to be split.
+const MARKDOWN_LIMITS: &[(usize, &str, usize, usize)] =
+    &[(3, "a\u{1f980}", 1, 4), (11, "```\nabcdefgh\n```\n", 0, 12)];
+
+/// Previews and chunks of Markdown: every row of the tables, and the other refusals.
+fn markdown_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (index, (max_bytes, suffix_bytes, [body, _, rest])) in MARKDOWN_CUTS.iter().enumerate() {
+        let document = [*body, *rest].concat();
+        let mut params = vec![("max_bytes", n(*max_bytes))];
+        let ops = if *suffix_bytes == 0 {
+            ["clamp_str_markdown", "clamp_utf8_markdown"]
+        } else {
+            params.push(("suffix_bytes", n(*suffix_bytes)));
+            [
+                "clamp_str_markdown_for_suffix",
+                "clamp_utf8_markdown_for_suffix",
+            ]
+        };
+        cases.push(call(ops[index % 2], document.as_bytes(), params));
+    }
+    for (index, (max_bytes, chunks)) in MARKDOWN_CHUNKS.iter().enumerate() {
+        let document: String = chunks.iter().map(|[_, body, _]| *body).collect();
+        let op = ["chunk_str_markdown", "chunk_utf8_markdown"][index % 2];
+        let params = vec![("max_bytes", n(*max_bytes))];
+        cases.push(call(op, document.as_bytes(), params));
+    }
+    for (max_bytes, document, ..) in MARKDOWN_LIMITS {
+        let params = vec![("max_bytes", n(*max_bytes))];
+        cases.push(call("chunk_str_markdown", document.as_bytes(), params));
+    }
+    // A bad byte past the budget is found, and a zero limit is reported before it.
+    for (op, max_bytes) in [
+        ("clamp_utf8_markdown", 4),
+        ("chunk_utf8_markdown", 4),
+        ("chunk_utf8_markdown", 0),
+    ] {
+        cases.push(call(op, b"one two\xff", vec![("max_bytes", n(max_bytes))]));
+    }
+    cases.push(call(
+        "clamp_utf8_markdown_for_suffix",
+        b"one two\xe2\x82",
+        vec![("max_bytes", n(4)), ("suffix_bytes", n(3))],
+    ));
+    cases
+}
 
 struct XorShift64(u64);
 
@@ -2621,14 +2901,16 @@ fn fuzz_cases() -> Vec<Case> {
 /// What every record must hold, worked out by brute force from the documented rules.
 ///
 /// Nothing in here calls `strfence`: text is cut by trying every prefix, encoded as a whole by
-/// string replacement and validated by [`from_utf8`]. An op without a rule here stops the
-/// generator.
+/// string replacement and validated by [`from_utf8`]. Markdown previews and chunks are written out
+/// by hand in the `MARKDOWN` tables. An op without a rule here stops the generator.
 mod oracle {
     use core::fmt::Write as _;
     use core::mem;
     use core::str::{Utf8Error, from_utf8};
 
-    use super::{Case, Expected, Fields, f, f_bool, f_text};
+    use super::{
+        Case, Expected, Fields, MARKDOWN_CHUNKS, MARKDOWN_CUTS, MARKDOWN_LIMITS, f, f_bool, f_text,
+    };
     use crate::vectors::{Item, Step, Value};
 
     /// Every character with the Unicode property `Bidi_Control`.
@@ -2655,6 +2937,7 @@ mod oracle {
             "Utf8StreamValidator" | "StreamClamper" => stream(case),
             "StreamChunker" => chunker(case),
             "chunk_utf8" => chunks(case),
+            "chunk_str_markdown" | "chunk_utf8_markdown" => markdown_chunks(case),
             _ => match from_utf8(&case.input) {
                 // No write can fail, so every step of a writer script is `ok`.
                 Ok(text) => ok(vec![vec![Item::Ok]; case.steps.len()], fields(case, text)),
@@ -2814,6 +3097,7 @@ mod oracle {
             .or_else(|| written(case, text))
             .or_else(|| measured(case, text))
             .or_else(|| scanned(case, text))
+            .or_else(|| markdown_cut(case, text))
             .unwrap_or_else(|| panic!("no oracle for op {}", case.op))
     }
 
@@ -3064,6 +3348,76 @@ mod oracle {
             rest = &rest[chunk.len()..];
         }
         ok(Vec::new(), vec![("chunks".to_owned(), Value::List(chunks))])
+    }
+
+    /// The Markdown previews: the cut that the table holds for this document and budget.
+    fn markdown_cut(case: &Case, text: &str) -> Option<Fields> {
+        let suffix_bytes = match case.op {
+            "clamp_str_markdown" | "clamp_utf8_markdown" => 0,
+            "clamp_str_markdown_for_suffix" | "clamp_utf8_markdown_for_suffix" => {
+                case.num("suffix_bytes")
+            }
+            _ => return None,
+        };
+        let budget = (case.num("max_bytes"), suffix_bytes);
+        let (.., [body, closing, rest]) =
+            MARKDOWN_CUTS
+                .iter()
+                .find(|(max_bytes, suffix_bytes, [body, _, rest])| {
+                    (*max_bytes, *suffix_bytes) == budget && [*body, *rest].concat() == text
+                })?;
+        let rendered = [*body, *closing].concat();
+        let suffix_bytes = if rest.is_empty() { 0 } else { suffix_bytes };
+        assert!(rendered.len() <= budget.0.saturating_sub(suffix_bytes));
+        let mut fields = vec![
+            f_text(&rendered),
+            ("body".to_owned(), Value::Bytes(body.as_bytes().to_vec())),
+            f("rendered_len", rendered.len()),
+            f_bool("closes_fence", !closing.is_empty()),
+        ];
+        fields.extend(counts(text, body));
+        Some(fields)
+    }
+
+    /// The Markdown chunks: the three refusals in their documented order, then the chunks that
+    /// the table holds for this document and limit.
+    fn markdown_chunks(case: &Case) -> Expected {
+        let max_bytes = case.num("max_bytes");
+        if max_bytes == 0 {
+            return failed("ZERO_LIMIT", String::from("-"));
+        }
+        let text = match from_utf8(&case.input) {
+            Ok(text) => text,
+            Err(error) => return failed("INVALID_UTF8", utf8_detail(error)),
+        };
+        if let Some((.., offset, required)) = MARKDOWN_LIMITS
+            .iter()
+            .find(|(limit, document, ..)| *limit == max_bytes && *document == text)
+        {
+            let detail = format!("{offset},{required},{max_bytes}");
+            return failed("LIMIT_TOO_SMALL", detail);
+        }
+        let (_, chunks) = MARKDOWN_CHUNKS
+            .iter()
+            .find(|(limit, chunks)| {
+                let bodies = chunks.iter().map(|[_, body, _]| *body);
+                *limit == max_bytes && bodies.collect::<String>() == text
+            })
+            .unwrap_or_else(|| panic!("no chunks are written out for {case:?}"));
+        let texts = chunks.iter().map(|parts| parts.concat().into_bytes());
+        let bodies = chunks.iter().map(|[_, body, _]| body.as_bytes().to_vec());
+        let reopens = chunks.iter().map(|[lead, ..]| lead.contains("```"));
+        let closes = chunks.iter().map(|[.., closing]| !closing.is_empty());
+        assert!(texts.clone().all(|text| text.len() <= max_bytes));
+        ok(
+            Vec::new(),
+            vec![
+                ("chunks".to_owned(), Value::List(texts.collect())),
+                ("bodies".to_owned(), Value::List(bodies.collect())),
+                ("reopens".to_owned(), Value::Flags(reopens.collect())),
+                ("closes".to_owned(), Value::Flags(closes.collect())),
+            ],
+        )
     }
 
     /// Closes a stream with the error that every later call repeats.

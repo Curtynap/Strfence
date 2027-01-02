@@ -1,10 +1,11 @@
 # Strfence
 
 **Safe, zero-allocation UTF-8 and UTF-16 text budgets for Rust — truncate to
-a byte, line, or word preview, split into lossless chunks, or format directly
-via `core::fmt::Write` across strings, raw bytes, live streams, JSON, CSV,
-URL, XML/HTML, and C FFI — with standalone C99/C11 (`strfence-ffi`) and Python
-(`strfence-py`) bindings in the repository checkout.**
+a byte, line, or word preview, split into lossless chunks, cut Markdown
+without breaking its code blocks, or format directly via `core::fmt::Write`
+across strings, raw bytes, live streams, JSON, CSV, URL, XML/HTML, and C FFI —
+with standalone C99/C11 (`strfence-ffi`) and Python (`strfence-py`) bindings in
+the repository checkout.**
 
 Logs, database columns, wire frames, LSP/JS/Win32 UTF-16 limits, C buffers,
 and API payloads enforce hard size limits. Naive byte slicing panics on
@@ -62,6 +63,12 @@ demand much more:
   on Unicode whitespace word boundaries (`clamp_str_words`, `clamp_utf8_words`)
   with clean scalar fallback, optional suffix reservation, and full-slice SIMD
   UTF-8 validation.
+- **Markdown that still renders:** `markdown::chunk_str_markdown` splits a
+  document into messages, such as a long LLM answer for a chat app. It breaks
+  between blocks or lines where it can. A code block that has to be split is
+  closed in one message and reopened in the next, inside the same list item or
+  quote, and the added lines count toward the limit. `clamp_str_markdown` makes
+  a single preview the same way.
 - **Budgets where escaping, quoting, UTF-16 units, or NUL bytes break raw
   clamping:** `json` enforces RFC 8259 JSON-escaped byte caps (where `\0`
   expands 6x to `\u0000` and `"` expands 2x) in one `O(max_escaped_bytes)`
@@ -128,6 +135,7 @@ sequence, or a letter with combining marks can span chunks.
 | Reserve `"..."` room only on truncation | `clamp_str_for_suffix`, `clamp_utf8_for_suffix` |
 | Bound Unicode scalar count (`char`s) | `clamp_str_chars`, `clamp_utf8_chars`, and their `*_for_suffix` forms |
 | Line- & word-boundary previews (LF/CRLF, Unicode ws) | `preview::clamp_str_lines`, `preview::clamp_str_max_lines`, `preview::clamp_str_words`, and their `*_for_suffix` forms |
+| Markdown previews and messages with intact code blocks | `markdown::clamp_str_markdown`, `markdown::chunk_str_markdown`, and their `clamp_utf8_*`, `chunk_utf8_*` and `clamp_*_for_suffix` forms |
 | UTF-16 code-unit limits (LSP, JS, JVM, Win32, SQL) | `utf16::utf16_len`, `utf16::clamp_str_utf16`, `utf16::clamp_utf8_utf16_for_suffix` |
 | Bounded `core::fmt::Write` into a stack buffer | `writer::BoundedWriter::new`, `writer::BoundedWriter::with_suffix` |
 | Streaming encoded `core::fmt::Write` (JSON/URL/XML/C-FFI) | `stream_encode::BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter` (`with_suffix`, or `until_nul_with_suffix` / `nul_sanitized_with_suffix`, for a `"..."` marker) |
@@ -237,6 +245,10 @@ doesn't predict a model's token count, cost, or response time.
   on empty input produces no chunks.
 - For complete input, an oversized character fails before the first chunk.
   With `"Go🦀!"` and a three-byte limit, the crab at byte offset 2 needs four.
+- Markdown chunks fail upfront too. `MarkdownChunkError::LimitTooSmall` reports
+  the place and the smallest limit that works there. A chunk has to hold both
+  fence lines of a code block, with the list and quote markers in front of them,
+  and some of its text.
 - With a valid limit, both byte-slice functions validate the entire input,
   including bytes beyond a truncation point. Bound the input separately to
   limit validation work.
@@ -251,6 +263,41 @@ assert_eq!(
     ChunkError::CharacterTooWide { offset: 2, required: 4, limit: 3 },
 );
 ```
+
+## Split Markdown into messages
+
+`chunk_str_markdown` returns pieces that each render correctly on their own.
+Here the limit falls inside a code block:
+
+```rust
+use strfence::markdown::chunk_str_markdown;
+
+let answer = "Run the checks:\n\n```sh\ncargo fmt --check\ncargo test\n```\n\nThen push.\n";
+let messages: Vec<String> = chunk_str_markdown(answer, 48)
+    .unwrap()
+    .map(|chunk| chunk.to_string())
+    .collect();
+assert_eq!(
+    messages,
+    [
+        "Run the checks:\n\n```sh\ncargo fmt --check\n```",
+        "```sh\ncargo test\n```\n\nThen push.\n",
+    ],
+);
+```
+
+Only this example's collector allocates; `MarkdownChunk::write_into` renders a
+message into your own buffer. Joining the `body()` of every chunk gives the
+original text back. The limit counts UTF-8 bytes. Text never has more characters
+or UTF-16 units than bytes, so a byte limit also keeps a message under a limit
+that counts those.
+
+`clamp_str_markdown` keeps one preview instead. To add `"..."`, reserve room with
+`clamp_str_markdown_for_suffix` and start the suffix with a line break: a closing
+fence has to be alone on its line.
+
+The scanner follows the CommonMark rules for blocks. It does not repair
+emphasis, links or inline code when a long paragraph has to be cut.
 
 ## Chunk a live stream
 
@@ -319,7 +366,8 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   `StrfenceStreamClamper`, `StrfenceStreamChunker`), incremental encoded
   writers (`StrfenceJsonWriter`, `StrfenceUrlWriter`, `StrfenceXmlWriter`,
   `StrfenceCStrWriter`, `StrfenceBoundedWriter`), `*_with_suffix` constructors
-  that mark truncated output with `"..."`, `preview`, `utf16`, `json`,
+  that mark truncated output with `"..."`, Markdown previews and the in-place
+  `StrfenceMarkdownChunker`, `preview`, `utf16`, `json`,
   `csv`, `url`, `xml`, `cstr`, and `hygiene` (whole-string scans plus the
   per-scalar `strfence_hygiene_is_bidi_control`,
   `strfence_hygiene_is_unsafe_display_control`, and
@@ -335,7 +383,8 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   boundary (`STRFENCE_STATUS_INTERNAL_ERROR`), and keeps all status/error
   outputs free of payload bytes. Every `(input, input_len)` function
   validates the whole buffer as strict UTF-8 first at `O(input_len)` cost
-  (`strfence_chunk_utf8_init` rejects a zero limit before that); a runtime that already guarantees UTF-8 opts out through the byte-level
+  (`strfence_chunk_utf8_init` and `strfence_markdown_chunker_init` reject a zero
+  limit before that); a runtime that already guarantees UTF-8 opts out through the byte-level
   `*_trusted` variants (`strfence_truncate_utf8_trusted`,
   `strfence_clamp_utf8_for_suffix_trusted`,
   `strfence_floor_char_boundary_trusted`, `strfence_clamp_chars_trusted`,
@@ -374,8 +423,8 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   `strfence.url.UrlWriter`, `strfence.xml.XmlWriter`,
   `strfence.cstr.CStrWriter`, and `strfence.writer.BoundedWriter`), `io` adapters
   (`strfence.io.clamp_reader`, `read_utf8_stream`, and the file-object
-  `ChunkWriter`), and submodules `preview`, `utf16`, `json`, `csv`, `url`,
-  `xml`, `cstr`, and `hygiene` with single-character predicates (see
+  `ChunkWriter`), and submodules `markdown`, `preview`, `utf16`, `json`, `csv`,
+  `url`, `xml`, `cstr`, and `hygiene` with single-character predicates (see
   `bindings/python/README.md`). CI builds real wheels from the checkout for
   every supported interpreter and, on one Linux 3.14 entry, from a
   standalone sdist; it installs the wheels and runs the test suite against
@@ -442,7 +491,7 @@ strfence = { path = "../Strfence" }
 Strfence is an open source project in early development, and contributions are
 welcome. The API can still change between releases. Publishing to crates.io and
 PyPI is still to come (`docs/launch.md`). The core library is compact (under
-10,000 lines across thirteen `no_std` modules), thoroughly tested (including a deterministic
+13,000 lines across fourteen `no_std` modules), thoroughly tested (including a deterministic
 cross-module property and adversarial invariant suite in
 `tests/property_invariants.rs`), and already verified across Linux, macOS,
 Windows, Rust 1.85, latest stable Rust, bare-metal RISC-V, and WebAssembly

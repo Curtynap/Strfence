@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Markdown
+
+- **Previews that still render:** the new `markdown` module cuts Markdown to a
+  byte budget. `clamp_str_markdown`, `clamp_utf8_markdown` and their
+  `*_for_suffix` forms prefer to cut between blocks, then between lines, then
+  between words, and they close a code block that the cut leaves open. The
+  result, a `MarkdownPiece`, borrows its `body()` from the input and renders
+  through `Display` or `write_into`.
+- **Chunks that render on their own:** `chunk_str_markdown` and
+  `chunk_utf8_markdown` split a document into messages of at most `max_bytes`. A
+  code block that has to be split is closed in one chunk and reopened in the
+  next, with its info string and inside the same list item or quote. The bodies
+  of all chunks joined are the input. Every error comes before the first chunk,
+  and `MarkdownChunkError::LimitTooSmall` names the smallest limit that works.
+- **`bindings/c/`:** `strfence_markdown_clamp` and
+  `strfence_markdown_clamp_for_suffix` plan a preview, and
+  `strfence_markdown_write_into` and `strfence_markdown_write_into_for_suffix`
+  write it. `StrfenceMarkdownChunker` lives in memory that the caller provides,
+  borrows the input and writes one chunk per call. A buffer that is too short
+  for the next chunk returns `BUFFER_TOO_SMALL` with the needed length and skips
+  nothing. The new status `STRFENCE_STATUS_LIMIT_TOO_SMALL` is 11.
+- **`bindings/python/`:** `strfence.markdown` has `clamp_markdown`,
+  `clamp_markdown_for_suffix` and `chunk_markdown`. Results have the rendered
+  `text` and the `body` taken from the input. `LimitTooSmallError` has `offset`,
+  `required` and `limit`.
+- **Tests:** the shared vector file has 33 Markdown records over six new
+  operations, 416 over 69 in all, and the expected output of each new one is
+  written by hand or follows from the rules that the oracle checks. The property
+  suite and the allocation tests cover both functions.
+
 ## V0.0.00401 · 2027-01-01
 
 Fifth official GitHub release, and the first with C and Python bindings. The

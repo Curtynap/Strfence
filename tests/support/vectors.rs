@@ -39,17 +39,19 @@ const SCHEMA: &str = "\
 #   final fields), or `err` (the step failed with this record's status and
 #   detail; every later call on a failed or finished stream also reports
 #   `err`). The final fields follow after `;`. Values are decimal,
-#   `true`/`false`, hex for text and char, or hex chunks joined by `|` for
-#   chunks. Every key is the Rust accessor name; `text` is the bytes returned
+#   `true`/`false`, hex for text, body and char, hex items joined by `|` for
+#   chunks and bodies, or `true`/`false` joined by `|` for reopens and closes.
+#   Every other key is the Rust accessor name; `text` is the bytes returned
 #   or written (before any trailing NUL) and `total_bytes` is a handle's count
 #   after its last push (equal to the value of a successful finish). Only the
 #   keys an op produces are listed.
-# - status is exactly one of the eleven strfence_status_name strings:
+# - status is exactly one of the twelve strfence_status_name strings:
 #   OK NULL_POINTER LENGTH_OVERFLOW INVALID_ARGUMENT INVALID_UTF8 ZERO_LIMIT
 #   CHARACTER_TOO_WIDE BUFFER_TOO_SMALL OFFSET_OVERFLOW STREAM_FINISHED
-#   INTERNAL_ERROR. This file is derived from the Rust core through its public
-#   API, so it contains only OK, INVALID_UTF8, ZERO_LIMIT, CHARACTER_TOO_WIDE,
-#   BUFFER_TOO_SMALL and STREAM_FINISHED. OFFSET_OVERFLOW is core-typed
+#   INTERNAL_ERROR LIMIT_TOO_SMALL. This file is derived from the Rust core
+#   through its public API, so it contains only OK, INVALID_UTF8, ZERO_LIMIT,
+#   CHARACTER_TOO_WIDE, BUFFER_TOO_SMALL, STREAM_FINISHED and LIMIT_TOO_SMALL.
+#   OFFSET_OVERFLOW is core-typed
 #   (StreamChunkError::OffsetOverflow) but no public call can produce it.
 #   NULL_POINTER, LENGTH_OVERFLOW, INVALID_ARGUMENT and INTERNAL_ERROR exist
 #   only at the C boundary (bindings/c/tests/ffi_tests.rs and c_smoke.c cover
@@ -58,8 +60,8 @@ const SCHEMA: &str = "\
 #   docs/architecture.md under Language bindings.
 # - detail is `-` for OK, ZERO_LIMIT and STREAM_FINISHED;
 #   `valid_up_to,error_len,is_incomplete` for INVALID_UTF8 (error_len is 0 when
-#   is_incomplete is true); `offset,required,limit` for CHARACTER_TOO_WIDE; and
-#   `provided` for BUFFER_TOO_SMALL (a chunker buffer under 4 bytes; the
+#   is_incomplete is true); `offset,required,limit` for CHARACTER_TOO_WIDE and
+#   LIMIT_TOO_SMALL; and `provided` for BUFFER_TOO_SMALL (a chunker buffer under 4 bytes; the
 #   C-only strfence_stream_clamper_copy form carries no payload and is not in
 #   this file).
 #
@@ -106,6 +108,13 @@ const SCHEMA: &str = "\
 #   clamp_utf8_percent_encoded_for_suffix(max_encoded_bytes,suffix_encoded_bytes) -> encoded_len
 #   clamp_utf8_nul_sanitized(max_bytes) -> sanitized_len,had_nul
 #   clamp_utf8_nul_sanitized_for_suffix(max_bytes,suffix_bytes) -> sanitized_len,had_nul
+# Markdown, where text is the rendered output: the body and what was added to it.
+#   clamp_str_markdown(max_bytes) clamp_str_markdown_for_suffix(max_bytes,suffix_bytes)
+#   clamp_utf8_markdown(max_bytes) clamp_utf8_markdown_for_suffix(max_bytes,suffix_bytes)
+#     -> body,rendered_len,closes_fence, next to the keys of the clamp ops
+#   chunk_str_markdown(max_bytes) chunk_utf8_markdown(max_bytes) -> chunks,bodies,reopens,closes
+#     with one item per chunk: its text, body, reopens_fence and closes_fence. Its
+#     offset is the length of the bodies before it, and its rendered_len that of its text.
 # Scalars and lists:
 #   floor_char_boundary(index) -> boundary   chunk_utf8(max_bytes) -> chunks
 #   utf16_len -> utf16_len   json_escaped_len -> escaped_len
@@ -185,6 +194,8 @@ pub enum Value {
     Bytes(Vec<u8>),
     /// Chunks as hex joined by `|`, `-` when empty.
     List(Vec<Vec<u8>>),
+    /// One `true` or `false` per chunk joined by `|`, `-` when empty.
+    Flags(Vec<bool>),
     /// The per-step results of a script: one bracketed list per step, joined by `>`.
     Steps(Vec<Vec<Item>>),
 }
@@ -202,7 +213,7 @@ pub struct Record {
     pub steps: Vec<Step>,
     /// The expected outputs in file order, the per-step results first.
     pub expected: Vec<(String, Value)>,
-    /// One of the eleven `strfence_status_name` strings.
+    /// One of the twelve `strfence_status_name` strings.
     pub status: String,
     /// The error payload: `-`, `valid_up_to,error_len,is_incomplete`,
     /// `offset,required,limit` or `provided`.
@@ -299,16 +310,25 @@ fn parse_step_result(text: &str) -> Vec<Item> {
         .collect()
 }
 
+/// Splits a list joined by `|`; `-` is empty.
+fn split_items(text: &str) -> impl Iterator<Item = &str> {
+    text.split('|').filter(move |_| text != "-")
+}
+
 /// Parses an expected value by key; `true`/`false` are booleans and every other
 /// value is a decimal size.
 fn parse_value(key: &str, value: &str) -> Value {
     match key {
-        "text" | "char" => Value::Bytes(unhex(value)),
-        "chunks" => Value::List(if value == "-" {
-            Vec::new()
-        } else {
-            value.split('|').map(unhex).collect()
-        }),
+        "text" | "body" | "char" => Value::Bytes(unhex(value)),
+        "chunks" | "bodies" => Value::List(split_items(value).map(unhex).collect()),
+        "reopens" | "closes" => Value::Flags(
+            split_items(value)
+                .map(|flag| {
+                    flag.parse()
+                        .unwrap_or_else(|_| panic!("{key} holds {flag:?}"))
+                })
+                .collect(),
+        ),
         "steps" => Value::Steps(value.split('>').map(parse_step_result).collect()),
         _ if value == "true" => Value::Bool(true),
         _ if value == "false" => Value::Bool(false),
@@ -494,6 +514,12 @@ fn render_value(value: &Value) -> String {
         Value::List(chunks) => chunks
             .iter()
             .map(|chunk| hex(chunk))
+            .collect::<Vec<_>>()
+            .join("|"),
+        Value::Flags(flags) if flags.is_empty() => String::from("-"),
+        Value::Flags(flags) => flags
+            .iter()
+            .map(bool::to_string)
             .collect::<Vec<_>>()
             .join("|"),
         Value::Steps(results) => results

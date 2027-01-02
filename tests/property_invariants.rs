@@ -42,6 +42,10 @@ use strfence::json::{
     clamp_utf8_json_escaped_for_suffix, json_escaped_len, write_json_escaped,
     write_json_escaped_into,
 };
+use strfence::markdown::{
+    MarkdownChunk, MarkdownChunkError, chunk_str_markdown, chunk_utf8_markdown, clamp_str_markdown,
+    clamp_str_markdown_for_suffix, clamp_utf8_markdown, clamp_utf8_markdown_for_suffix,
+};
 use strfence::preview::{
     clamp_str_lines, clamp_str_lines_for_suffix, clamp_str_max_lines,
     clamp_str_max_lines_for_suffix, clamp_str_words, clamp_str_words_for_suffix, clamp_utf8_lines,
@@ -1805,6 +1809,99 @@ fn preview_line_and_word_clamping_invariants() {
     }
 }
 
+fn verify_markdown_clamp_invariants(document: &str, cap: usize, suffix: usize) {
+    let ctx = format!("markdown clamp, cap {cap}, suffix {suffix}, {document:?}");
+    let piece = clamp_str_markdown_for_suffix(document, cap, suffix);
+    let rendered = piece.to_string();
+
+    assert_borrowed_prefix(document, piece.body(), &ctx);
+    assert_eq!(piece.original_len(), document.len(), "{ctx}");
+    assert_eq!(
+        piece.dropped_bytes(),
+        document.len() - piece.body().len(),
+        "{ctx}"
+    );
+    assert_eq!(piece.was_truncated(), piece.dropped_bytes() > 0, "{ctx}");
+    assert_eq!(piece.rendered_len(), rendered.len(), "{ctx}");
+    assert_eq!(
+        piece.closes_fence(),
+        rendered.len() > piece.body().len(),
+        "{ctx}"
+    );
+    assert!(rendered.starts_with(piece.body()), "{ctx}");
+    if document.len() <= cap {
+        assert_eq!(rendered, document, "{ctx}: an input that fits is unchanged");
+    } else {
+        let budget = cap.saturating_sub(suffix);
+        assert!(piece.was_truncated(), "{ctx}");
+        assert!(rendered.len() <= budget, "{ctx}");
+        assert_eq!(piece, clamp_str_markdown(document, budget), "{ctx}");
+    }
+    assert_eq!(
+        clamp_utf8_markdown_for_suffix(document.as_bytes(), cap, suffix),
+        Ok(piece),
+        "{ctx}"
+    );
+}
+
+fn verify_markdown_chunk_invariants(document: &str, limit: usize) {
+    let ctx = format!("markdown chunks, limit {limit}, {document:?}");
+    let chunks = chunk_str_markdown(document, limit);
+    assert_eq!(
+        chunk_utf8_markdown(document.as_bytes(), limit).map(Iterator::collect::<Vec<_>>),
+        chunks.clone().map(Iterator::collect::<Vec<_>>),
+        "{ctx}"
+    );
+    let chunks: Vec<MarkdownChunk<'_>> = match chunks {
+        Ok(chunks) => chunks.collect(),
+        Err(MarkdownChunkError::ZeroLimit) => return assert_eq!(limit, 0, "{ctx}"),
+        Err(MarkdownChunkError::LimitTooSmall {
+            offset,
+            required,
+            limit: reported,
+        }) => {
+            assert_eq!(reported, limit, "{ctx}");
+            assert!(limit < required && limit < document.len(), "{ctx}");
+            assert!(document.is_char_boundary(offset), "{ctx}");
+            return;
+        }
+        Err(MarkdownChunkError::InvalidUtf8(_)) => panic!("{ctx}: the input is valid"),
+    };
+    let mut rest = document;
+    for chunk in &chunks {
+        assert!(!chunk.body().is_empty(), "{ctx}");
+        assert_eq!(chunk.offset(), document.len() - rest.len(), "{ctx}");
+        assert_borrowed_prefix(rest, chunk.body(), &ctx);
+        rest = &rest[chunk.body().len()..];
+
+        let rendered = chunk.to_string();
+        assert!(rendered.len() <= limit, "{ctx}: {rendered:?}");
+        assert!(rendered.contains(chunk.body()), "{ctx}: {rendered:?}");
+        let mut exact = vec![0; chunk.rendered_len()];
+        assert_eq!(chunk.write_into(&mut exact), Some(rendered.len()), "{ctx}");
+        assert_eq!(exact, rendered.as_bytes(), "{ctx}");
+    }
+    assert!(rest.is_empty(), "{ctx}: {rest:?} is missing");
+}
+
+#[test]
+fn markdown_clamping_and_chunking_invariants() {
+    let mut rng = SplitMix64::new(0x57AF_0A11);
+    for sample in build_valid_corpus(0x57AF_0A12, 60, 48) {
+        for document in [
+            sample.clone(),
+            format!("Intro.\n\n```text\n{sample}\n{sample}\n```\n\nEnd.\n"),
+            format!("1. One\n\n   ~~~~\n   {sample}\n   {sample}\n   ~~~~\n\n> # {sample}\n"),
+        ] {
+            for cap in build_caps(document.len(), &mut rng) {
+                verify_markdown_clamp_invariants(&document, cap, 0);
+                verify_markdown_clamp_invariants(&document, cap, 1 + rng.next_usize(9));
+                verify_markdown_chunk_invariants(&document, cap);
+            }
+        }
+    }
+}
+
 fn verify_stream_encode_text_writers(sample: &str, cap: usize, fragmentations: &[Vec<&str>]) {
     let mut ref_json_buf = vec![0xCC_u8; cap];
     let ref_json = write_json_escaped_into(&mut ref_json_buf, sample);
@@ -2137,13 +2234,16 @@ fn assert_preview_utf8_rejects(input: &[u8], cap: usize, suffix: usize, expected
 }
 
 fn assert_chunk_utf8_rejects(input: &[u8], cap: usize, expected: Utf8Error) {
+    let markdown = chunk_utf8_markdown(input, cap).unwrap_err();
     if cap == 0 {
         assert_eq!(chunk_utf8(input, 0).unwrap_err(), ChunkError::ZeroLimit);
+        assert_eq!(markdown, MarkdownChunkError::ZeroLimit);
     } else {
         match chunk_utf8(input, cap).unwrap_err() {
             ChunkError::InvalidUtf8(err) => assert_eq!(err, expected),
             other => panic!("chunk_utf8: expected InvalidUtf8({expected:?}), got {other:?}"),
         }
+        assert_eq!(markdown, MarkdownChunkError::InvalidUtf8(expected));
     }
 }
 
@@ -2221,6 +2321,16 @@ fn check_all_utf8_clamping_entrypoints_reject(input: &[u8], cap: usize, suffix: 
     assert_utf8_error_parity(
         "clamp_utf8_csv_field_for_suffix",
         clamp_utf8_csv_field_for_suffix(input, cap, suffix),
+        expected,
+    );
+    assert_utf8_error_parity(
+        "clamp_utf8_markdown",
+        clamp_utf8_markdown(input, cap),
+        expected,
+    );
+    assert_utf8_error_parity(
+        "clamp_utf8_markdown_for_suffix",
+        clamp_utf8_markdown_for_suffix(input, cap, suffix),
         expected,
     );
     assert_preview_utf8_rejects(input, cap, suffix, expected);
@@ -3115,6 +3225,19 @@ fn verify_debug_redaction_v004_modules(payload: &str, secret: &str) {
     assert_debug_redacts_secret("preview::clamp_str_lines", &prev_lines, secret);
     let prev_words = clamp_str_words(payload, 64);
     assert_debug_redacts_secret("preview::clamp_str_words", &prev_words, secret);
+
+    // markdown::MarkdownPiece, MarkdownChunks & MarkdownChunk, which also hold the text before
+    // and after the marker run of an open fence
+    let code = format!("> ```{secret}\n> {secret}\n").repeat(2) + payload;
+    let piece = clamp_str_markdown(&code, code.len() - 1);
+    assert!(piece.closes_fence());
+    assert_debug_redacts_secret("markdown::MarkdownPiece", &piece, secret);
+    let mut chunks = chunk_str_markdown(&code, 96).unwrap();
+    assert!(chunks.next().unwrap().closes_fence());
+    assert_debug_redacts_secret("markdown::MarkdownChunks", &chunks, secret);
+    let chunk = chunks.next().unwrap();
+    assert!(chunk.reopens_fence());
+    assert_debug_redacts_secret("markdown::MarkdownChunk", &chunk, secret);
 
     // stream_encode writers & results
     let mut enc_buf = [0_u8; 64];

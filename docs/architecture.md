@@ -89,6 +89,21 @@ whole-input validation.
   `clamp_utf8(input, max_bytes.saturating_add(4))` so the lookahead scalar
   after `max_bytes` is directly inspectable while reusing Strfence's SIMD tail
   validator and matching `core::str::from_utf8` errors verbatim.
+- For Markdown, `strfence::markdown` clamps to one preview (`clamp_str_markdown`,
+  `clamp_utf8_markdown`, and their `*_for_suffix` forms) or splits a document into
+  chunks (`chunk_str_markdown`, `chunk_utf8_markdown`). One forward scanner tracks
+  block quotes, lists, paragraphs, indented code, fences and HTML blocks under
+  the CommonMark rules, in fixed storage for up to 32 nested containers. It
+  prefers the last block boundary that fills at least half of the budget, then
+  the last line end, then a word or scalar inside a long paragraph. A
+  `MarkdownPiece` or `MarkdownChunk` borrows its `body()` from the input. Its
+  `Display` and `write_into` output adds what the cut needs: a closing fence, and
+  for a chunk the reopened fence with its info string and the list markers and
+  `>` in front of it. `rendered_len()` includes those bytes and never exceeds the
+  budget. Input that fits is returned unchanged, even with an open fence.
+  Chunking checks the whole input when it is called, so every error comes before
+  the first chunk. `clamp_str_markdown` reads only the bytes near the budget, and
+  chunking takes time proportional to the input.
 - For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
@@ -305,7 +320,7 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   serialises all calls on one handle, including those taking a `const` pointer.
 - **`bindings/python/` (`strfence-py`):** PyO3 (`0.29.3`, locked) `cdylib`/`rlib`
   wrapper exposing the `strfence` Python package (`strfence._strfence` plus
-  submodules `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`,
+  submodules `markdown`, `preview`, `utf16`, `json`, `csv`, `url`, `xml`, `cstr`,
   `hygiene`, `writer`, and `io`, with `.pyi` stubs and `py.typed`). It
   accepts `str` (via PEP 393 ASCII/UTF-8 fast paths) and 1D C-contiguous
   byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`);
@@ -685,8 +700,8 @@ and Windows (`stable`) with pinned Python `3.14`:
   output directories across Linux, macOS, and Windows and asserts byte-for-byte
   equality of the complete output trees.
 - **Packaged `.crate` verification (on MSRV `1.85.0`):** runs
-  `cargo +1.85.0 package --offline`, checks all 43 packaged files (the loop
-  names 39 of them explicitly, including `CHANGELOG.md`,
+  `cargo +1.85.0 package --offline`, checks all 47 packaged files (the loop
+  names 43 of them explicitly, including `CHANGELOG.md`,
   `tests/property_invariants.rs`, `tests/support/strfence-vectors.tsv` and
   `examples/diagnostic_preview.rs`; the rest are the Cargo-generated manifests
   and lockfile), confirms repo-only paths (`dev/`,

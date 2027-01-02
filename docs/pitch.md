@@ -44,6 +44,7 @@ compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
 | Live fragmented streams (`&[u8]` over time) with fixed caller buffer | No | Hard to get split scalars, `flush`, and recovery right | `StreamChunker`, `StreamClamper`, `Utf8StreamValidator`, `ChunkWriter` (`std::io::Write`, `O(buffer)` memory, `u64` offsets, one-time `recover()`) |
 | Suffix reservation only on actual truncation (`"..."`) | No | Classic off-by-suffix bug truncates strings that fit | `clamp_str_for_suffix`, `clamp_str_chars_for_suffix`, `preview`/`utf16`/`json`/`csv`/`url`/`xml`/`cstr` `*_for_suffix`, and `with_suffix` on every writer and `StreamClamper` |
 | Line- & word-boundary previews (LF/CRLF, Unicode ws) | No | Leaves orphan bare `\r` or cuts mid-word/mid-scalar | `clamp_str_lines`, `clamp_str_max_lines`, `clamp_str_words` (`preview`, 0 allocs) |
+| Markdown previews and chunks that keep code blocks intact | No | Leaves a fence open, so everything after the cut renders as code | `clamp_str_markdown`, `chunk_str_markdown` (`markdown`, 0 allocs) |
 | UTF-16 code-unit budgets (LSP, JS, JVM, Win32, SQL) | No | Splits surrogate pairs or converts to `Vec<u16>` | Single-pass `utf16_len`, `clamp_str_utf16`, `clamp_utf8_utf16` (`utf16`, 0 allocs) |
 | Zero-allocation bounded `core::fmt::Write` (`write!` into `&mut [u8]`) | No | Allocates `String` via `format!` or aborts mid-format | `BoundedWriter::new` / `with_suffix` (`writer`, infallible, scalar-safe backoff) |
 | Streaming encoded `core::fmt::Write` (JSON/URL/XML/C-FFI) | No | Requires intermediate `String` then re-escaping | `BoundedJsonWriter`, `BoundedUrlWriter`, `BoundedXmlWriter`, `BoundedCStrWriter` (`stream_encode`, 0 allocs) |
@@ -57,8 +58,8 @@ compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
 
 ## What is already built and proven
 
-Strfence is not a slide deck — the core is compact (under 10,000 lines of safe Rust
-across thirteen `no_std` modules, shipping UTF-8 truncation, line- and
+Strfence is not a slide deck — the core is compact (under 13,000 lines of safe Rust
+across fourteen `no_std` modules, shipping UTF-8 truncation, line- and
 word-boundary previews, lossless chunking, live streaming with optional
 `std::io::Write` chunking, UTF-16 code-unit budgets, bounded and streaming
 encoded `core::fmt::Write`, JSON/CSV/URL/XML escaping and quoting, C FFI, and
