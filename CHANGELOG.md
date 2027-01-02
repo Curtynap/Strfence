@@ -115,7 +115,8 @@
   chunk, or writing input, from inside the buffer that the handle still borrows
   was undefined behavior that returned `OK`. The clamper, the chunker, and all
   five writers now return `INVALID_ARGUMENT` and stay usable. Suffixes that
-  overlap the constructor's buffer are rejected the same way.
+  overlap the constructor's buffer are rejected the same way, before they are
+  read.
 - **`bindings/c/` finished writers stay finished:** any call on a writer after
   `*_finish` returns `STREAM_FINISHED` and leaves `dst` alone. It used to return
   `OK` and could write again.

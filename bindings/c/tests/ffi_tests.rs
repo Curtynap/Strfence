@@ -2875,8 +2875,8 @@ fn cstr_until_nul_plan_and_suffix_write_match_core() {
     assert_eq!(a, b);
 
     // Contracts: the suffix is validated like the input, may not carry `\0`, may not
-    // overlap `dst`, and must be non-null even when empty.
-    let mut fresh = [b'x'; 8];
+    // overlap `dst` (whose bytes are then not read), and must be non-null even when empty.
+    let mut fresh = [0xff; 8];
     assert_eq!(
         write_for_suffix(&mut fresh, b"abc", b"\xff", &mut res, &mut err),
         StrfenceStatus::InvalidUtf8
@@ -3167,8 +3167,9 @@ fn in_place_cstr_writer_with_suffix_appends_only_after_capacity_truncation() {
     );
     assert_eq!(&cdst[..3], b"ab\0");
 
-    // Contracts: strict UTF-8, no `\0`, no overlap with `dst`, non-null even when empty.
-    let mut fresh = [b'x'; 8];
+    // Contracts: strict UTF-8, no `\0`, no overlap with `dst` (whose bytes are then not read),
+    // non-null even when empty.
+    let mut fresh = [0xff; 8];
     assert_eq!(
         init_with_suffix(cptr, &mut fresh, false, b"\xff", &mut err),
         StrfenceStatus::InvalidUtf8
@@ -4033,13 +4034,16 @@ fn writers_reject_input_and_suffix_overlapping_dst() {
             let mut err = StrfenceUtf8Error::default();
             let mut store = aligned_in_place_storage::<12>();
             let writer = store.as_mut_ptr().cast::<$handle>();
-            let mut mem = *b"########cd..####";
+            let mut mem = *b"##\xff\xff\xff\xff\xff\xffcd..####";
             let base = mem.as_mut_ptr();
             let mut init = |dst: *mut u8, dst_len: usize, suffix: *const u8, suffix_len: usize| unsafe {
-                $init(writer, dst, dst_len, suffix, suffix_len, &mut err)
+                let status = $init(writer, dst, dst_len, suffix, suffix_len, &mut err);
+                assert_eq!(err, StrfenceUtf8Error::default(), "{what}");
+                status
             };
-            // A suffix anywhere inside `dst` is refused; one starting right after it is not.
-            for (offset, len) in [(0, 1), (7, 2), (0, 16)] {
+            // A suffix anywhere inside `dst` is refused, whatever bytes it holds; one starting
+            // right after it is not.
+            for (offset, len) in [(0, 1), (2, 1), (7, 2), (0, 16)] {
                 assert_eq!(
                     init(base, 8, unsafe { base.add(offset) }, len),
                     StrfenceStatus::InvalidArgument,
@@ -4155,9 +4159,10 @@ fn clamper_constructors_reject_a_suffix_inside_the_prefix_buffer() {
     let mut err = StrfenceUtf8Error::default();
     let mut store = aligned_in_place_storage::<24>();
     let handle = store.as_mut_ptr().cast::<StrfenceStreamClamper>();
-    let mut mem = *b"########..";
+    // The bytes of a refused suffix do not matter: it is not read.
+    let mut mem = *b"##\xff\xff\xff\xff\xff\xff..";
     let base = mem.as_mut_ptr();
-    for (offset, len) in [(0, 1), (7, 2), (0, 10)] {
+    for (offset, len) in [(0, 1), (2, 1), (7, 2), (0, 10)] {
         assert_eq!(
             unsafe {
                 strfence_stream_clamper_init_with_suffix(
@@ -4172,6 +4177,7 @@ fn clamper_constructors_reject_a_suffix_inside_the_prefix_buffer() {
             StrfenceStatus::InvalidArgument,
             "offset {offset} len {len}"
         );
+        assert_eq!(err, StrfenceUtf8Error::default());
     }
     // A suffix that ends where the buffer starts is disjoint from it.
     assert_eq!(

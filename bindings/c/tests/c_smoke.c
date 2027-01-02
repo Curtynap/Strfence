@@ -929,7 +929,9 @@ int main(void) {
         assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_OK);
         assert(br.written_bytes == 5 && !br.suffix_applied && !br.was_truncated);
         assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_STREAM_FINISHED);
-        /* Neither the suffix nor later input may lie inside `dst`; a suffix right after it may. */
+        /* Neither the suffix nor later input may lie inside `dst`; a suffix right after it may.
+         * A refused suffix is not read, so the contents of `dst` do not affect the status. */
+        bdst[6] = 0xFF;
         assert(strfence_bounded_writer_init(bw, bdst, sizeof(bdst), bdst + 6, 1, &err) == STRFENCE_STATUS_INVALID_ARGUMENT);
         memcpy(bdst, "#####..", sizeof(bdst));
         assert(strfence_bounded_writer_init(bw, bdst, 5, bdst + 5, 2, &err) == STRFENCE_STATUS_OK);

@@ -839,8 +839,8 @@ where
 }
 
 /// `run_write_into` for the entry points that also take a `(suffix, suffix_len)` truncation
-/// marker: the suffix is validated like the input (see [`validate_cstr_suffix`]), checked
-/// against `dst` for overlap before either slice is formed, and handed to `op` as `Some`.
+/// marker: the suffix is checked against `dst` and validated like the input (see
+/// [`validate_cstr_suffix`]), and handed to `op` as `Some`.
 unsafe fn run_write_into_suffixed<'a, R, C, F, M>(
     bufs: RawWriteBuffers,
     suffix: Option<(*const u8, usize)>,
@@ -880,14 +880,11 @@ where
         };
         let suffix = match suffix {
             Some((ptr, len)) => {
-                let text = match unsafe { validate_cstr_suffix::<'a>(ptr, len, out_error) } {
-                    Ok(t) => t,
+                let dst = ptr::slice_from_raw_parts(bufs.dst, bufs.dst_len);
+                match unsafe { validate_cstr_suffix::<'a>(dst, ptr, len, out_error) } {
+                    Ok(t) => Some(t),
                     Err(s) => return s,
-                };
-                if let Err(s) = check_disjoint(bufs.dst, bufs.dst_len, ptr, len) {
-                    return s;
                 }
-                Some(text)
             }
             None => None,
         };
@@ -911,16 +908,22 @@ where
 /// Validates a `(suffix, suffix_len)` truncation marker as strict UTF-8, recording the exact
 /// error like the input.
 ///
+/// `dst` is the buffer the suffix is meant for. An overlap is refused before the suffix is read:
+/// a caller may hand over an uninitialized `dst`, and its bytes must not decide the status.
+///
 /// # Safety
 ///
-/// `suffix` must be non-null and readable for `suffix_len` bytes, unmodified for as long as the
-/// returned `&'a str` is used; `out_error` follows the `raw_slice` and `record_utf8_error`
-/// contracts (may be null).
+/// `suffix` must be non-null and, unless it overlaps `dst`, readable for `suffix_len` bytes and
+/// unmodified for as long as the returned `&'a str` is used; `out_error` follows the `raw_slice`
+/// and `record_utf8_error` contracts (may be null).
 unsafe fn validate_suffix<'a>(
+    dst: *const [u8],
     suffix: *const u8,
     suffix_len: usize,
     out_error: *mut StrfenceUtf8Error,
 ) -> Result<&'a str, StrfenceStatus> {
+    check_range(suffix, suffix_len)?;
+    check_disjoint(dst.cast(), dst.len(), suffix, suffix_len)?;
     let bytes = unsafe { raw_slice::<'a>(suffix, suffix_len)? };
     core::str::from_utf8(bytes).map_err(|err| unsafe { record_utf8_error(out_error, err) })
 }
@@ -932,11 +935,12 @@ unsafe fn validate_suffix<'a>(
 ///
 /// Same contract as [`validate_suffix`].
 unsafe fn validate_cstr_suffix<'a>(
+    dst: *const [u8],
     suffix: *const u8,
     suffix_len: usize,
     out_error: *mut StrfenceUtf8Error,
 ) -> Result<&'a str, StrfenceStatus> {
-    let text = unsafe { validate_suffix::<'a>(suffix, suffix_len, out_error)? };
+    let text = unsafe { validate_suffix::<'a>(dst, suffix, suffix_len, out_error)? };
     if text.as_bytes().contains(&0) {
         return Err(StrfenceStatus::InvalidArgument);
     }
@@ -1952,16 +1956,13 @@ pub unsafe extern "C" fn strfence_stream_clamper_init_with_suffix(
         if let Err(s) = check_storage_and_buffer(storage, prefix_buf, prefix_buf_len) {
             return s;
         }
+        let raw_slice = ptr::slice_from_raw_parts_mut(prefix_buf, prefix_buf_len);
         // SAFETY: The caller keeps `suffix` alive and unmodified until finish.
         let suffix_static: &'static str =
-            match unsafe { validate_suffix(suffix, suffix_len, out_error) } {
+            match unsafe { validate_suffix(raw_slice, suffix, suffix_len, out_error) } {
                 Ok(t) => t,
                 Err(s) => return s,
             };
-        if let Err(s) = check_disjoint(prefix_buf, prefix_buf_len, suffix, suffix_len) {
-            return s;
-        }
-        let raw_slice = ptr::slice_from_raw_parts_mut(prefix_buf, prefix_buf_len);
         // SAFETY: `storage` checked above; `raw_slice` is unique for `prefix_buf_len` bytes,
         // disjoint from `suffix`, and not owned by the library.
         match unsafe { clamper_init_with_buffer(storage, raw_slice, false, suffix_static) } {
@@ -2023,9 +2024,10 @@ pub unsafe extern "C" fn strfence_stream_clamper_init_alloc_with_suffix(
         if let Err(s) = check_in_place_storage(storage) {
             return s;
         }
-        // SAFETY: The caller keeps `suffix` alive and unmodified until finish.
+        // SAFETY: The caller keeps `suffix` alive and unmodified until finish. The prefix buffer
+        // is allocated afterwards, so there is nothing to overlap yet.
         let suffix_static: &'static str =
-            match unsafe { validate_suffix(suffix, suffix_len, out_error) } {
+            match unsafe { validate_suffix(&[], suffix, suffix_len, out_error) } {
                 Ok(t) => t,
                 Err(s) => return s,
             };
@@ -4280,16 +4282,13 @@ macro_rules! encoded_writer {
                 if let Err(s) = check_storage_and_buffer(writer, dst, dst_len) {
                     return s;
                 }
+                let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
                 // SAFETY: The caller keeps `suffix` alive and unmodified until finish.
                 let suffix_static: &'static str =
-                    match unsafe { validate_suffix(suffix, suffix_len, out_error) } {
+                    match unsafe { validate_suffix(raw, suffix, suffix_len, out_error) } {
                         Ok(t) => t,
                         Err(s) => return s,
                     };
-                if let Err(s) = check_disjoint(dst, dst_len, suffix, suffix_len) {
-                    return s;
-                }
-                let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
                 // SAFETY: `dst` is unique for `dst_len` bytes, disjoint from `suffix`, and
                 // outlives the handle.
                 let inner =
@@ -4511,16 +4510,13 @@ pub unsafe extern "C" fn strfence_cstr_writer_init_with_suffix(
         if let Err(s) = check_storage_and_buffer(writer, dst, dst_len) {
             return s;
         }
+        let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
         // SAFETY: The caller keeps `suffix` alive and unmodified until finish.
         let suffix_static: &'static str =
-            match unsafe { validate_cstr_suffix(suffix, suffix_len, out_error) } {
+            match unsafe { validate_cstr_suffix(raw, suffix, suffix_len, out_error) } {
                 Ok(t) => t,
                 Err(s) => return s,
             };
-        if let Err(s) = check_disjoint(dst, dst_len, suffix, suffix_len) {
-            return s;
-        }
-        let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
         let new = if nul_sanitized {
             BoundedCStrWriter::nul_sanitized_with_suffix
         } else {
@@ -4786,16 +4782,13 @@ pub unsafe extern "C" fn strfence_bounded_writer_init(
         if let Err(s) = check_storage_and_buffer(writer, dst, dst_len) {
             return s;
         }
+        let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
         // SAFETY: The caller keeps `suffix` alive and unmodified until finish.
         let suffix_static: &'static str =
-            match unsafe { validate_suffix(suffix, suffix_len, out_error) } {
+            match unsafe { validate_suffix(raw, suffix, suffix_len, out_error) } {
                 Ok(t) => t,
                 Err(s) => return s,
             };
-        if let Err(s) = check_disjoint(dst, dst_len, suffix, suffix_len) {
-            return s;
-        }
-        let raw = ptr::slice_from_raw_parts_mut(dst, dst_len);
         // SAFETY: `dst` is unique for `dst_len` bytes, disjoint from `suffix`, and outlives the
         // handle.
         let inner =
