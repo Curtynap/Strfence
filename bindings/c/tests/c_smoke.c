@@ -157,12 +157,34 @@ int main(void) {
         assert(sres.original_len == 8);
         assert(sres.dropped_bytes == 5);
         assert(sres.was_truncated);
+        assert(sres.retained_prefix_bytes == 3 && !sres.suffix_applied);
 
         const uint8_t *dptr = NULL;
         size_t dlen = 0;
         assert(strfence_stream_clamper_data(clamper, &dptr, &dlen) == STRFENCE_STATUS_OK);
         assert(dlen == 3 && memcmp(dptr, "caf", 3) == 0);
         strfence_stream_clamper_free(clamper);
+
+        /* With a suffix, `retained_len` is the whole text and `retained_prefix_bytes` the stream
+         * bytes in it. */
+        StrfenceStatus cst = STRFENCE_STATUS_INTERNAL_ERROR;
+        StrfenceUtf8Error suffix_err;
+        clamper = strfence_stream_clamper_new_with_suffix(7, (const uint8_t *)"...", 3, &cst, &suffix_err);
+        assert(clamper != NULL && cst == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(clamper, p1, sizeof(p1), &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(clamper, p2, sizeof(p2), &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_finish(clamper, &sres, &serr) == STRFENCE_STATUS_OK);
+        assert(sres.retained_len == 6 && sres.retained_prefix_bytes == 3 && sres.suffix_applied);
+        assert(sres.original_len == 8 && sres.dropped_bytes == 5 && sres.was_truncated);
+        assert(strfence_stream_clamper_data(clamper, &dptr, &dlen) == STRFENCE_STATUS_OK);
+        assert(dlen == 6 && memcmp(dptr, "caf...", 6) == 0);
+        strfence_stream_clamper_free(clamper);
+
+        const uint8_t bad_suffix[] = { '.', 0xFF };
+        assert(strfence_stream_clamper_new_with_suffix(7, bad_suffix, 2, &cst, &suffix_err) == NULL);
+        assert(cst == STRFENCE_STATUS_INVALID_UTF8 && suffix_err.valid_up_to == 1);
+        assert(strfence_stream_clamper_new_with_suffix(7, NULL, 0, &cst, NULL) == NULL);
+        assert(cst == STRFENCE_STATUS_NULL_POINTER);
     }
 
     /* Streaming chunker (callback + pull + recover) */
@@ -212,6 +234,16 @@ int main(void) {
         assert(cres.retained_len == 5);
         assert(strfence_preview_clamp_max_lines(lines, sizeof(lines) - 1, 2, 100, &cres, &err) == STRFENCE_STATUS_OK);
         assert(cres.retained_len == 11);
+        /* All 18 bytes fit, but the third line does not: room for the suffix is still reserved. */
+        assert(strfence_preview_clamp_max_lines_for_suffix(lines, sizeof(lines) - 1, 2, 100, 3, &cres, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(cres.retained_len == 11 && cres.dropped_bytes == 7 && cres.was_truncated);
+        assert(strfence_preview_clamp_max_lines_for_suffix(lines, sizeof(lines) - 1, 2, 13, 3, &cres, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(cres.retained_len == 5);
+        assert(strfence_preview_clamp_max_lines_for_suffix(lines, sizeof(lines) - 1, 3, 18, 3, &cres, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(cres.retained_len == 18 && !cres.was_truncated);
 
         const uint8_t words[] = "hello world!";
         assert(strfence_preview_clamp_words_for_suffix(words, sizeof(words) - 1, 10, 3, &cres, &err) ==
@@ -556,6 +588,42 @@ int main(void) {
         assert(sres.retained_len == 2);
         strfence_stream_clamper_deinit(hc);
 
+        /* Truncation suffix: a whole stream gains none, an overflowing one is backed off for it. */
+        StrfenceUtf8Error suffix_err;
+        uint8_t sbuf[6];
+        assert(strfence_stream_clamper_init_with_suffix(cl, sbuf, sizeof(sbuf), (const uint8_t *)"..", 2, &suffix_err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(cl, (const uint8_t *)"abcdef", 6, &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_finish(cl, &sres, &serr) == STRFENCE_STATUS_OK);
+        assert(sres.retained_len == 6 && sres.retained_prefix_bytes == 6 && !sres.was_truncated && !sres.suffix_applied);
+        strfence_stream_clamper_deinit(cl);
+        assert(strfence_stream_clamper_init_with_suffix(cl, sbuf, sizeof(sbuf), (const uint8_t *)"..", 2, &suffix_err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(cl, (const uint8_t *)"abcdefg", 7, &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_finish(cl, &sres, &serr) == STRFENCE_STATUS_OK);
+        assert(sres.retained_len == 6 && sres.retained_prefix_bytes == 4 && sres.dropped_bytes == 3 && sres.suffix_applied);
+        assert(memcmp(sbuf, "abcd..", 6) == 0);
+        strfence_stream_clamper_deinit(cl);
+        assert(strfence_stream_clamper_init_with_suffix(cl, sbuf, sizeof(sbuf), sbuf + 5, 1, &suffix_err) ==
+               STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_stream_clamper_init_alloc_with_suffix(hc, 3, (const uint8_t *)"..", 2, &suffix_err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(hc, (const uint8_t *)"abcd", 4, &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_finish(hc, &sres, &serr) == STRFENCE_STATUS_OK);
+        assert(sres.retained_len == 3 && sres.retained_prefix_bytes == 1 && sres.suffix_applied);
+        strfence_stream_clamper_deinit(hc);
+
+        /* A chunk inside the borrowed buffer is refused and leaves the handle usable. */
+        uint8_t lent[12];
+        memcpy(lent, "########ijkl", sizeof(lent));
+        assert(strfence_stream_clamper_init(cl, lent, 8) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(cl, (const uint8_t *)"XYZ", 3, &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_push(cl, lent + 2, 10, &serr) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_stream_clamper_push(cl, lent + 8, 4, &serr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_clamper_finish(cl, &sres, &serr) == STRFENCE_STATUS_OK);
+        assert(sres.retained_len == 7 && memcmp(lent, "XYZijkl", 7) == 0);
+        strfence_stream_clamper_deinit(cl);
+
         /* The heap constructor reports which of its two NULL causes occurred. */
         StrfenceStatus cst = STRFENCE_STATUS_INTERNAL_ERROR;
         assert(strfence_stream_clamper_new_with_status(SIZE_MAX, &cst) == NULL);
@@ -582,6 +650,17 @@ int main(void) {
         assert(strfence_stream_chunker_push(ck, (const uint8_t *)"caf\xC3\xA9!", 6, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
         assert(strfence_stream_chunker_finish(ck, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
         assert(acc.count == 2 && acc.len == 6 && memcmp(acc.buf, "caf\xC3\xA9!", 6) == 0);
+        strfence_stream_chunker_deinit(ck);
+
+        memcpy(lent, "########hijk", sizeof(lent));
+        memset(&acc, 0, sizeof(acc));
+        assert(strfence_stream_chunker_init(ck, lent, 8, &scerr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_chunker_push(ck, (const uint8_t *)"XYZdefg", 7, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_chunker_push(ck, lent + 2, 10, on_chunk, &acc, &scerr) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(acc.count == 0);
+        assert(strfence_stream_chunker_push(ck, lent + 8, 4, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
+        assert(strfence_stream_chunker_finish(ck, on_chunk, &acc, &scerr) == STRFENCE_STATUS_OK);
+        assert(acc.len == 11 && memcmp(acc.buf, "XYZdefghijk", 11) == 0);
         strfence_stream_chunker_deinit(ck);
 
         StrfenceStatus st = STRFENCE_STATUS_INTERNAL_ERROR;
@@ -636,6 +715,32 @@ int main(void) {
         assert(strfence_json_writer_finish(jw, &jr) == STRFENCE_STATUS_OK);
         assert(jr.written_bytes == 8 && jr.retained_raw_bytes == 7 && jr.original_len == 8 && jr.dropped_bytes == 1 && jr.was_truncated);
         assert(memcmp(dst, "a\\\"b\xF0\x9F\xA6\x80", 8) == 0);
+        assert(!jr.suffix_applied);
+
+        /* A finished writer whose storage is untouched refuses every call and leaves `dst` alone. */
+        memset(dst, '#', sizeof(dst));
+        assert(strfence_json_writer_write(jw, (const uint8_t *)"x", 1, &err) == STRFENCE_STATUS_STREAM_FINISHED);
+        assert(strfence_json_writer_finish(jw, &jr) == STRFENCE_STATUS_STREAM_FINISHED);
+        assert(strfence_json_writer_written_bytes(jw, &n) == STRFENCE_STATUS_STREAM_FINISHED);
+        assert(memcmp(dst, "########", 8) == 0);
+
+        /* The suffix is copied verbatim once the escaped output overflows `dst`. */
+        assert(strfence_json_writer_init_with_suffix(jw, dst, sizeof(dst), (const uint8_t *)"...", 3, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_write(jw, (const uint8_t *)"a\"bcdefg", 8, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_finish(jw, &jr) == STRFENCE_STATUS_OK);
+        assert(jr.written_bytes == 8 && jr.retained_raw_bytes == 4 && jr.original_len == 8 && jr.dropped_bytes == 4);
+        assert(jr.was_truncated && jr.suffix_applied);
+        assert(memcmp(dst, "a\\\"bc...", 8) == 0);
+        assert(strfence_json_writer_init_with_suffix(jw, dst, sizeof(dst), dst + 7, 1, &err) ==
+               STRFENCE_STATUS_INVALID_ARGUMENT);
+
+        /* Input inside `dst` is refused like the overlap of a one-shot write. */
+        assert(strfence_json_writer_init(jw, dst, sizeof(dst)) == STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_write(jw, dst, 4, &err) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_json_writer_write(jw, (const uint8_t *)"ok", 2, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_json_writer_finish(jw, &jr) == STRFENCE_STATUS_OK);
+        assert(jr.written_bytes == 2 && memcmp(dst, "ok", 2) == 0);
 
         uint8_t udst[6];
         STRFENCE_WRITER_STORAGE(ustore);
@@ -652,6 +757,14 @@ int main(void) {
         assert(strfence_url_writer_finish(uw, &ur) == STRFENCE_STATUS_OK);
         assert(ur.written_bytes == 4 && ur.retained_raw_bytes == 2 && ur.original_len == 4 && ur.was_truncated);
         assert(memcmp(udst, "a%20", 4) == 0);
+        uint8_t usdst[12];
+        assert(strfence_url_writer_init_with_suffix(uw, usdst, sizeof(usdst), (const uint8_t *)"%E2%80%A6", 9, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_url_writer_write(uw, (const uint8_t *)"a b c d e f", 11, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_url_writer_finish(uw, &ur) == STRFENCE_STATUS_OK);
+        /* The `%20` after "a" would end past the 3 bytes left beside the suffix. */
+        assert(ur.written_bytes == 10 && ur.retained_raw_bytes == 1 && ur.dropped_bytes == 10 && ur.suffix_applied);
+        assert(memcmp(usdst, "a%E2%80%A6", 10) == 0);
 
         uint8_t xdst[8];
         STRFENCE_WRITER_STORAGE(xstore);
@@ -667,6 +780,17 @@ int main(void) {
         assert(strfence_xml_writer_finish(xw, &xr) == STRFENCE_STATUS_OK);
         assert(xr.written_bytes == 6 && xr.retained_raw_bytes == 2 && xr.original_len == 6 && xr.dropped_bytes == 4 && xr.was_truncated);
         assert(memcmp(xdst, "a&amp;", 6) == 0);
+        /* A suffix longer than `dst` leaves the output empty and is omitted. */
+        assert(strfence_xml_writer_init_with_suffix(xw, xdst, 2, (const uint8_t *)"...", 3, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_xml_writer_write(xw, (const uint8_t *)"abc", 3, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_xml_writer_finish(xw, &xr) == STRFENCE_STATUS_OK);
+        assert(xr.written_bytes == 0 && xr.retained_raw_bytes == 0 && xr.was_truncated && !xr.suffix_applied);
+        assert(strfence_xml_writer_init_with_suffix(xw, xdst, sizeof(xdst), (const uint8_t *)"..", 2, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_xml_writer_write(xw, (const uint8_t *)"a&bcd", 5, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_xml_writer_finish(xw, &xr) == STRFENCE_STATUS_OK);
+        assert(xr.written_bytes == 8 && xr.retained_raw_bytes == 2 && xr.dropped_bytes == 3 && xr.suffix_applied);
+        assert(memcmp(xdst, "a&amp;..", 8) == 0);
 
         uint8_t cdst[6];
         STRFENCE_WRITER_STORAGE(cstore);
@@ -756,6 +880,17 @@ int main(void) {
         assert(cr.written_bytes == 7 && cr.retained_raw_bytes == 2 && cr.had_nul && cr.suffix_applied);
         assert(memcmp(sdst, "a\xEF\xBF\xBD...\0", 8) == 0);
 
+        /* `had_nul` describes the retained output: backing off for "..." drops the only U+FFFD. */
+        assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), true, (const uint8_t *)"...", 3, &err) ==
+               STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"abc\0", 4, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_had_nul(cw, &b) == STRFENCE_STATUS_OK && b);
+        assert(strfence_cstr_writer_write(cw, (const uint8_t *)"de", 2, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_cstr_writer_had_nul(cw, &b) == STRFENCE_STATUS_OK && !b);
+        assert(strfence_cstr_writer_finish(cw, &cr) == STRFENCE_STATUS_OK);
+        assert(cr.written_bytes == 6 && cr.retained_raw_bytes == 3 && !cr.had_nul && cr.suffix_applied);
+        assert(memcmp(sdst, "abc...\0", 7) == 0);
+
         /* Suffix contracts: strict UTF-8, no `\0`, non-null even when empty. */
         assert(strfence_cstr_writer_init_with_suffix(cw, sdst, sizeof(sdst), false, (const uint8_t *)"\xFF", 1, &err) ==
                STRFENCE_STATUS_INVALID_UTF8);
@@ -793,6 +928,15 @@ int main(void) {
         assert(strfence_bounded_writer_write(bw, (const uint8_t *)"hello", 5, &err) == STRFENCE_STATUS_OK);
         assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_OK);
         assert(br.written_bytes == 5 && !br.suffix_applied && !br.was_truncated);
+        assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_STREAM_FINISHED);
+        /* Neither the suffix nor later input may lie inside `dst`; a suffix right after it may. */
+        assert(strfence_bounded_writer_init(bw, bdst, sizeof(bdst), bdst + 6, 1, &err) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        memcpy(bdst, "#####..", sizeof(bdst));
+        assert(strfence_bounded_writer_init(bw, bdst, 5, bdst + 5, 2, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_write(bw, bdst, 1, &err) == STRFENCE_STATUS_INVALID_ARGUMENT);
+        assert(strfence_bounded_writer_write(bw, (const uint8_t *)"abcdef", 6, &err) == STRFENCE_STATUS_OK);
+        assert(strfence_bounded_writer_finish(bw, &br) == STRFENCE_STATUS_OK);
+        assert(br.written_bytes == 5 && br.suffix_applied && memcmp(bdst, "abc..", 5) == 0);
     }
 
     printf("strfence C smoke test passed\n");
