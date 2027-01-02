@@ -260,9 +260,9 @@ been reused or released, calling is undefined behaviour.
   `strfence_markdown_write_into_for_suffix` also reserve `suffix_bytes` when
   `input` does not fit whole. The caller appends the suffix: when
   `was_truncated` is true and `suffix_bytes <= dst_len`, copy it to
-  `dst + rendered_len`. It must start with a line break when `closes_fence` is
-  true, because text on the same line as the closing fence stops it from closing
-  the block.
+  `dst + rendered_len`. It must start with a line break, because text on the same
+  line as a closing fence, whether added or already in the body, stops it from
+  closing the block.
   `strfence_markdown_chunker_init` splits a whole document into chunks of at most
   `max_bytes` and reports every error before the first chunk.
   `STRFENCE_STATUS_LIMIT_TOO_SMALL` means that the scalar or code block at

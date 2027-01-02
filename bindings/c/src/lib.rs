@@ -3360,7 +3360,8 @@ pub unsafe extern "C" fn strfence_markdown_write_into_for_suffix(
 pub struct StrfenceMarkdownChunker {
     /// The borrowed `input`, compared with every `dst` and never dereferenced.
     input: *const [u8],
-    chunks: MarkdownChunks<'static>,
+    /// `None` after a failed init.
+    chunks: Option<MarkdownChunks<'static>>,
 }
 
 // The core iterator decides this size, so a change there must not outgrow the storage that
@@ -3406,18 +3407,20 @@ pub unsafe extern "C" fn strfence_markdown_chunker_init(
         if let Err(s) = check_in_place_storage(storage) {
             return s;
         }
+        let handle = StrfenceMarkdownChunker {
+            input: ptr::slice_from_raw_parts(input, input_len),
+            chunks: None,
+        };
+        // SAFETY: `storage` is non-null and aligned; caller guarantees writable storage.
+        unsafe { storage.write(handle) };
         let bytes = match unsafe { raw_slice(input, input_len) } {
             Ok(b) => b,
             Err(s) => return s,
         };
         let (status, detail) = match chunk_utf8_markdown(bytes, max_bytes) {
             Ok(chunks) => {
-                let handle = StrfenceMarkdownChunker {
-                    input: ptr::slice_from_raw_parts(input, input_len),
-                    chunks,
-                };
-                // SAFETY: `storage` is non-null and aligned; caller guarantees writable storage.
-                unsafe { storage.write(handle) };
+                // SAFETY: `storage` holds the handle written above.
+                unsafe { (*storage).chunks = Some(chunks) };
                 return StrfenceStatus::Ok;
             }
             Err(MarkdownChunkError::ZeroLimit) => return StrfenceStatus::ZeroLimit,
@@ -3454,7 +3457,8 @@ pub unsafe extern "C" fn strfence_markdown_chunker_init(
 ///
 /// A `dst` shorter than the chunk returns [`StrfenceStatus::BufferTooSmall`] with `out_chunk`
 /// filled, and one that overlaps the borrowed `input` returns
-/// [`StrfenceStatus::InvalidArgument`]. Neither writes to `dst` or advances.
+/// [`StrfenceStatus::InvalidArgument`]. Neither writes to `dst` or advances. A chunker whose init
+/// refused `input` or `max_bytes` also returns [`StrfenceStatus::InvalidArgument`].
 ///
 /// # Safety
 ///
@@ -3484,11 +3488,13 @@ pub unsafe extern "C" fn strfence_markdown_chunker_next(
         }
         // SAFETY: Caller guarantees an initialized chunker; only its storage is borrowed here.
         let chunker = unsafe { &mut *chunker };
+        // The handle advances only once the chunk is written.
+        let Some(mut chunks) = chunker.chunks.clone() else {
+            return StrfenceStatus::InvalidArgument;
+        };
         if let Err(s) = check_not_lent(chunker.input, dst, dst_len) {
             return s;
         }
-        // The handle advances only once the chunk is written.
-        let mut chunks = chunker.chunks.clone();
         let next = chunks.next();
         let detail = match &next {
             Some(chunk) => map_markdown_chunk(chunk),
@@ -3511,7 +3517,7 @@ pub unsafe extern "C" fn strfence_markdown_chunker_next(
             if chunk.write_into(dst).is_none() {
                 return StrfenceStatus::BufferTooSmall;
             }
-            chunker.chunks = chunks;
+            chunker.chunks = Some(chunks);
         }
         StrfenceStatus::Ok
     })

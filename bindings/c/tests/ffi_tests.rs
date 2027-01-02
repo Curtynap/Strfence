@@ -97,8 +97,8 @@ fn header_version_macros_match_the_manifest() {
 fn short_destination_writers_truncate_instead_of_buffer_too_small() {
     let mut err = StrfenceUtf8Error::default();
 
-    // `STRFENCE_STATUS_BUFFER_TOO_SMALL` is a stream-handle error: every `*_write_into`
-    // reports an undersized `dst` as plain truncation.
+    // Only handles and their constructors return `STRFENCE_STATUS_BUFFER_TOO_SMALL`: every
+    // `*_write_into` reports an undersized `dst` as plain truncation.
     let mut dst = [0_u8; 3];
     let mut json = StrfenceEscapedWriteResult::default();
     assert_eq!(
@@ -4249,9 +4249,10 @@ fn a_callback_push_delivers_the_chunks_queued_in_pull_mode_first() {
     unsafe { strfence_stream_chunker_free(chunker) };
 }
 
-/// Markdown with a code block at the top level, in a list item and in a block quote.
+/// Markdown with a code block at the top level, in a list item and in a block quote, and a quoted
+/// line that repeats its `>` when it is split.
 const MARKDOWN: &str = "Run café:\n\n```sh\nmake\nmake test 🦀\n```\n\n- item\n\n  ~~~\n  a\n  b\n  \
-                        ~~~\n\n> ```\n> c\n> d\n> ```\n";
+                        ~~~\n\n> ```\n> c\n> d\n> ```\n\n> one two three four five six\n";
 
 #[test]
 fn markdown_previews_match_the_core_and_leave_room_for_a_suffix() {
@@ -4260,16 +4261,17 @@ fn markdown_previews_match_the_core_and_leave_room_for_a_suffix() {
     let mut err = StrfenceUtf8Error::default();
     let mut plan = StrfenceMarkdownClampResult::default();
     let mut res = StrfenceMarkdownClampResult::default();
-    for budget in [0, 3, 12, 30, 44, len - 1, len] {
+    for budget in [0, 3, 12, 30, 44, len - 1, len, usize::MAX] {
+        let dst_len = budget.min(len);
         // The plain functions reserve nothing.
         for suffix_bytes in [0, 4] {
-            let mut dst = vec![0xAA_u8; budget];
+            let mut dst = vec![0xAA_u8; dst_len];
             let out = dst.as_mut_ptr();
             let statuses = unsafe {
                 if suffix_bytes == 0 {
                     [
                         strfence_markdown_clamp(src, len, budget, &mut plan, &mut err),
-                        strfence_markdown_write_into(out, budget, src, len, &mut res, &mut err),
+                        strfence_markdown_write_into(out, dst_len, src, len, &mut res, &mut err),
                     ]
                 } else {
                     [
@@ -4283,7 +4285,7 @@ fn markdown_previews_match_the_core_and_leave_room_for_a_suffix() {
                         ),
                         strfence_markdown_write_into_for_suffix(
                             out,
-                            budget,
+                            dst_len,
                             src,
                             len,
                             suffix_bytes,
@@ -4368,8 +4370,8 @@ fn markdown_chunker_matches_the_core_and_retries_after_a_short_dst() {
     let mut store = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
     let chunker = store.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
     let mut err = StrfenceChunkError::default();
-    // Two limits below what a scalar and a code block need, two that split, and one that fits.
-    for limit in [3, 12, 18, 41, input.len()] {
+    // Two limits below what a scalar and a code block need, two that split, and two that fit.
+    for limit in [3, 12, 18, 41, input.len(), usize::MAX] {
         let status = unsafe {
             strfence_markdown_chunker_init(chunker, input.as_ptr(), input.len(), limit, &mut err)
         };
@@ -4394,7 +4396,7 @@ fn markdown_chunker_matches_the_core_and_retries_after_a_short_dst() {
         assert_eq!(status, StrfenceStatus::Ok, "limit {limit}");
         assert_eq!(err, StrfenceChunkError::default());
         let mut joined = Vec::new();
-        let mut dst = vec![0xAA_u8; limit];
+        let mut dst = vec![0xAA_u8; limit.min(input.len())];
         for chunk in chunks {
             let rendered = chunk.to_string();
             let detail = StrfenceMarkdownChunk {
@@ -4412,7 +4414,7 @@ fn markdown_chunker_matches_the_core_and_retries_after_a_short_dst() {
             );
             assert!(dst.iter().all(|&byte| byte == 0xAA));
             assert_eq!(
-                next_markdown_chunk(chunker, dst.as_mut_ptr(), limit),
+                next_markdown_chunk(chunker, dst.as_mut_ptr(), dst.len()),
                 (StrfenceStatus::Ok, detail, true)
             );
             let (text, rest) = dst.split_at(rendered.len());
@@ -4426,7 +4428,7 @@ fn markdown_chunker_matches_the_core_and_retries_after_a_short_dst() {
             offset: input.len(),
             ..StrfenceMarkdownChunk::default()
         };
-        for len in [0, limit] {
+        for len in [0, dst.len()] {
             assert_eq!(
                 next_markdown_chunk(chunker, dst.as_mut_ptr(), len),
                 (StrfenceStatus::Ok, end, false)
@@ -4489,6 +4491,35 @@ fn markdown_chunker_refuses_a_dst_overlapping_its_borrowed_input() {
 }
 
 #[test]
+fn markdown_chunker_refuses_every_call_after_a_failed_init() {
+    use StrfenceStatus::{
+        InvalidArgument, InvalidUtf8, LengthOverflow, LimitTooSmall, NullPointer, Ok, ZeroLimit,
+    };
+    let mut store = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
+    let chunker = store.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
+    let init = |input, len, limit| unsafe {
+        strfence_markdown_chunker_init(chunker, input, len, limit, ptr::null_mut())
+    };
+    let mut dst = [0_u8; 8];
+    for (input, len, limit, status) in [
+        (b"two\xff".as_ptr(), 4, 8, InvalidUtf8),
+        (b"two".as_ptr(), 3, 0, ZeroLimit),
+        ("🦀".as_ptr(), 4, 3, LimitTooSmall),
+        (ptr::null(), 0, 8, NullPointer),
+        (b"two".as_ptr(), usize::MAX, 8, LengthOverflow),
+    ] {
+        // Without a refusal, `next` would go on with the earlier document.
+        assert_eq!(init(b"one".as_ptr(), 3, 8), Ok);
+        assert_eq!(init(input, len, limit), status);
+        assert_eq!(
+            next_markdown_chunk(chunker, dst.as_mut_ptr(), 8),
+            (InvalidArgument, StrfenceMarkdownChunk::default(), false),
+            "after {status:?}"
+        );
+    }
+}
+
+#[test]
 fn optional_out_parameters_may_be_null() {
     use StrfenceStatus::{CharacterTooWide, InvalidUtf8, LimitTooSmall, Ok};
     let none = ptr::null_mut();
@@ -4536,7 +4567,7 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
     let input = b"abc".as_ptr();
     let mut dst = [0_u8; 8];
     let dst = dst.as_mut_ptr();
-    let mut slot = aligned_in_place_storage::<24>();
+    let mut slot = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
     let slot = slot.as_mut_ptr();
     let mut markdown = aligned_in_place_storage::<MARKDOWN_CHUNKER_WORDS>();
     let markdown = markdown.as_mut_ptr().cast::<StrfenceMarkdownChunker>();
@@ -4606,13 +4637,14 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
             strfence_stream_chunker_init_alloc(none.cast(), 8, none.cast(), none.cast()),
             strfence_cstr_writer_init(none.cast(), dst, 8, false),
             strfence_markdown_chunker_init(none.cast(), input, 3, 8, none.cast()),
-            strfence_markdown_chunker_init(markdown, none.cast(), 0, 8, none.cast()),
+            strfence_markdown_chunker_init(slot.cast(), none.cast(), 0, 8, none.cast()),
             strfence_markdown_chunker_next(none.cast(), dst, 8, &mut chunk, &mut has),
             strfence_markdown_chunker_next(markdown, none.cast(), 0, &mut chunk, &mut has),
             strfence_markdown_chunker_next(markdown, dst, 8, none.cast(), &mut has),
             strfence_markdown_chunker_next(markdown, dst, 8, &mut chunk, none.cast()),
         ];
         assert_eq!(null, [NullPointer; 13]);
+        assert_eq!((has, chunk), (false, StrfenceMarkdownChunk::default()));
         // No refused `finish` consumed its handle, and no refused `next` skipped the chunk.
         let finished = [
             strfence_utf8_validator_finish(validator, none.cast(), none.cast()),
@@ -4621,6 +4653,9 @@ fn null_and_misaligned_pointers_are_refused_by_every_family() {
         ];
         assert_eq!(finished, [Ok; 3]);
         assert_eq!((has, chunk.body_len), (true, 3));
+        // A NULL `dst` is refused after the last chunk too.
+        let end = strfence_markdown_chunker_next(markdown, none.cast(), 0, &mut chunk, &mut has);
+        assert_eq!(end, NullPointer);
         strfence_utf8_validator_free(validator);
         strfence_stream_clamper_free(clamper);
         strfence_stream_chunker_free(chunker);
@@ -4689,9 +4724,6 @@ fn lengths_above_ptrdiff_max_and_wrapping_ranges_are_length_overflow() {
     // An empty text needs no byte of `dst`, yet its length is checked all the same.
     let clamper = strfence_stream_clamper_new(4);
     finish_clamper(clamper, &[]);
-    // No refused constructor below writes to `slot`, so this chunker stays live.
-    let status = unsafe { strfence_markdown_chunker_init(slot.cast(), input, 2, 8, none.cast()) };
-    assert_eq!(status, StrfenceStatus::Ok);
     // The first range is only too long and the second one only wraps. Neither is dereferenced.
     let high = ptr::without_provenance_mut::<u8>(usize::MAX - 3);
     for (at, len) in [(buf.as_mut_ptr(), isize::MAX as usize + 1), (high, 8)] {
@@ -4712,6 +4744,7 @@ fn lengths_above_ptrdiff_max_and_wrapping_ranges_are_length_overflow() {
                 strfence_json_writer_init_with_suffix(slot.cast(), at, len, input, 2, none.cast()),
                 until_nul_writer_init_with_suffix(slot.cast(), at, len, input, 2, none.cast()),
                 strfence_bounded_writer_init(slot.cast(), at, len, input, 2, none.cast()),
+                // This failed init still leaves a handle for `next` to refuse.
                 strfence_markdown_chunker_init(slot.cast(), at, len, 8, none.cast()),
                 strfence_markdown_chunker_next(slot.cast(), at, len, &mut chunk, &mut has),
             ]

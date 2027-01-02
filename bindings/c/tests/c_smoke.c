@@ -957,7 +957,7 @@ int main(void) {
         uint8_t dst[15];
         assert(strfence_markdown_write_into(dst, 11, code, code_len, &md, &err) == STRFENCE_STATUS_OK);
         assert(md.rendered_len == 11 && memcmp(dst, "```\none\n```", 11) == 0);
-        /* The caller appends the suffix, which starts with a line break after a closing fence. */
+        /* The caller appends the suffix, which must start with a line break. */
         assert(strfence_markdown_write_into_for_suffix(dst, sizeof(dst), code, code_len, 4, &md, &err) == STRFENCE_STATUS_OK);
         assert(md.was_truncated && md.closes_fence && md.rendered_len + 4 == sizeof(dst));
         memcpy(dst + md.rendered_len, "\n...", 4);
