@@ -8,6 +8,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use strfence::ChunkError as CoreChunkError;
+use strfence::markdown::MarkdownChunkError;
 use strfence::stream::{StreamChunkError, StreamUtf8Error};
 
 create_exception!(
@@ -35,7 +36,7 @@ create_exception!(
     strfence,
     ZeroLimitError,
     ChunkError,
-    "Raised when a zero byte chunk limit is passed to `chunk()`."
+    "Raised when a zero byte chunk limit is passed to `chunk()` or `chunk_markdown()`."
 );
 
 create_exception!(
@@ -43,6 +44,13 @@ create_exception!(
     CharacterTooWideError,
     ChunkError,
     "Raised when a Unicode scalar exceeds the chunk byte limit."
+);
+
+create_exception!(
+    strfence,
+    LimitTooSmallError,
+    ChunkError,
+    "Raised when a Unicode scalar or a fenced code block needs a larger limit than the one passed to `chunk_markdown()`; exposes `offset`, `required`, and `limit`."
 );
 
 create_exception!(
@@ -177,6 +185,26 @@ pub fn chunk_error_to_py(py: Python<'_>, err: CoreChunkError) -> PyErr {
     }
 }
 
+/// Converts a `MarkdownChunkError` into the matching structured Python exception.
+pub fn markdown_chunk_error_to_py(py: Python<'_>, err: MarkdownChunkError) -> PyErr {
+    match err {
+        MarkdownChunkError::ZeroLimit => chunk_error_to_py(py, CoreChunkError::ZeroLimit),
+        MarkdownChunkError::InvalidUtf8(utf8_err) => utf8_error_to_py(py, utf8_err),
+        MarkdownChunkError::LimitTooSmall {
+            offset,
+            required,
+            limit,
+        } => {
+            let py_err = LimitTooSmallError::new_err((err.to_string(),));
+            let exc = py_err.value(py);
+            let _ = exc.setattr("offset", offset);
+            let _ = exc.setattr("required", required);
+            let _ = exc.setattr("limit", limit);
+            py_err
+        }
+    }
+}
+
 /// Converts a `StreamChunkError` into the matching structured Python exception.
 pub fn stream_chunk_error_to_py(
     py: Python<'_>,
@@ -268,6 +296,7 @@ pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "CharacterTooWideError",
         py.get_type::<CharacterTooWideError>(),
     )?;
+    m.add("LimitTooSmallError", py.get_type::<LimitTooSmallError>())?;
     m.add("BufferTooSmallError", py.get_type::<BufferTooSmallError>())?;
     m.add("StreamFinishedError", py.get_type::<StreamFinishedError>())?;
     m.add(

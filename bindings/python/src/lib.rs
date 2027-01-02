@@ -18,14 +18,16 @@ use pyo3::types::{PyString, PyTuple};
 use pyo3::wrap_pyfunction;
 use pyo3::wrap_pymodule;
 
+use error::ReadError;
 use input::{extract_suffix, run_clamp, run_inspect, run_write_into};
 use results::{
     CStrWriteResult, ClampResult, CsvClampResult, CsvWriteResult, EscapedClampResult,
-    EscapedWriteResult, NulSanitizedClampResult, NulSanitizedWriteResult, RetainedText,
-    UntilNulPlan, UrlClampResult, UrlWriteResult, Utf16ClampResult,
+    EscapedWriteResult, MarkdownClampResult, NulSanitizedClampResult, NulSanitizedWriteResult,
+    RetainedText, UntilNulPlan, UrlClampResult, UrlWriteResult, Utf16ClampResult, render,
 };
-use stream::{BytesChunkIterator, ChunkCore, ChunkIterator, ChunkOutput};
+use stream::{BytesChunkIterator, ChunkCore, ChunkIterator, ChunkOutput, MarkdownChunkIterator};
 use strfence::hygiene::{BIDI_CONTROLS, LINE_SEPARATOR_CONTROLS};
+use strfence::markdown::MarkdownPiece;
 
 fn build_clamp_result(
     retained: RetainedText,
@@ -125,6 +127,30 @@ fn build_until_nul_plan(
         original_len,
         stopped_at_nul,
     }
+}
+
+/// The lengths of `piece`, and its rendered text if that differs from the body.
+fn markdown_parts(piece: &MarkdownPiece<'_>) -> (usize, usize, Result<Option<String>, ReadError>) {
+    let closed = piece
+        .closes_fence()
+        .then(|| render(piece, piece.rendered_len()));
+    (piece.body().len(), piece.original_len(), closed.transpose())
+}
+
+fn build_markdown_clamp_result(
+    retained: RetainedText,
+    end: usize,
+    original_len: usize,
+    closed: Result<Option<String>, ReadError>,
+) -> Result<MarkdownClampResult, ReadError> {
+    let closed = closed?;
+    Ok(MarkdownClampResult {
+        retained,
+        end,
+        rendered_len: closed.as_ref().map_or(end, String::len),
+        closed: closed.map(RetainedText::from_owned_string),
+        original_len,
+    })
 }
 
 #[pyfunction]
@@ -863,6 +889,78 @@ mod xml {
 }
 
 #[pymodule]
+mod markdown {
+    use super::*;
+
+    /// Clamps Markdown to `max_bytes`, closing a fenced code block that the cut leaves open.
+    /// The closing fence counts towards the budget.
+    #[pyfunction]
+    fn clamp_markdown(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<MarkdownClampResult> {
+        run_clamp(
+            py,
+            data,
+            max_bytes,
+            |s, _is_ascii| markdown_parts(&strfence::markdown::clamp_str_markdown(s, max_bytes)),
+            |bytes| {
+                let piece = strfence::markdown::clamp_utf8_markdown(bytes, max_bytes)?;
+                Ok(markdown_parts(&piece))
+            },
+            build_markdown_clamp_result,
+        )?
+        .map_err(|err| err.into_py(py))
+    }
+
+    /// Clamps Markdown like `clamp_markdown`, reserving `suffix_bytes` only when the input is
+    /// truncated. Start the suffix with a line break: text after a closing fence on its line
+    /// stops it from closing the block.
+    #[pyfunction]
+    fn clamp_markdown_for_suffix(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+        suffix_bytes: usize,
+    ) -> PyResult<MarkdownClampResult> {
+        run_clamp(
+            py,
+            data,
+            max_bytes,
+            |s, _is_ascii| {
+                markdown_parts(&strfence::markdown::clamp_str_markdown_for_suffix(
+                    s,
+                    max_bytes,
+                    suffix_bytes,
+                ))
+            },
+            |bytes| {
+                let piece = strfence::markdown::clamp_utf8_markdown_for_suffix(
+                    bytes,
+                    max_bytes,
+                    suffix_bytes,
+                )?;
+                Ok(markdown_parts(&piece))
+            },
+            build_markdown_clamp_result,
+        )?
+        .map_err(|err| err.into_py(py))
+    }
+
+    /// Splits Markdown into chunks whose text each fits within `max_bytes`, closing and
+    /// reopening the code blocks it splits. Joining the bodies gives back the input.
+    #[pyfunction]
+    fn chunk_markdown(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<MarkdownChunkIterator> {
+        MarkdownChunkIterator::from_input(py, data, max_bytes)
+    }
+}
+
+#[pymodule]
 mod cstr {
     use super::*;
 
@@ -1313,6 +1411,7 @@ fn _strfence(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pymodule!(csv))?;
     m.add_wrapped(wrap_pymodule!(url))?;
     m.add_wrapped(wrap_pymodule!(xml))?;
+    m.add_wrapped(wrap_pymodule!(markdown))?;
     m.add_wrapped(wrap_pymodule!(cstr))?;
     m.add_wrapped(wrap_pymodule!(hygiene))?;
     m.add_wrapped(wrap_pymodule!(writers::writer))?;
@@ -1386,6 +1485,7 @@ assert m.json.clamp_json('a\\x00b', 6).text == 'a'
 assert m.csv.clamp_csv('a,b', 3).needs_quoting is False
 assert m.url.clamp_url('a b', 3).text == 'a'
 assert m.xml.clamp_xml('a&b', 5).text == 'a'
+assert str(m.markdown.clamp_markdown('```\\nab\\ncd\\n```', 11)) == '```\\nab\\n```'
 assert m.cstr.clamp_until_nul('a\\x00b', 5).text == 'a'
 assert m.cstr.clamp_nul_sanitized('a\\x00b', 4).sanitized_len == 4
 assert m.cstr.clamp_nul_sanitized_for_suffix('a\\x00bc', 5, 1).end == 2
@@ -1415,6 +1515,118 @@ except UnicodeEncodeError as exc:
                 Some(&locals),
             )
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn markdown_reports_what_the_core_returns() {
+        use strfence::markdown::{
+            MarkdownChunkError, chunk_str_markdown, clamp_str_markdown,
+            clamp_str_markdown_for_suffix,
+        };
+
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_strfence").unwrap();
+            _strfence(&m).unwrap();
+            let markdown = m.getattr("markdown").unwrap();
+            let operator = py.import("operator").unwrap();
+            let attributes = |names: &str| {
+                let names: Vec<_> = names.split(' ').collect();
+                let names = PyTuple::new(py, names).unwrap();
+                operator
+                    .getattr("attrgetter")
+                    .unwrap()
+                    .call1(names)
+                    .unwrap()
+            };
+            let of_clamp = attributes(
+                "text body end rendered_len original_len dropped_bytes was_truncated closes_fence",
+            );
+            let of_chunk =
+                attributes("text body start end rendered_len reopens_fence closes_fence");
+            let of_error = attributes("offset required limit");
+
+            let check_clamp = |res: PyResult<Bound<'_, PyAny>>, piece: MarkdownPiece<'_>| {
+                let got = of_clamp.call1((res.unwrap(),)).unwrap();
+                let expected = (
+                    piece.to_string(),
+                    piece.body(),
+                    piece.body().len(),
+                    piece.rendered_len(),
+                    piece.original_len(),
+                    piece.dropped_bytes(),
+                    piece.was_truncated(),
+                    piece.closes_fence(),
+                );
+                assert!(got.eq(&expected).unwrap(), "{got} is not {expected:?}");
+            };
+            let check_chunks = |res: PyResult<Bound<'_, PyAny>>, text: &str, max_bytes| {
+                let (chunks, mut pieces) = match (res, chunk_str_markdown(text, max_bytes)) {
+                    (Ok(chunks), Ok(pieces)) => (chunks, pieces),
+                    (Ok(_), Err(expected)) => panic!("no error, but the core says {expected}"),
+                    (Err(err), pieces) => {
+                        let expected = pieces.unwrap_err();
+                        assert_eq!(err.value(py).to_string(), expected.to_string());
+                        if let MarkdownChunkError::LimitTooSmall {
+                            offset,
+                            required,
+                            limit,
+                        } = expected
+                        {
+                            assert!(err.is_instance_of::<error::LimitTooSmallError>(py));
+                            let got = of_error.call1((err.value(py),)).unwrap();
+                            assert!(got.eq((offset, required, limit)).unwrap(), "{got}");
+                        }
+                        return;
+                    }
+                };
+                for res in chunks.try_iter().unwrap() {
+                    let got = of_chunk.call1((res.unwrap(),)).unwrap();
+                    let piece = pieces.next().unwrap();
+                    let expected = (
+                        piece.to_string(),
+                        piece.body(),
+                        piece.offset(),
+                        piece.offset() + piece.body().len(),
+                        piece.rendered_len(),
+                        piece.reopens_fence(),
+                        piece.closes_fence(),
+                    );
+                    assert!(got.eq(&expected).unwrap(), "{got} is not {expected:?}");
+                }
+                assert_eq!(pieces.next(), None);
+            };
+
+            for text in [
+                "",
+                "plain",
+                "```rust\nlet a = 1;\nlet b = 2;\n```\n",
+                "one two\r\n\r\n1. item\n\n   ~~~~ é\n   ab\n   🦀\n   ~~~~\n> x\n> ```\n> y\n> z",
+            ] {
+                for data in [
+                    PyString::new(py, text).into_any(),
+                    PyBytes::new(py, text.as_bytes()).into_any(),
+                    PyByteArray::new(py, text.as_bytes()).into_any(),
+                ] {
+                    for max_bytes in 0..text.len() + 2 {
+                        check_clamp(
+                            markdown.call_method1("clamp_markdown", (&data, max_bytes)),
+                            clamp_str_markdown(text, max_bytes),
+                        );
+                        check_clamp(
+                            markdown
+                                .call_method1("clamp_markdown_for_suffix", (&data, max_bytes, 3)),
+                            clamp_str_markdown_for_suffix(text, max_bytes, 3),
+                        );
+                        check_chunks(
+                            markdown.call_method1("chunk_markdown", (&data, max_bytes)),
+                            text,
+                            max_bytes,
+                        );
+                    }
+                }
+            }
         });
     }
 

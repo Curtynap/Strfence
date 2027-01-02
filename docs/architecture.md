@@ -356,7 +356,9 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   them back as input raises `BufferError`, and a chunker whose scratch was
   overwritten with invalid UTF-8 fails with `BufferError` instead of emitting it;
   `floor_char_boundary` and `truncate_chars*`
-  mirror the core scalar helpers; `strfence.writer` and the per-encoding
+  mirror the core scalar helpers; `strfence.markdown.chunk_markdown` returns
+  an iterator that borrows the `str` or `bytes` it keeps alive, or its own copy
+  of any other exporter; `strfence.writer` and the per-encoding
   submodules expose incremental writers (`JsonWriter`, `UrlWriter`,
   `XmlWriter`, `CStrWriter`, `BoundedWriter`), each with an optional `suffix`,
   whose `finish()` returns the encoded bytes plus

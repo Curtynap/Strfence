@@ -8,18 +8,19 @@ use pyo3::exceptions::{PyBufferError, PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyString};
 use pyo3::{PyTraverseError, PyVisit};
+use strfence::markdown::{MarkdownChunks, chunk_str_markdown, chunk_utf8_markdown};
 use strfence::stream::{StreamChunkError, clamp_prefix_end};
 
 use crate::error::{
-    BufferTooSmallError, StreamFinishedError, chunk_error_to_py, stream_chunk_error_to_py,
-    stream_utf8_error_to_py, utf8_error_to_py,
+    BufferTooSmallError, StreamFinishedError, chunk_error_to_py, markdown_chunk_error_to_py,
+    stream_chunk_error_to_py, stream_utf8_error_to_py, utf8_error_to_py,
 };
 use crate::input::{
-    SendBytes, SharedBytes, copy_str, extract_py_str_view, extract_suffix, keep_validated,
-    with_export, with_read_bytes, with_read_bytes_disjoint,
+    SendBytes, SharedBytes, copy_bytes_like, copy_str, extract_py_str_view, extract_suffix,
+    keep_validated, with_export, with_read_bytes, with_read_bytes_disjoint,
 };
-use crate::results::{ClampResult, RetainedText, new_py_bytes, new_py_str};
-use crate::scratch::ChunkStorage;
+use crate::results::{ClampResult, MarkdownChunk, RetainedText, new_py_bytes, new_py_str};
+use crate::scratch::{ChunkStorage, Stable};
 
 /// Output element type selected per call for chunk iterators and stream chunkers.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,6 +292,104 @@ impl BytesChunkIterator {
 
     fn __repr__(&self) -> String {
         self.core.repr("BytesChunkIterator")
+    }
+}
+
+/// What holds the text that a `MarkdownChunkIterator` borrows.
+#[allow(dead_code)] // Never read, only held.
+enum MarkdownInput {
+    /// A `str` or `bytes`, which is not copied.
+    Object(Py<PyAny>),
+    /// A private copy of any other exporter, or of a subclass instance: as in
+    /// [`ChunkCore::from_copy`], that object could refer back to the iterator.
+    Copy(Stable<[u8]>),
+}
+
+impl MarkdownInput {
+    /// Holds `bytes`, and returns a view that is valid for as long as the result is.
+    fn own(bytes: Vec<u8>) -> (Self, SendBytes) {
+        let copy = Stable::new(bytes.into_boxed_slice());
+        // SAFETY: The caller uses the view only while it holds the copy.
+        let view = SendBytes::from_slice(unsafe { copy.borrow() });
+        (Self::Copy(copy), view)
+    }
+}
+
+/// Lossless iterator producing the consecutive `MarkdownChunk`s of a document.
+#[pyclass(module = "strfence._strfence")]
+pub struct MarkdownChunkIterator {
+    // Declared first: fields drop in order, so the borrow ends before the input is released.
+    chunks: MarkdownChunks<'static>,
+    _input: MarkdownInput,
+    remaining_bytes: usize,
+    limit: usize,
+}
+
+impl MarkdownChunkIterator {
+    pub fn from_input(py: Python<'_>, data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<Self> {
+        let is_str = data.is_instance_of::<PyString>();
+        let (input, view) = if let Ok(py_str) = data.cast::<PyString>() {
+            let (keep, view, _is_ascii) = extract_py_str_view(py, py_str)?;
+            if py_str.is_exact_instance_of::<PyString>() {
+                (MarkdownInput::Object(keep.into_any()), view)
+            } else {
+                // SAFETY: `keep` is still alive and its UTF-8 buffer is immutable.
+                let text = copy_str(unsafe { view.as_str() }).map_err(|err| err.into_py(py))?;
+                MarkdownInput::own(text.into_bytes())
+            }
+        } else if let Ok(py_bytes) = data.cast_exact::<PyBytes>() {
+            let view = SendBytes::from_slice(py_bytes.as_bytes());
+            (MarkdownInput::Object(data.clone().unbind()), view)
+        } else {
+            MarkdownInput::own(copy_bytes_like(py, data)?)
+        };
+        let (chunks, remaining_bytes) = py
+            .detach(move || {
+                // SAFETY: `input` keeps these bytes alive and unchanged, here and in the
+                // iterator, which drops the borrow first.
+                let bytes: &'static [u8] = unsafe { &*core::ptr::from_ref(view.as_bytes()) };
+                let chunks = if is_str {
+                    // SAFETY: These are the UTF-8 bytes of a `str`.
+                    let text = unsafe { core::str::from_utf8_unchecked(bytes) };
+                    chunk_str_markdown(text, max_bytes)
+                } else {
+                    chunk_utf8_markdown(bytes, max_bytes)
+                };
+                chunks.map(|chunks| (chunks, bytes.len()))
+            })
+            .map_err(|err| markdown_chunk_error_to_py(py, err))?;
+        Ok(Self {
+            chunks,
+            _input: input,
+            remaining_bytes,
+            limit: max_bytes,
+        })
+    }
+}
+
+#[pymethods]
+impl MarkdownChunkIterator {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<MarkdownChunk>>> {
+        // Advance a copy, so that a `MemoryError` below cannot lose a chunk.
+        let mut chunks = self.chunks.clone();
+        let Some(chunk) = chunks.next() else {
+            return Ok(None);
+        };
+        let out = Py::new(py, MarkdownChunk::from_core(py, &chunk)?)?;
+        self.remaining_bytes -= chunk.body().len();
+        self.chunks = chunks;
+        Ok(Some(out))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MarkdownChunkIterator(remaining_bytes={}, limit={})",
+            self.remaining_bytes, self.limit
+        )
     }
 }
 
@@ -979,6 +1078,7 @@ pub fn register_stream(m: &Bound<'_, PyModule>) -> PyResult<()> {
     quiet_expected_panics();
     m.add_class::<ChunkIterator>()?;
     m.add_class::<BytesChunkIterator>()?;
+    m.add_class::<MarkdownChunkIterator>()?;
     m.add_class::<Utf8StreamValidator>()?;
     m.add_class::<StreamClamper>()?;
     m.add_class::<StreamChunker>()?;

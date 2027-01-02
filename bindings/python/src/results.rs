@@ -1,12 +1,14 @@
 //! Result objects with metadata-only `__repr__` and zero-copy buffer slicing.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
+use core::ops::Range;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyMemoryView, PySlice, PyString};
+use strfence::markdown::MarkdownChunk as CoreMarkdownChunk;
 
 use crate::error::{ReadError, utf8_error_to_py};
 use crate::input::{copy_str, validate_1d_u8_buffer_for_slice};
@@ -166,12 +168,33 @@ fn slice_buffer<'py>(
     buf: &Bound<'py, PyAny>,
     end: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    validate_1d_u8_buffer_for_slice(py, buf, end)?;
+    slice_range(py, buf, 0..end)
+}
+
+/// Slices `buf` like [`slice_buffer`], from any start. The range must not be reversed.
+fn slice_range<'py>(
+    py: Python<'py>,
+    buf: &Bound<'py, PyAny>,
+    range: Range<usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    validate_1d_u8_buffer_for_slice(py, buf, range.end)?;
     let mv = PyMemoryView::from(buf)?;
-    let end_isize = isize::try_from(end)
-        .map_err(|_| pyo3::exceptions::PyOverflowError::new_err("slice end exceeds isize::MAX"))?;
-    let py_slice = PySlice::new(py, 0, end_isize, 1);
+    let to_isize = |offset| {
+        isize::try_from(offset)
+            .map_err(|_| pyo3::exceptions::PyOverflowError::new_err("slice end exceeds isize::MAX"))
+    };
+    let py_slice = PySlice::new(py, to_isize(range.start)?, to_isize(range.end)?, 1);
     mv.get_item(py_slice)
+}
+
+/// Renders a Markdown piece or chunk into a `String` of `len` bytes, reporting a failed
+/// allocation.
+pub(crate) fn render(piece: &impl fmt::Display, len: usize) -> Result<String, ReadError> {
+    let mut out = String::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| ReadError::OutOfMemory)?;
+    let _ = write!(out, "{piece}");
+    Ok(out)
 }
 
 /// Result of clamping UTF-8 text or bytes to a byte, line, word, or NUL boundary.
@@ -578,6 +601,246 @@ impl Utf16ClampResult {
             } else {
                 "False"
             }
+        )
+    }
+}
+
+/// Result of clamping Markdown to a byte budget that covers the closing fence it may need.
+///
+/// `text` is the preview to show. `body`, `end`, `was_truncated`, `dropped_bytes` and
+/// `slice(buf)` describe the retained input prefix alone.
+#[pyclass(frozen, module = "strfence._strfence")]
+pub struct MarkdownClampResult {
+    pub(crate) retained: RetainedText,
+    /// The body and its closing fence, or `None` when the body is shown as it is.
+    pub(crate) closed: Option<RetainedText>,
+    pub(crate) end: usize,
+    pub(crate) rendered_len: usize,
+    pub(crate) original_len: usize,
+}
+
+impl MarkdownClampResult {
+    fn rendered(&self) -> &RetainedText {
+        self.closed.as_ref().unwrap_or(&self.retained)
+    }
+}
+
+#[pymethods]
+impl MarkdownClampResult {
+    /// Rendered preview as a Python `str`: `.body` and the closing fence it needs, if any.
+    #[getter]
+    fn text(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.rendered().to_py_str(py)
+    }
+
+    /// Retained prefix of the input as a Python `str`.
+    #[getter]
+    fn body(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.retained.to_py_str(py)
+    }
+
+    /// Retained UTF-8 byte boundary offset.
+    #[getter]
+    const fn end(&self) -> usize {
+        self.end
+    }
+
+    /// Length of `.text` in UTF-8 bytes, which is what the byte budget limits.
+    #[getter]
+    const fn rendered_len(&self) -> usize {
+        self.rendered_len
+    }
+
+    /// Original input length in UTF-8 bytes.
+    #[getter]
+    const fn original_len(&self) -> usize {
+        self.original_len
+    }
+
+    /// Whether clamping omitted any input bytes.
+    #[getter]
+    const fn was_truncated(&self) -> bool {
+        self.end < self.original_len
+    }
+
+    /// Number of original input bytes omitted from the retained prefix.
+    #[getter]
+    const fn dropped_bytes(&self) -> usize {
+        self.original_len - self.end
+    }
+
+    /// Whether `.text` adds a closing fence to `.body`.
+    #[getter]
+    const fn closes_fence(&self) -> bool {
+        self.closed.is_some()
+    }
+
+    /// Returns a zero-copy `memoryview` slice `buf[:self.end]` for a 1D byte buffer.
+    fn slice<'py>(&self, py: Python<'py>, buf: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        slice_buffer(py, buf, self.end)
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
+        Ok(self.end == other.end
+            && self.rendered_len == other.rendered_len
+            && self.original_len == other.original_len
+            && self.rendered().as_str(py)? == other.rendered().as_str(py)?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.end,
+            self.rendered_len,
+            self.original_len,
+            self.rendered().as_str(py)?,
+        )))
+    }
+
+    fn __str__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.text(py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MarkdownClampResult(end={}, rendered_len={}, original_len={}, was_truncated={}, closes_fence={})",
+            self.end,
+            self.rendered_len,
+            self.original_len,
+            if self.end < self.original_len {
+                "True"
+            } else {
+                "False"
+            },
+            if self.closed.is_some() {
+                "True"
+            } else {
+                "False"
+            }
+        )
+    }
+}
+
+/// One piece of a Markdown document split by `chunk_markdown`.
+///
+/// `text` is the chunk to show. `body`, `start`, `end` and `slice(buf)` describe the part of the
+/// input it carries, without the fences, list markers and `>` prefixes that `text` can add.
+#[pyclass(frozen, module = "strfence._strfence")]
+pub struct MarkdownChunk {
+    text: Py<PyString>,
+    body: Py<PyString>,
+    start: usize,
+    end: usize,
+    rendered_len: usize,
+    reopens_fence: bool,
+    closes_fence: bool,
+}
+
+impl MarkdownChunk {
+    pub(crate) fn from_core(py: Python<'_>, chunk: &CoreMarkdownChunk<'_>) -> PyResult<Self> {
+        let raw = chunk.body().as_bytes();
+        let rendered_len = chunk.rendered_len();
+        let body = new_py_str(py, raw)?.unbind();
+        let text = if rendered_len == raw.len() {
+            body.clone_ref(py)
+        } else {
+            let rendered = render(chunk, rendered_len).map_err(|err| err.into_py(py))?;
+            new_py_str(py, rendered.as_bytes())?.unbind()
+        };
+        Ok(Self {
+            text,
+            body,
+            start: chunk.offset(),
+            end: chunk.offset() + raw.len(),
+            rendered_len,
+            reopens_fence: chunk.reopens_fence(),
+            closes_fence: chunk.closes_fence(),
+        })
+    }
+}
+
+#[pymethods]
+impl MarkdownChunk {
+    /// Rendered chunk as a Python `str`: `.body` and what it needs to stand on its own.
+    #[getter]
+    fn text(&self, py: Python<'_>) -> Py<PyString> {
+        self.text.clone_ref(py)
+    }
+
+    /// Part of the input in this chunk, as a Python `str`. Joining every body gives the input.
+    #[getter]
+    fn body(&self, py: Python<'_>) -> Py<PyString> {
+        self.body.clone_ref(py)
+    }
+
+    /// UTF-8 byte offset in the input where `.body` starts.
+    #[getter]
+    const fn start(&self) -> usize {
+        self.start
+    }
+
+    /// UTF-8 byte offset in the input where `.body` ends.
+    #[getter]
+    const fn end(&self) -> usize {
+        self.end
+    }
+
+    /// Length of `.text` in UTF-8 bytes, which is what the chunk limit bounds.
+    #[getter]
+    const fn rendered_len(&self) -> usize {
+        self.rendered_len
+    }
+
+    /// Whether `.text` reopens a code block that an earlier chunk closed.
+    #[getter]
+    const fn reopens_fence(&self) -> bool {
+        self.reopens_fence
+    }
+
+    /// Whether `.text` adds a closing fence after `.body`.
+    #[getter]
+    const fn closes_fence(&self) -> bool {
+        self.closes_fence
+    }
+
+    /// Returns a zero-copy `memoryview` slice `buf[self.start:self.end]` for a 1D byte buffer.
+    fn slice<'py>(&self, py: Python<'py>, buf: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        slice_range(py, buf, self.start..self.end)
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
+        Ok(self.start == other.start
+            && self.end == other.end
+            && self.rendered_len == other.rendered_len
+            && self.reopens_fence == other.reopens_fence
+            && self.closes_fence == other.closes_fence
+            && self.body.to_str(py)? == other.body.to_str(py)?
+            && self.text.to_str(py)? == other.text.to_str(py)?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        Ok(hash_fields((
+            self.start,
+            self.end,
+            self.rendered_len,
+            self.reopens_fence,
+            self.closes_fence,
+            self.body.to_str(py)?,
+            self.text.to_str(py)?,
+        )))
+    }
+
+    fn __str__(&self, py: Python<'_>) -> Py<PyString> {
+        self.text(py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MarkdownChunk(start={}, end={}, rendered_len={}, reopens_fence={}, closes_fence={})",
+            self.start,
+            self.end,
+            self.rendered_len,
+            if self.reopens_fence { "True" } else { "False" },
+            if self.closes_fence { "True" } else { "False" }
         )
     }
 }
@@ -1670,6 +1933,8 @@ pub fn register_results(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CsvClampResult>()?;
     m.add_class::<UrlClampResult>()?;
     m.add_class::<Utf16ClampResult>()?;
+    m.add_class::<MarkdownClampResult>()?;
+    m.add_class::<MarkdownChunk>()?;
     m.add_class::<EscapedWriteResult>()?;
     m.add_class::<CsvWriteResult>()?;
     m.add_class::<UrlWriteResult>()?;
