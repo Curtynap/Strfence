@@ -662,6 +662,26 @@ fn repeated_comments_do_not_shrink_every_chunk() {
 }
 
 #[test]
+fn a_long_fence_cannot_multiply_the_output() {
+    let code = "some code here\n".repeat(2000);
+    let document = |fence: usize| format!("{}\n{code}", "`".repeat(fence));
+    // Each chunk adds the fence and a line break twice, and keeps an eighth for the code.
+    let widest = document(125);
+    assert_eq!(
+        chunk_str_markdown(&widest, 287).unwrap_err(),
+        MarkdownChunkError::LimitTooSmall {
+            offset: 0,
+            required: 288,
+            limit: 287
+        }
+    );
+    let rendered = split(&widest, 288).concat().len();
+    assert!(rendered < 10 * widest.len(), "{rendered} bytes");
+    // Ordinary fences add next to nothing.
+    assert!(split(&document(3), 288).concat().len() < widest.len() + widest.len() / 20);
+}
+
+#[test]
 fn errors_come_before_any_chunk() {
     assert_eq!(
         chunk_str_markdown("", 0).unwrap_err(),

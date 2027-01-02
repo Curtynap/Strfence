@@ -1244,8 +1244,11 @@ impl<'a> MarkdownChunks<'a> {
                     Lead::reopen(&scanner, true, 0).map_or(0, |lead| lead.without_info().len());
                 let opener = fence.prefix.len() + fence.len;
                 let added = opener.max(lead) + fence.closing_len();
+                // An eighth of each chunk is left for its text. Without that, a long fence
+                // could make all chunks together a thousand times as large as the input.
+                let text = added.div_ceil(7).max(MAX_SCALAR);
                 // Input that fits whole needs no room to split.
-                too_small(start, (added + MAX_SCALAR).min(bytes.len()))?;
+                too_small(start, (added + text).min(bytes.len()))?;
             }
             start = after_terminator(bytes, end);
         }
@@ -1311,7 +1314,9 @@ impl FusedIterator for MarkdownChunks<'_> {}
 ///   Otherwise no chunk leaves a fence open, not even the last.
 /// - Empty input gives no chunks.
 /// - The info string is dropped from a reopened fence when the added text would take
-///   more than half of `max_bytes`.
+///   more than half of `max_bytes`. Without it, that text takes at most seven eighths:
+///   a longer fence needs a larger limit, so that a hostile one cannot turn a short
+///   input into a huge number of chunks.
 /// - A chunk that starts in the middle of a quoted line repeats its `>` markers.
 /// - A chunk that starts inside a list item repeats its list marker if the text up to
 ///   the end of the item would otherwise read as something else. Indented blocks could
@@ -1340,7 +1345,7 @@ impl FusedIterator for MarkdownChunks<'_> {}
 /// # Errors
 ///
 /// Reported before any chunk, when `max_bytes` is zero, or smaller than some scalar
-/// or than a code block needs to be closed and reopened around one scalar. That
+/// or than a code block needs to be closed and reopened around some of its text. That
 /// second check applies to every code block of an input that does not fit whole.
 ///
 /// # Examples

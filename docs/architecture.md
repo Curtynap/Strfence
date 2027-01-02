@@ -103,8 +103,9 @@ whole-input validation.
   reads with and without the item, and repeats the marker only if they differ.
   `rendered_len()` includes those bytes and never exceeds the budget. Input that fits is returned unchanged, even with an open fence.
   Chunking checks the whole input when it is called, so every error comes before
-  the first chunk. `clamp_str_markdown` reads only the bytes near the budget, and
-  chunking takes time proportional to the input.
+  the first chunk. An eighth of each chunk is left for the document's own text, so a
+  hostile fence cannot multiply the output. `clamp_str_markdown` reads only the
+  bytes near the budget, and chunking takes time proportional to the input.
 - For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
