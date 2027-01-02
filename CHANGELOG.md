@@ -29,8 +29,8 @@
   `clamp_markdown_for_suffix` and `chunk_markdown`. Results have the rendered
   `text` and the `body` taken from the input. `LimitTooSmallError` has `offset`,
   `required` and `limit`.
-- **Tests:** the shared vector file has 33 Markdown records over six new
-  operations, 416 over 69 in all, and the expected output of each new one is
+- **Tests:** the shared vector file has 35 Markdown records over six new
+  operations, 418 over 69 in all, and the expected output of each new one is
   written by hand or follows from the rules that the oracle checks. The property
   suite and the allocation tests cover both functions.
 
