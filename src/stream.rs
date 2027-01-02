@@ -12,7 +12,10 @@
 //!   stream. Once an error occurs, the validator stays fail-closed on subsequent
 //!   calls.
 //! - [`StreamClamper`] wraps [`Utf8StreamValidator`] and writes the retained
-//!   prefix into a caller-supplied `&mut [u8]` buffer (zero heap allocation).
+//!   prefix into a caller-supplied `&mut [u8]` buffer (zero heap allocation),
+//!   optionally marking a truncated stream with a suffix such as `"..."`.
+//! - [`clamp_prefix_end`] is the scalar back-off behind it, for code that fills
+//!   its own prefix buffer.
 //! - When the optional `std` Cargo feature is enabled, `clamp_reader` and
 //!   `read_utf8_stream` provide `std::io::Read` adapters with fallible lazy
 //!   reservation, `Interrupted` retries, and an optional input byte ceiling,
@@ -20,6 +23,8 @@
 //!   around [`StreamChunker`].
 
 use core::fmt;
+
+use crate::floor_char_boundary_utf8;
 
 /// Error returned when incremental UTF-8 validation rejects malformed bytes.
 ///
@@ -633,26 +638,49 @@ impl<'buf> StreamChunker<'buf> {
 }
 
 /// The finalized result of streaming UTF-8 clamping into a caller-owned buffer.
+///
+/// When a truncation suffix was appended ([`StreamClamper::with_suffix`]),
+/// [`Self::text`] includes it while [`Self::retained_prefix_bytes`],
+/// [`Self::dropped_bytes`], and [`Self::was_truncated`] describe the stream alone.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamClampResult<'a> {
     text: &'a str,
+    retained_prefix_bytes: usize,
     original_len: u64,
+    suffix_applied: bool,
 }
 
 impl fmt::Debug for StreamClampResult<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamClampResult")
-            .field("retained_bytes", &self.text.len())
+            .field("retained_bytes", &self.retained_prefix_bytes)
             .field("original_len", &self.original_len)
+            .field("suffix_applied", &self.suffix_applied)
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> StreamClampResult<'a> {
-    /// Returns the retained UTF-8 prefix stored in the caller's prefix buffer.
+    /// Returns the retained UTF-8 prefix stored in the caller's prefix buffer,
+    /// followed by any appended truncation suffix.
     #[must_use]
     pub const fn text(&self) -> &'a str {
         self.text
+    }
+
+    /// Returns the number of stream bytes retained in [`Self::text`] before any
+    /// appended truncation suffix. Equals `self.text().len()` unless
+    /// [`Self::suffix_applied`] is `true`.
+    #[must_use]
+    pub const fn retained_prefix_bytes(&self) -> usize {
+        self.retained_prefix_bytes
+    }
+
+    /// Returns the same count as [`Self::retained_prefix_bytes`], under the name
+    /// every write and streaming result shares.
+    #[must_use]
+    pub const fn raw_prefix_len(&self) -> usize {
+        self.retained_prefix_bytes
     }
 
     /// Returns the total byte length of the validated stream.
@@ -664,13 +692,22 @@ impl<'a> StreamClampResult<'a> {
     /// Returns whether clamping removed any bytes from the stream.
     #[must_use]
     pub const fn was_truncated(&self) -> bool {
-        (self.text.len() as u64) < self.original_len
+        (self.retained_prefix_bytes as u64) < self.original_len
     }
 
-    /// Returns the number of original stream bytes omitted from the retained prefix.
+    /// Returns the number of original stream bytes omitted from the retained
+    /// prefix; an appended truncation suffix is not counted.
     #[must_use]
     pub const fn dropped_bytes(&self) -> u64 {
-        self.original_len - (self.text.len() as u64)
+        self.original_len - (self.retained_prefix_bytes as u64)
+    }
+
+    /// Returns whether a non-empty truncation suffix was appended to
+    /// [`Self::text`]. That happens only when the stream was truncated and the
+    /// suffix fits within the prefix buffer.
+    #[must_use]
+    pub const fn suffix_applied(&self) -> bool {
+        self.suffix_applied
     }
 }
 
@@ -695,9 +732,42 @@ impl fmt::Display for StreamClampResult<'_> {
     }
 }
 
+/// Returns where the retained prefix of a captured stream ends: the largest
+/// Unicode scalar boundary within the first `filled` bytes of `buf`.
+///
+/// `buf[..filled]` holds the leading bytes of a stream that is valid UTF-8 as a
+/// whole, captured up to a byte cap that may have split a scalar, and
+/// `first_dropped_byte` is the stream byte right after them (`None` when nothing was
+/// dropped). That byte alone tells whether the last scalar is complete: a
+/// continuation byte means it was split, so it is left out.
+///
+/// This is how [`StreamClamper`] and `clamp_reader` finish, exposed for code that
+/// captures its own prefix while validating with [`Utf8StreamValidator`]. It runs in
+/// O(1) time (reading at most the last 3 captured bytes), treats `filled > buf.len()`
+/// as `buf.len()`, and never panics. Validity is the caller's responsibility and is not
+/// checked: for a malformed stream the result is still `<= filled.min(buf.len())`, but it
+/// need not be a boundary and the back-up is not limited to 3 bytes.
+///
+/// # Examples
+///
+/// ```
+/// use strfence::stream::clamp_prefix_end;
+///
+/// // A 4-byte capture of "café" holds only the first byte of "é"; 0xA9 was dropped.
+/// assert_eq!(clamp_prefix_end(b"caf\xC3", 4, Some(0xA9)), 3);
+/// // A dropped ASCII or lead byte starts a new scalar, so the capture ends cleanly.
+/// assert_eq!(clamp_prefix_end("café".as_bytes(), 5, Some(b'!')), 5);
+/// // Nothing was dropped.
+/// assert_eq!(clamp_prefix_end("café".as_bytes(), 5, None), 5);
+/// ```
+#[must_use]
 #[inline]
-fn clamp_prefix_end(buf: &[u8], filled: usize, first_dropped_byte: Option<u8>) -> usize {
-    let mut end = filled;
+pub const fn clamp_prefix_end(buf: &[u8], filled: usize, first_dropped_byte: Option<u8>) -> usize {
+    let mut end = if filled < buf.len() {
+        filled
+    } else {
+        buf.len()
+    };
     if let Some(dropped) = first_dropped_byte {
         if (dropped & 0xC0) == 0x80 {
             // Byte at `filled` is a continuation byte, so the final scalar in `buf` was split.
@@ -716,6 +786,11 @@ fn clamp_prefix_end(buf: &[u8], filled: usize, first_dropped_byte: Option<u8>) -
 /// strictly validating the entire stream chunk by chunk. Memory usage is strictly
 /// `O(prefix_buf.len())` regardless of total stream size.
 ///
+/// When created with [`Self::with_suffix`], a stream that fits the buffer is
+/// retained whole and the suffix is omitted. A longer stream is clamped like
+/// [`crate::clamp_str_for_suffix`] clamps the whole text, and [`Self::finish`]
+/// appends the suffix after the retained prefix when it fits.
+///
 /// # Examples
 ///
 /// ```
@@ -730,37 +805,71 @@ fn clamp_prefix_end(buf: &[u8], filled: usize, first_dropped_byte: Option<u8>) -
 /// assert_eq!(result.original_len(), 11);
 /// assert_eq!(result.dropped_bytes(), 8);
 /// assert!(result.was_truncated());
+///
+/// let mut storage = [0_u8; 7];
+/// let mut clamper = StreamClamper::with_suffix(&mut storage, "...");
+/// clamper.push("café".as_bytes()).unwrap();
+/// clamper.push(b" world").unwrap();
+/// let result = clamper.finish().unwrap();
+/// assert_eq!(result.text(), "caf...");
+/// assert_eq!(result.retained_prefix_bytes(), 3);
+/// assert_eq!(result.dropped_bytes(), 8);
+/// assert!(result.suffix_applied());
 /// ```
-pub struct StreamClamper<'buf> {
+pub struct StreamClamper<'buf, 'suf> {
     validator: Utf8StreamValidator,
     buf: &'buf mut [u8],
+    suffix: &'suf str,
     filled: usize,
     first_dropped_byte: Option<u8>,
 }
 
-impl fmt::Debug for StreamClamper<'_> {
+impl fmt::Debug for StreamClamper<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamClamper")
             .field("validator", &self.validator)
             .field("max_bytes", &self.max_bytes())
             .field("filled", &self.filled)
+            .field("suffix_len", &self.suffix.len())
             .finish_non_exhaustive()
     }
 }
 
-impl<'buf> StreamClamper<'buf> {
+impl<'buf> StreamClamper<'buf, 'static> {
     /// Creates a new streaming clamper capturing up to `prefix_buf.len()` prefix bytes.
     #[must_use]
     pub fn new(prefix_buf: &'buf mut [u8]) -> Self {
+        Self::with_suffix(prefix_buf, "")
+    }
+}
+
+impl<'buf, 'suf> StreamClamper<'buf, 'suf> {
+    /// Creates a new streaming clamper capturing up to `prefix_buf.len()` bytes,
+    /// with an optional truncation `suffix`.
+    ///
+    /// - If the whole stream fits within `prefix_buf.len()` bytes, it is retained
+    ///   verbatim and `suffix` is omitted (`suffix_applied() == false`).
+    /// - Otherwise [`Self::finish`] retains the longest Unicode scalar-boundary
+    ///   prefix fitting within `prefix_buf.len().saturating_sub(suffix.len())` bytes
+    ///   and appends `suffix` when it is non-empty and
+    ///   `suffix.len() <= prefix_buf.len()` (`suffix_applied() == true`).
+    /// - If the stream is truncated and `suffix.len() > prefix_buf.len()`, the
+    ///   retained prefix is empty and `suffix` is omitted. No panic occurs.
+    /// - Passing an empty suffix (`""`) behaves identically to [`Self::new`].
+    #[must_use]
+    pub fn with_suffix(prefix_buf: &'buf mut [u8], suffix: &'suf str) -> Self {
         Self {
             validator: Utf8StreamValidator::new(),
             buf: prefix_buf,
+            suffix,
             filled: 0,
             first_dropped_byte: None,
         }
     }
 
-    /// Returns the maximum number of prefix bytes retained by this clamper.
+    /// Returns the maximum number of bytes this clamper stores, the length of the
+    /// prefix buffer. A truncation suffix is carved out of it only once the stream
+    /// exceeds it.
     #[must_use]
     pub const fn max_bytes(&self) -> usize {
         self.buf.len()
@@ -798,7 +907,8 @@ impl<'buf> StreamClamper<'buf> {
         Ok(())
     }
 
-    /// Finalizes validation and returns the clamped UTF-8 prefix borrowed from the caller's buffer.
+    /// Finalizes validation and returns the clamped UTF-8 prefix borrowed from the
+    /// caller's buffer, followed by the truncation suffix when it applies.
     ///
     /// # Errors
     ///
@@ -806,14 +916,32 @@ impl<'buf> StreamClamper<'buf> {
     /// mid-scalar.
     pub fn finish(self) -> Result<StreamClampResult<'buf>, StreamUtf8Error> {
         let total_bytes = self.validator.finish()?;
-        let end = clamp_prefix_end(self.buf, self.filled, self.first_dropped_byte);
-        let text = match core::str::from_utf8(&self.buf[..end]) {
+        let mut end = clamp_prefix_end(self.buf, self.filled, self.first_dropped_byte);
+        let truncated = (end as u64) < total_bytes;
+        if truncated {
+            // Back off even for a suffix that cannot be appended, as `clamp_str_for_suffix`
+            // and `BoundedWriter` do.
+            let prefix_cap = self.buf.len().saturating_sub(self.suffix.len());
+            end = floor_char_boundary_utf8(&self.buf[..end], prefix_cap);
+        }
+        let suffix_applied =
+            truncated && !self.suffix.is_empty() && self.suffix.len() <= self.buf.len();
+        let written = if suffix_applied {
+            let suffix_end = end + self.suffix.len();
+            self.buf[end..suffix_end].copy_from_slice(self.suffix.as_bytes());
+            suffix_end
+        } else {
+            end
+        };
+        let text = match core::str::from_utf8(&self.buf[..written]) {
             Ok(text) => text,
             Err(err) => return Err(to_stream_error(0, err)),
         };
         Ok(StreamClampResult {
             text,
+            retained_prefix_bytes: end,
             original_len: total_bytes,
+            suffix_applied,
         })
     }
 }
@@ -1076,6 +1204,13 @@ mod std_io {
         #[must_use]
         pub fn into_string(self) -> String {
             self.text
+        }
+
+        /// Returns the number of stream bytes retained in [`Self::text`], under the
+        /// name every write and streaming result shares.
+        #[must_use]
+        pub fn raw_prefix_len(&self) -> usize {
+            self.text.len()
         }
 
         /// Returns the total byte length of the validated stream.

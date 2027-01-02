@@ -1,5 +1,6 @@
 """Offline tests for `dev/benchmark_strfence.py`."""
 
+import errno
 import io
 import json
 import os
@@ -178,6 +179,53 @@ class BenchmarkStatsAndParsersTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     bench.validate_clamp_results(bad)
+
+    def test_closing_stdin_after_the_child_exited_is_not_an_error(self):
+        # Under load the child can exit before the harness flushes its last buffered bytes,
+        # so close() itself raises EPIPE after write() already returned. Reproduce that exact
+        # state: the child is gone and bytes are still sitting in the parent's buffer.
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "gone.py"
+            script.write_text("import sys\nsys.stdout.write('x')\n", encoding="utf-8")
+
+            def exited_child():
+                proc = subprocess.Popen(
+                    [sys.executable, str(script)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                self.assertEqual(proc.wait(timeout=60), 0)
+                proc.stdout.close()
+                proc.stderr.close()
+                return proc
+
+            naive = exited_child()
+            with self.assertRaises(OSError) as ctx:
+                naive.stdin.write(b"pending")  # Windows fails here (EINVAL)
+                naive.stdin.close()            # POSIX flushes here (EPIPE)
+            self.assertIn(ctx.exception.errno, (errno.EPIPE, errno.EINVAL))
+            quiet = exited_child()
+            try:
+                quiet.stdin.write(b"pending")
+            except OSError as err:
+                if not bench._is_broken_pipe(err):
+                    raise
+            bench._close_stdin_quietly(quiet)
+            self.assertTrue(quiet.stdin.closed)
+            bench._close_stdin_quietly(quiet)  # idempotent
+
+    def test_single_invocation_tolerates_children_that_never_drain_stdin(self):
+        # The parity cases run binaries that exit without reading stdin (`--help`, invalid
+        # arguments). Close the read end up front so a mid-payload write hits a closed pipe
+        # deterministically instead of by timing.
+        closes_stdin = [
+            sys.executable,
+            "-c",
+            "import os, sys, time; os.close(0); sys.stdout.write('x'); sys.stdout.flush(); time.sleep(0.2)",
+        ]
+        for payload in (b"pending input", b"a" * 65536):
+            with self.subTest(payload_len=len(payload)):
+                code, out, err, *_ = bench._run_single_invocation(closes_stdin, payload)
+                self.assertEqual((code, out, err), (0, b"x", b""))
 
     def test_workloads_are_deterministic_valid_utf8_and_straddle_4k_boundary(self):
         first = bench.build_cli_workloads(4)

@@ -1,21 +1,28 @@
-"""Python bindings for strfence: strict UTF-8/UTF-16 clamping, previews, chunking, streaming, and wire budgets."""
+"""Python bindings for strfence: strict UTF-8/UTF-16 clamping, previews, chunking, streaming, wire budgets, and display hygiene."""
 
 import sys
 
 from . import _strfence
 from ._strfence import (
+    BoundedCStrResult,
+    BoundedWriteResult,
     BufferTooSmallError,
+    BytesChunkIterator,
     CStrWriteResult,
     CharacterTooWideError,
     ChunkError,
     ChunkIterator,
+    ChunkWriter,
     ClampResult,
     CsvClampResult,
     CsvWriteResult,
+    EncodedWriteResult,
     EscapedClampResult,
     EscapedWriteResult,
+    InputLimitExceededError,
     NulSanitizedClampResult,
     NulSanitizedWriteResult,
+    OwnedStreamClamp,
     StreamChunker,
     StreamClamper,
     StreamFinishedError,
@@ -25,21 +32,27 @@ from ._strfence import (
     UrlWriteResult,
     Utf8StreamValidator,
     Utf16ClampResult,
+    UntilNulPlan,
     ZeroLimitError,
     chunk,
     csv,
     cstr,
+    floor_char_boundary,
     hygiene,
+    io,
     json,
     preview,
     truncate,
+    truncate_chars,
+    truncate_chars_for_suffix,
     truncate_for_suffix,
     url,
     utf16,
+    writer,
     xml,
 )
 
-__version__ = "0.0.4"
+__version__ = "0.0.401"
 
 _SUBMODULES = {
     "preview": preview,
@@ -50,25 +63,40 @@ _SUBMODULES = {
     "xml": xml,
     "cstr": cstr,
     "hygiene": hygiene,
+    "writer": writer,
+    "io": io,
 }
 
+# The extension names these modules `json`, `io`, ... on their own, and their functions after them,
+# so `pickle` and `inspect` would look those functions up in the standard library.
 for _name, _mod in _SUBMODULES.items():
-    sys.modules[f"{__name__}.{_name}"] = _mod
+    _mod.__name__ = f"{__name__}.{_name}"
+    sys.modules[_mod.__name__] = _mod
+    for _obj in vars(_mod).values():
+        if getattr(_obj, "__module__", None) in (_name, _strfence.__name__):
+            _obj.__module__ = _mod.__name__
 
 __all__ = [
     "__version__",
+    "BoundedCStrResult",
+    "BoundedWriteResult",
     "BufferTooSmallError",
+    "BytesChunkIterator",
     "CStrWriteResult",
     "CharacterTooWideError",
     "ChunkError",
     "ChunkIterator",
+    "ChunkWriter",
     "ClampResult",
     "CsvClampResult",
     "CsvWriteResult",
+    "EncodedWriteResult",
     "EscapedClampResult",
     "EscapedWriteResult",
+    "InputLimitExceededError",
     "NulSanitizedClampResult",
     "NulSanitizedWriteResult",
+    "OwnedStreamClamp",
     "StreamChunker",
     "StreamClamper",
     "StreamFinishedError",
@@ -78,16 +106,22 @@ __all__ = [
     "UrlWriteResult",
     "Utf8StreamValidator",
     "Utf16ClampResult",
+    "UntilNulPlan",
     "ZeroLimitError",
     "chunk",
     "csv",
     "cstr",
+    "floor_char_boundary",
     "hygiene",
+    "io",
     "json",
     "preview",
     "truncate",
+    "truncate_chars",
+    "truncate_chars_for_suffix",
     "truncate_for_suffix",
     "url",
     "utf16",
+    "writer",
     "xml",
 ]

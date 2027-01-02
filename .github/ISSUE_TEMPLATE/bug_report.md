@@ -6,7 +6,9 @@ labels: bug
 ---
 
 Keep security and conduct reports out of issues. See SECURITY.md and
-CODE_OF_CONDUCT.md for the current private reporting options.
+CODE_OF_CONDUCT.md for how to report those.
+If an AI tool helped write this report, say so, and only submit it if you have
+reproduced the bug yourself.
 Use synthetic examples and remove personal paths and credentials.
 
 ## Summary
