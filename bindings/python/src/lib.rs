@@ -4,6 +4,7 @@
 //! and the byte inputs rely on the buffer protocol, neither of which `PyO3` exposes
 //! on PyPy. `build.rs` refuses a PyPy build before this crate compiles.
 
+mod cut;
 mod error;
 mod input;
 mod io;
@@ -17,6 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 use pyo3::wrap_pyfunction;
 
+use cut::Count;
 use error::ReadError;
 use input::{extract_suffix, run_clamp, run_inspect, run_write_into};
 use results::{
@@ -156,44 +158,17 @@ fn build_markdown_clamp_result(
 }
 
 #[pyfunction]
-fn truncate(py: Python<'_>, data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<ClampResult> {
-    run_clamp(
-        py,
-        data,
-        max_bytes,
-        |s, _is_ascii| {
-            let res = strfence::truncate_str(s, max_bytes);
-            (res.text().len(), res.original_len(), ())
-        },
-        |bytes| {
-            let res = strfence::truncate_utf8(bytes, max_bytes)?;
-            Ok((res.text().len(), res.original_len(), ()))
-        },
-        build_clamp_result,
-    )
+fn truncate(data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<ClampResult> {
+    cut::truncate(data, max_bytes, 0, Count::Bytes)
 }
 
 #[pyfunction]
 fn truncate_for_suffix(
-    py: Python<'_>,
     data: &Bound<'_, PyAny>,
     max_bytes: usize,
     suffix_bytes: usize,
 ) -> PyResult<ClampResult> {
-    run_clamp(
-        py,
-        data,
-        max_bytes,
-        |s, _is_ascii| {
-            let res = strfence::clamp_str_for_suffix(s, max_bytes, suffix_bytes);
-            (res.text().len(), res.original_len(), ())
-        },
-        |bytes| {
-            let res = strfence::clamp_utf8_for_suffix(bytes, max_bytes, suffix_bytes)?;
-            Ok((res.text().len(), res.original_len(), ()))
-        },
-        build_clamp_result,
-    )
+    cut::truncate(data, max_bytes, suffix_bytes, Count::Bytes)
 }
 
 /// Returns a lossless chunk iterator over `data` whose chunks each fit within `max_bytes`
@@ -231,50 +206,19 @@ fn floor_char_boundary(py: Python<'_>, data: &Bound<'_, PyAny>, index: usize) ->
 
 /// Borrows the longest prefix of `data` containing at most `max_chars` Unicode scalar values.
 #[pyfunction]
-fn truncate_chars(
-    py: Python<'_>,
-    data: &Bound<'_, PyAny>,
-    max_chars: usize,
-) -> PyResult<ClampResult> {
-    run_clamp(
-        py,
-        data,
-        max_chars.saturating_mul(4),
-        |s, _is_ascii| {
-            let res = strfence::clamp_str_chars(s, max_chars);
-            (res.text().len(), res.original_len(), ())
-        },
-        |bytes| {
-            let res = strfence::clamp_utf8_chars(bytes, max_chars)?;
-            Ok((res.text().len(), res.original_len(), ()))
-        },
-        build_clamp_result,
-    )
+fn truncate_chars(data: &Bound<'_, PyAny>, max_chars: usize) -> PyResult<ClampResult> {
+    cut::truncate(data, max_chars, 0, Count::Characters)
 }
 
 /// Borrows a prefix of at most `max_chars` scalars, reserving `suffix_chars` only when the
 /// input has more than `max_chars` scalars.
 #[pyfunction]
 fn truncate_chars_for_suffix(
-    py: Python<'_>,
     data: &Bound<'_, PyAny>,
     max_chars: usize,
     suffix_chars: usize,
 ) -> PyResult<ClampResult> {
-    run_clamp(
-        py,
-        data,
-        max_chars.saturating_mul(4),
-        |s, _is_ascii| {
-            let res = strfence::clamp_str_chars_for_suffix(s, max_chars, suffix_chars);
-            (res.text().len(), res.original_len(), ())
-        },
-        |bytes| {
-            let res = strfence::clamp_utf8_chars_for_suffix(bytes, max_chars, suffix_chars)?;
-            Ok((res.text().len(), res.original_len(), ()))
-        },
-        build_clamp_result,
-    )
+    cut::truncate(data, max_chars, suffix_chars, Count::Characters)
 }
 
 #[pymodule]
@@ -1456,7 +1400,7 @@ assert list(m.chunk('café!', 4)) == ['caf', 'é!']
             let mv = PyMemoryView::from(&ba).unwrap();
             assert_eq!(mv.len().unwrap(), 5);
             let b = PyBytes::new(py, b"ok\xff");
-            let err = truncate(py, b.as_any(), 2).unwrap_err();
+            let err = truncate(b.as_any(), 2).unwrap_err();
             assert!(err.is_instance_of::<error::StrfenceUtf8Error>(py));
         });
     }

@@ -4004,9 +4004,18 @@ class TestLongStrings(unittest.TestCase):
     CALLS = (lambda text: strfence.truncate(text, 256), lambda text: strfence.json.write_json_into(bytearray(256), text))
 
     def test_the_whole_length_is_reported(self):
-        for text, cap in itertools.product(self.TEXTS, (0, 1, 7, 256, 3999, 4000)):
+        cuts = (
+            strfence.truncate,
+            strfence.truncate_chars,
+            lambda data, cap: strfence.truncate_for_suffix(data, cap, 3),
+            lambda data, cap: strfence.truncate_chars_for_suffix(data, cap, 3),
+        )
+        # `str` methods tell about an ASCII string of 1,024 characters and more what it is.
+        for text in (*self.TEXTS, "a" * 1023, "a" * 1024, "a" * 1023 + "é", "é€🦀"):
             raw = text.encode("utf-8")
-            self.assertEqual(strfence.truncate(text, cap), strfence.truncate(raw, cap))
+            sizes = (0, 1, 2, 3, 7, 255, 256, 1023, 1024, 1025, len(text) - 1, len(text), len(raw) - 1, len(raw))
+            for cut, cap in itertools.product(cuts, (*sizes, sys.maxsize)):
+                self.assertEqual(cut(text, cap), cut(raw, cap))
         # More extra bytes than a 16-bit sum can hold.
         self.assertEqual(strfence.truncate("\U0010ffff" * 30_000, 8).original_len, 120_000)
 

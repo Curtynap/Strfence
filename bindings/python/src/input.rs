@@ -11,13 +11,12 @@ use std::borrow::Cow;
 
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyBufferError, PyValueError};
-use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyBytesMethods, PyMemoryView, PyString, PyStringData, PyStringMethods};
+use pyo3::types::{PyBytes, PyBytesMethods, PyMemoryView, PyString};
 use strfence::stream::{Utf8StreamValidator, clamp_prefix_end};
 
+use crate::cut::{characters, start_of_long};
 use crate::error::{ReadError, sanitize_unicode_encode_error, utf8_error_to_py};
 use crate::results::RetainedText;
 use crate::scratch::{AddrRange, is_lent};
@@ -160,7 +159,7 @@ impl SharedBytes {
 
 /// Bytes kept past an operation's own cap, so that its last scalar and the one after it, which
 /// decide whether and where the input was cut, are still complete.
-const LOOKAHEAD: usize = 8;
+pub(crate) const LOOKAHEAD: usize = 8;
 /// Block size for validating the part of a shared input that an operation does not keep.
 const VALIDATE_BLOCK: usize = 16 * 1024;
 
@@ -378,126 +377,6 @@ pub(crate) fn extract_py_str_view(
     Ok((keep, view, is_ascii))
 }
 
-/// A `str` that is longer than an operation can use and would first have to be encoded.
-///
-/// CPython encodes all of a `str` and keeps the result in the object, which then takes up to
-/// three times the memory. This encodes only the start, and counts and checks the rest.
-struct LongStr<'a, 'py> {
-    py_str: &'a Bound<'py, PyString>,
-    data: PyStringData<'a>,
-    characters: usize,
-    keep: usize,
-}
-
-impl<'a, 'py> LongStr<'a, 'py> {
-    /// Returns `None` if `py_str` is ASCII, which is its own UTF-8, or could fit in `keep` bytes.
-    fn new(py_str: &'a Bound<'py, PyString>, keep: usize) -> PyResult<Option<Self>> {
-        let characters = characters(py_str);
-        if characters <= keep {
-            return Ok(None);
-        }
-        // SAFETY: The data is only read, and only while `py_str` is borrowed.
-        let data = unsafe { py_str.data() }?;
-        if matches!(data, PyStringData::Ucs1(_)) && is_ascii(py_str)? {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            py_str,
-            data,
-            characters,
-            keep,
-        }))
-    }
-
-    /// Runs `f` with the GIL released on the start of the string, which is all of it or takes
-    /// [`LOOKAHEAD`] bytes more than `keep`, and on the UTF-8 length of the whole string.
-    fn detach<T: Send>(self, f: impl FnOnce(String, usize) -> T + Send) -> PyResult<T> {
-        let py = self.py_str.py();
-        let (data, wanted) = (self.data, self.keep.saturating_add(LOOKAHEAD));
-        let out = detach_for(py, self.characters, move || {
-            let start = match data {
-                PyStringData::Ucs1(units) => encode_start(units, wanted),
-                PyStringData::Ucs2(units) => encode_start(units, wanted),
-                PyStringData::Ucs4(units) => encode_start(units, wanted),
-            };
-            start.map(|start| start.map(|(text, len)| f(text, len)))
-        });
-        out.map_err(|err| err.into_py(py))?.ok_or_else(|| {
-            // CPython's own encoder reports the surrogate.
-            let err = self.py_str.to_str().expect_err("a surrogate has no UTF-8");
-            sanitize_unicode_encode_error(py, err)
-        })
-    }
-}
-
-/// Returns the length of `py_str`. A subclass can override `len()`, but not this.
-fn characters(py_str: &Bound<'_, PyString>) -> usize {
-    // SAFETY: `py_str` is a `str`, for which this cannot fail.
-    unsafe { ffi::PyUnicode_GetLength(py_str.as_ptr()) }.unsigned_abs()
-}
-
-/// Returns `str.isascii(py_str)`, which reads a flag. A subclass cannot override it here.
-fn is_ascii(py_str: &Bound<'_, PyString>) -> PyResult<bool> {
-    static ISASCII: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let py = py_str.py();
-    ISASCII
-        .get_or_try_init(py, || {
-            let method = py.get_type::<PyString>().getattr("isascii")?;
-            Ok::<_, PyErr>(method.unbind())
-        })?
-        .bind(py)
-        .call1((py_str,))?
-        .extract()
-}
-
-/// Encodes characters until they take `wanted` bytes, and measures the rest.
-///
-/// Returns that text and the UTF-8 length of all `units`, or `None` if one is a surrogate.
-fn encode_start<U: Copy + Into<u32>>(
-    units: &[U],
-    wanted: usize,
-) -> Result<Option<(String, usize)>, ReadError> {
-    let mut text = String::new();
-    text.try_reserve_exact(wanted + char::MAX.len_utf8())
-        .map_err(|_| ReadError::OutOfMemory)?;
-    let mut encoded = 0;
-    for &unit in units {
-        if text.len() >= wanted {
-            break;
-        }
-        let Some(character) = char::from_u32(unit.into()) else {
-            return Ok(None);
-        };
-        text.push(character);
-        encoded += 1;
-    }
-    let rest = utf8_len(&units[encoded..]);
-    Ok(rest.map(|rest| {
-        let len = text.len() + rest;
-        (text, len)
-    }))
-}
-
-/// Returns the UTF-8 length of `units`, or `None` if one of them is a surrogate.
-fn utf8_len<U: Copy + Into<u32>>(units: &[U]) -> Option<usize> {
-    let mut len = units.len();
-    // A character adds at most three bytes to its first, so the sum of a block fits in 16 bits.
-    // With sums that narrow, vector instructions count eight characters at a time.
-    for block in units.chunks(1 << 14) {
-        let (mut more, mut surrogate) = (0_u16, false);
-        for &unit in block {
-            let unit = unit.into();
-            more += u16::from(unit > 0x7F) + u16::from(unit > 0x7FF) + u16::from(unit > 0xFFFF);
-            surrogate |= unit & 0xFFFF_F800 == 0xD800;
-        }
-        if surrogate {
-            return None;
-        }
-        len += usize::from(more);
-    }
-    Some(len)
-}
-
 /// Copies a `suffix=` argument. Like every other text input, it must not be quoted by the error
 /// for an unpaired surrogate.
 pub(crate) fn extract_suffix(suffix: &Bound<'_, PyAny>) -> PyResult<Box<str>> {
@@ -567,16 +446,10 @@ where
     FBuild: FnOnce(RetainedText, usize, usize, M) -> R,
 {
     if let Ok(py_str) = data.cast::<PyString>() {
-        if let Some(long) = LongStr::new(py_str, raw_cap)? {
-            let (text, end, original_len, meta) = long.detach(|text, original_len| {
-                let (end, _, meta) = on_str(&text, false);
-                (text, end, original_len, meta)
-            })?;
-            let retained = RetainedText::copy(py, &text[..end])?;
-            return Ok(build(retained, end, original_len, meta));
-        }
-        let (keep, view, is_ascii) = extract_py_str_view(py, py_str)?;
-        let (end, original_len, meta) = detach_for(py, view.len(), move || {
+        let long = start_of_long(py_str, raw_cap)?;
+        let start = long.as_ref().map_or(py_str, |(start, _)| start);
+        let (keep, view, is_ascii) = extract_py_str_view(py, start)?;
+        let (end, len, meta) = detach_for(py, view.len(), move || {
             // SAFETY: `keep` stays alive until after `py.detach` returns.
             let s = unsafe { view.as_str() };
             on_str(s, is_ascii)
@@ -584,9 +457,25 @@ where
         // SAFETY: `keep` is still alive and its UTF-8 buffer is immutable.
         let s = unsafe { view.as_str() };
         let retained = RetainedText::from_py_str_slice(py, keep, s, end)?;
+        let original_len = long.map_or(len, |(_, len)| len);
         return Ok(build(retained, end, original_len, meta));
     }
+    clamp_bytes(py, data, raw_cap, on_bytes, build)
+}
 
+/// Runs a clamping operation over a 1D byte buffer, like [`run_clamp`].
+pub(crate) fn clamp_bytes<M, FBytes, R, FBuild>(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    raw_cap: usize,
+    on_bytes: FBytes,
+    build: FBuild,
+) -> PyResult<R>
+where
+    M: Send,
+    FBytes: FnOnce(&[u8]) -> Result<(usize, usize, M), core::str::Utf8Error> + Send,
+    FBuild: FnOnce(RetainedText, usize, usize, M) -> R,
+{
     if let Ok(py_bytes) = data.cast::<PyBytes>() {
         let keep = py_bytes.clone().unbind();
         let raw = keep.as_bytes(py);
@@ -797,21 +686,17 @@ where
     };
 
     if let Ok(py_str) = src.cast::<PyString>() {
-        if let Some(long) = LongStr::new(py_str, dst_len)? {
-            refuse_lent_destination()?;
-            return long.detach(move |text, len| {
-                // SAFETY: `dst_buf` stays pinned across the call and cannot overlap `text`.
-                writer(unsafe { dst_view.as_mut_slice() }, &text, len)
-            });
-        }
-        let (keep, src_view, _is_ascii) = extract_py_str_view(py, py_str)?;
+        let long = start_of_long(py_str, dst_len)?;
+        let start = long.as_ref().map_or(py_str, |(start, _)| start);
+        let (keep, src_view, _is_ascii) = extract_py_str_view(py, start)?;
+        let original_len = long.as_ref().map_or(src_view.len(), |(_, len)| *len);
         refuse_lent_destination()?;
         let out = detach_for(py, src_view.len(), move || {
             // SAFETY: `keep` and `dst_buf` stay pinned across `py.detach`; immutable `str`
             // cannot alias mutable `dst_buf`.
             let s = unsafe { src_view.as_str() };
             let dst_mut = unsafe { dst_view.as_mut_slice() };
-            writer(dst_mut, s, s.len())
+            writer(dst_mut, s, original_len)
         });
         drop(keep);
         return Ok(out);
