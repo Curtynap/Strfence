@@ -335,12 +335,13 @@ class SmokeDriverTests(unittest.TestCase):
         self.assertEqual(len(compiles), 4, "C11 plus the three MSVC standards")
         self.assertTrue(compiles[0].startswith("cl /nologo /std:c11 /W4 /WX /MD "), "C11 stays the first build")
         self.assertIn("/std:c17 /W4 /WX /MD", script)
-        self.assertIn("/TP /EHsc /std:c++17", script)
-        self.assertIn("/TP /EHsc /std:c++20", script)
         self.assertNotIn("c99", script.lower(), "MSVC has no C99 mode, so C99 stays POSIX-only")
-        # /TP must precede the standard: cl treats a .c file as C regardless of /std:c++*.
-        for line in compiles[2:]:
-            self.assertRegex(line, r"^cl /nologo /TP /EHsc /std:c\+\+\d+ /W4 /WX /MD ")
+        # cl treats a .c file as C regardless of /std:c++*. /Tp names the one source to compile as
+        # C++; /TP would make cl parse the libraries as C++ source too.
+        for line, standard in zip(compiles[2:], ("c++17", "c++20")):
+            self.assertTrue(line.startswith(f"cl /nologo /EHsc /std:{standard} /W4 /WX /MD "), line)
+            self.assertIn(' /Tp"tests/c_smoke.c" "strfence_ffi.lib" ws2_32.lib ', line)
+        self.assertNotIn("/TP", script)
         for standard, target in (("c17", "out/c_smoke_c17.exe"), ("c++17", "out/c_smoke_c++17.exe"), ("c++20", "out/c_smoke_c++20.exe")):
             self.assertIn(f'/Fe:"{target}"', script)
         self.assertIn('"tests/c_smoke.c" "strfence_ffi.lib" ws2_32.lib', script)

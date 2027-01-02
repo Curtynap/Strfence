@@ -192,23 +192,21 @@ def msvc_batch(source, library, include_dir, executable, vcvars, native_libs, st
     """Return a Windows batch script that enters the MSVC environment and builds the smoke test
     as C11 and then as every ``standards`` entry, an iterable of ``(language, standard)`` pairs.
 
-    ``/TP`` makes ``cl`` compile the ``.c`` source as C++; without it ``cl`` picks C for a
-    ``.c`` file regardless of ``/std:c++*``.
+    ``/Tp`` makes ``cl`` compile the ``.c`` source as C++; without it ``cl`` picks C for a
+    ``.c`` file regardless of ``/std:c++*``. ``/TP`` would apply to every file on the command
+    line, so ``cl`` would parse the static library as C++ source too.
     """
     link_libs = " ".join([f'"{library}"', *native_libs])
-    # /MD matches the dynamic CRT that Rust's MSVC staticlib links by default.
-    common = f'/W4 /WX /MD /I"{include_dir}" "{source}" {link_libs}'
-    lines = [
-        "@echo off",
-        f'call "{vcvars}"',
-        "if errorlevel 1 exit /b 1",
-        f"cl /nologo /std:c11 {common} /Fe:\"{executable}\"",
-        "if errorlevel 1 exit /b 1",
-    ]
-    for language, standard in standards:
-        cxx = "/TP /EHsc " if language == "c++" else ""
-        target = standard_executable(executable, standard)
-        lines.append(f"cl /nologo {cxx}/std:{standard} {common} /Fe:\"{target}\"")
+    lines = ["@echo off", f'call "{vcvars}"', "if errorlevel 1 exit /b 1"]
+    targets = [("c", "c11", executable)]
+    targets += [(language, standard, standard_executable(executable, standard)) for language, standard in standards]
+    for language, standard, target in targets:
+        exceptions, as_cxx = ("/EHsc ", "/Tp") if language == "c++" else ("", "")
+        # /MD matches the dynamic CRT that Rust's MSVC staticlib links by default.
+        lines.append(
+            f'cl /nologo {exceptions}/std:{standard} /W4 /WX /MD /I"{include_dir}" '
+            f'{as_cxx}"{source}" {link_libs} /Fe:"{target}"'
+        )
         lines.append("if errorlevel 1 exit /b 1")
     return "\n".join(lines)
 

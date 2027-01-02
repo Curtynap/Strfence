@@ -636,8 +636,9 @@ and Windows (`stable`) with pinned Python `3.14`:
   driver's `STANDARDS` matrix: strict C99, C17, C++17, and C++20 are linked
   and run on Linux/macOS with `cc -std=c17` / `c++ -std=c++17` (the same
   warning flags, `-x c++` before the source and `-x none` before the static
-  library), and MSVC runs `/std:c17`, `/TP /EHsc /std:c++17`, and
-  `/TP /EHsc /std:c++20` (`/W4 /WX /MD`) inside the Visual Studio developer
+  library), and MSVC runs `/std:c17`, `/EHsc /std:c++17`, and
+  `/EHsc /std:c++20` (`/W4 /WX /MD`, with `/Tp` on the source for the C++
+  modes) inside the Visual Studio developer
   environment located through `vswhere` on Windows, where C99 is skipped
   because MSVC has no C99 mode. Each mode is linked rather than only
   compiled, so dropping the header's `extern "C"` guards fails there; the

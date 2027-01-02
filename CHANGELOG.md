@@ -424,8 +424,9 @@
   C11 and then as strict C99, C17, C++17, and C++20 (`STANDARDS`), with
   `--cxx` selecting the POSIX C++ compiler (default `c++`) beside
   `--compiler`; MSVC has no C99 mode, so the Windows matrix is C11, C17,
-  C++17, and C++20 (`/std:c17`, `/TP /EHsc /std:c++17`, `/TP /EHsc
-  /std:c++20`). Linking rather than compiling only is what catches a header
+  C++17, and C++20 (`/std:c17`, then `/EHsc /std:c++17` and `/EHsc /std:c++20`
+  with `/Tp` on the source alone, because `/TP` makes `cl` read the static
+  library as C++ source). Linking rather than compiling only is what catches a header
   that loses its `extern "C"` guards, and the UBSan smoke run passes
   `--cxx clang++` so the C++ modes link the clang runtime. A mocked
   `main()` test pins the five build-and-run invocations and the failure
