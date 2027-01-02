@@ -116,7 +116,11 @@ fn files_and_bad_input() {
     let invalid = start(Command::new(PROGRAM).arg("measure"), b"ab\xff");
     fails(&invalid, 1, "not valid UTF-8 at byte 2");
     let large = strfence(&["--max-input", "3", "measure"], "abcd");
-    fails(&large, 1, "larger than 3 bytes");
+    fails(
+        &large,
+        1,
+        "larger than 3 bytes; to allow more, put --max-input",
+    );
     assert!(stdout(&strfence(&["--max-input=4", "measure"], "abcd")).contains("bytes: 4"));
 }
 
@@ -127,6 +131,7 @@ fn mistakes_are_named() {
         (&["--nope"], "unknown option --nope"),
         (&["--plugin"], "--plugin needs a value"),
         (&["--max-input=x", "measure"], "whole number"),
+        (&["--max-input=1", "--max-input=9", "measure"], "twice"),
         (&["chunk"], "max_bytes is required"),
         (&["chunk", "--max-bytes"], "needs a value"),
         (&["chunk", "--max-bytes=0"], "from 1 to"),
@@ -147,11 +152,52 @@ fn mistakes_are_named() {
             &["clamp", "--max-bytes=1", "--json", "--null"],
             "only one of",
         ),
+        (&["measure", "--json", "--json"], "only once"),
+        (&["measure", "--json=true"], "--json takes no value"),
         (&["mcp", "x"], "takes no options"),
         (&["list", "x"], "takes only --json"),
     ] {
         fails(&strfence(args, "x"), 2, message);
     }
+}
+
+#[test]
+fn names_cannot_control_the_terminal() {
+    let name = "--a\u{1b}[2K\rtotal: 0\n\u{202e}\u{2028}\\";
+    let shown = r"--a\u{1b}[2K\rtotal: 0\n\u{202e}\u{2028}\";
+    fails(&strfence(&[name], ""), 2, shown);
+    fails(&strfence(&["inspect", name], ""), 2, shown);
+    fails(&strfence(&["inspect", "--", name], ""), 1, shown);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_option_that_is_not_utf8_is_named() {
+    use std::os::unix::ffi::OsStrExt;
+    let suffix = std::ffi::OsStr::from_bytes(b"--suffix=\xff");
+    let mut command = Command::new(PROGRAM);
+    command.args(["clamp", "--max-bytes=5"]).arg(suffix);
+    fails(&start(&mut command, b"x"), 2, "not valid UTF-8");
+}
+
+/// The input is a folder, and the output a file on a full disk.
+#[cfg(unix)]
+#[test]
+fn input_and_output_that_fail_are_told_apart() {
+    for mode in ["batch", "mcp", "measure"] {
+        let folder = std::fs::File::open(".").unwrap();
+        let output = Command::new(PROGRAM).arg(mode).stdin(folder).output();
+        fails(&output.unwrap(), 1, "cannot read standard input");
+    }
+    let file = std::env::temp_dir().join(format!("strfence-full-{}", std::process::id()));
+    let mut full = Command::new("sh");
+    full.args([
+        "-c",
+        r#"trap "" XFSZ; ulimit -f 0; exec "$0" clamp --max-bytes=2 >"$1""#,
+    ]);
+    let output = start(full.arg(PROGRAM).arg(&file), b"abc");
+    std::fs::remove_file(&file).unwrap();
+    fails(&output, 1, "cannot write");
 }
 
 #[test]
@@ -294,8 +340,12 @@ fn partial_or_ambiguous_output_is_never_silent() {
     let output = strfence(&["code-blocks"], &text);
     assert_eq!(stdout(&output), "first\n");
     assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete"));
-    let output = strfence(&["chunk", "--max-bytes=9", "--null"], "a\0b");
-    fails(&output, 1, "NUL byte");
+    for command in ["chunk", "clamp"] {
+        let args = [command, "--max-bytes=9", "--null"];
+        fails(&strfence(&args, "a\0b"), 1, "NUL byte");
+        // This is how JSON writes a NUL, but it is none here.
+        assert_eq!(stdout(&strfence(&args, r"\u0000")), "\\u0000\0");
+    }
 }
 
 #[test]

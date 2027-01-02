@@ -15,10 +15,12 @@ static SPEC: Spec = Spec {
     name: "chunk",
     summary: "Split text into pieces that each fit a byte limit, losing nothing.",
     description: "Split text into pieces that each fit max_bytes, for example to send a long \
-        text as several messages or to index it. No character is cut in half. Without \
-        markdown, joining the pieces gives back the exact text. With markdown, pieces end at \
-        block, line or word breaks, and a code block that has to be split is closed in one \
-        piece and reopened in the next.",
+        text as several messages or to index it. No character is cut in half. A flag, a \
+        joined emoji or a letter with a separate accent is several characters, so it can be \
+        cut between them. Without markdown, joining the pieces gives back the exact text. \
+        With markdown, pieces end at block, line or word breaks if possible, but a long word \
+        or link can still be cut. A code block that has to be split is closed in one piece \
+        and reopened in the next. A piece can be blank, so skip it when you send messages.",
     args: &[
         Arg {
             name: "max_bytes",
@@ -42,7 +44,7 @@ static SPEC: Spec = Spec {
         help: "The pieces, in order.",
         fields: &[Field {
             name: "text",
-            help: "One piece, ready to send.",
+            help: "One piece. It can be blank.",
             kind: FieldKind::Text,
             optional: false,
         }],

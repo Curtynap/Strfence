@@ -3,10 +3,11 @@
 //! It serves the 2026-07-28 protocol, in which every request stands alone, and the older
 //! protocols that start with an `initialize` handshake. Every command is one tool.
 
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 
 use serde_json::{Map, Value as Json, json};
 
+use crate::cli::Stop;
 use crate::output::write_string;
 use crate::{FailureKind, Kernel, lines};
 
@@ -19,7 +20,7 @@ const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const PREFIX: &str = "strfence_";
 /// The tools never change while the server runs.
 const TTL_MS: u64 = 3_600_000;
-const INSTRUCTIONS: &str = "Fast, exact text tools. They work only on the text you pass in. \
+const INSTRUCTIONS: &str = "Fast, exact text tools. Pass the text itself, not a file name. \
     Use them instead of counting or cutting text yourself.";
 
 /// The fields of a newer tool result that are always the same, so a call does not have to
@@ -41,11 +42,10 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 /// # Errors
 ///
 /// Fails only if reading or writing does.
-pub fn serve(kernel: &Kernel, input: impl Read, output: impl Write) -> io::Result<()> {
-    let max = lines::longest(kernel.limits().max_input);
+pub fn serve(kernel: &Kernel, input: impl Read, output: impl Write) -> Result<(), Stop> {
     // Whether a client has used the older handshake on this connection.
     let mut legacy = false;
-    lines::serve(input, output, max, true, |line| {
+    lines::serve(input, output, kernel.limits(), true, |line| {
         let Some(line) = line else {
             return Some(error(
                 None,
@@ -154,6 +154,10 @@ fn result(
     let modern = meta
         .as_ref()
         .is_some_and(|meta| meta.get(VERSION_KEY).is_some());
+    // Older clients may ask this before the handshake. The newer protocol has no ping.
+    if method == "ping" && !modern {
+        return Ok(b"{}".to_vec());
+    }
     if modern {
         check_meta(meta.as_ref())?;
     } else if !*legacy {
@@ -177,7 +181,6 @@ fn result(
             "capabilities": {"tools": {}},
             "instructions": INSTRUCTIONS,
         }))),
-        "ping" if !modern => Ok(b"{}".to_vec()),
         "tools/list" => {
             if params.get("cursor").is_some_and(|cursor| !cursor.is_null()) {
                 return Err(Problem::new(INVALID_PARAMS, "Unknown cursor"));
@@ -231,7 +234,10 @@ fn check_meta(meta: Option<&Json>) -> Result<(), Problem> {
     };
     if version != MODERN {
         return Err(Problem {
-            data: Some(json!({"supported": [MODERN], "requested": version})),
+            data: Some(json!({
+                "supported": [MODERN, LEGACY[0], LEGACY[1]],
+                "requested": version,
+            })),
             ..Problem::new(UNSUPPORTED_VERSION, "Unsupported protocol version")
         });
     }
@@ -280,7 +286,7 @@ fn call(
         return Err(Problem::new(INVALID_PARAMS, problem));
     };
     if halved {
-        return Ok((lines::HALF_CHARACTER.into(), true));
+        return Ok((lines::halved(), true));
     }
     let mut args = match params.remove("arguments") {
         None => Map::new(),

@@ -1,10 +1,11 @@
 //! `strfence batch`: one JSON request per line, one JSON answer per line, in order.
 
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 
 use serde_json::{Map, Value as Json};
 
+use crate::cli::Stop;
 use crate::{Failure, Kernel, lines};
 
 /// Answers requests from `input` until it ends.
@@ -17,11 +18,10 @@ use crate::{Failure, Kernel, lines};
 /// # Errors
 ///
 /// Fails only if reading or writing does.
-pub fn serve(kernel: &Kernel, input: impl Read, output: impl Write) -> io::Result<()> {
-    let max = lines::longest(kernel.limits().max_input);
+pub fn serve(kernel: &Kernel, input: impl Read, output: impl Write) -> Result<(), Stop> {
     // A plugin program can be slow, so no finished answer should wait for it.
     let eager = kernel.has_programs();
-    lines::serve(input, output, max, eager, |line| {
+    lines::serve(input, output, kernel.limits(), eager, |line| {
         let mut id = Json::Null;
         let result = match line {
             Some(line) => answer(kernel, line, &mut id),
@@ -57,7 +57,7 @@ fn answer(kernel: &Kernel, line: &[u8], id: &mut Json) -> Result<String, Failure
     let mut unknown = None;
     let request: Map<String, Json> = serde_json::from_slice(line)
         .or_else(|error| {
-            unknown = Some(lines::HALF_CHARACTER.into());
+            unknown = Some(lines::halved());
             lines::replace_half_characters(line)
                 .map_or(Err(error), |line| serde_json::from_slice(&line))
         })

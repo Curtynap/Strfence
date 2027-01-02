@@ -104,9 +104,9 @@ impl Args {
         found.ok_or_else(|| {
             let names: Vec<_> = self.spec.args.iter().map(|arg| arg.name).collect();
             let known = if names.is_empty() {
-                "it takes none".into()
+                "it takes only the text".into()
             } else {
-                format!("it takes {}", names.join(", "))
+                format!("besides the text it takes {}", names.join(", "))
             };
             Failure::usage(format!(
                 "{} has no argument {:?}; {known}",

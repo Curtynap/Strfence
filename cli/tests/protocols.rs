@@ -159,7 +159,10 @@ fn bad_messages_get_the_right_error_and_do_not_stop_the_server() {
     );
     assert_eq!(
         answers[7]["error"]["data"],
-        json!({"supported": ["2026-07-28"], "requested": "1900-01-01"})
+        json!({
+            "supported": ["2026-07-28", "2025-11-25", "2025-06-18"],
+            "requested": "1900-01-01",
+        })
     );
 }
 
@@ -171,7 +174,10 @@ fn mistakes_in_a_call_go_back_to_the_model() {
         (json!({"text": "x", "max_bytes": "4"}), "whole number"),
         (json!({"text": "x", "max_bytes": -1}), "whole number"),
         (json!({"text": "x", "max_bytes": 1.5}), "whole number"),
-        (json!({"text": "x", "limit": 4}), "it takes max_bytes"),
+        (
+            json!({"text": "x", "limit": 4}),
+            "besides the text it takes max_bytes",
+        ),
     ] {
         let call = json!({"name": "strfence_clamp", "arguments": arguments});
         let answers = exchange(&["mcp"], &[modern(1, "tools/call", call)]);
@@ -247,9 +253,31 @@ fn limits_hold_and_the_next_request_still_works() {
         "a".repeat(10)
     );
     let answers = exchange(&["--max-input=10", "batch"], &[long, over, fits]);
-    assert_eq!(answers[0]["error"]["kind"], "limit");
-    assert_eq!(answers[1]["error"]["kind"], "limit");
+    for (answer, id) in answers.iter().zip(1..=2) {
+        assert_eq!(answer["id"], id);
+        assert_eq!(answer["error"]["kind"], "limit");
+    }
     assert_eq!(answers[2]["ok"], true);
+    let call = json!({"name": "strfence_measure", "arguments": {"text": "a".repeat(200_000)}});
+    let answers = exchange(&["--max-input=10", "mcp"], &[modern(4, "tools/call", call)]);
+    assert_eq!(answers[0]["id"], 4);
+    assert_eq!(answers[0]["result"]["isError"], true);
+}
+
+#[test]
+fn a_request_in_odd_bytes_still_gets_its_answer() {
+    let run = |input: &[u8]| {
+        let mut command = std::process::Command::new(support::PROGRAM);
+        let output = start(command.arg("batch"), input);
+        serde_json::from_str::<Value>(stdout(&output)).unwrap()
+    };
+    // A byte order mark at the start of a file is not part of the request.
+    let marked = "\u{FEFF}{\"id\":1,\"command\":\"measure\",\"text\":\"\"}";
+    assert_eq!(run(marked.as_bytes())["ok"], true);
+    let cut = run(b"{\"id\":2,\"command\":\"measure\",\"text\":\"caf\xc3\"}");
+    assert_eq!(cut["id"], 2);
+    let message = cut["error"]["message"].as_str().unwrap();
+    assert!(message.contains("not valid UTF-8"), "{message}");
 }
 
 #[test]
@@ -326,6 +354,8 @@ fn details_of_the_protocol() {
         &[
             r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.into(),
             r#"{"jsonrpc":"2.0","id":1,"error":{}}"#.into(),
+            // Only the older protocols have a ping, and allow it before the handshake.
+            r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#.into(),
             modern(1, "ping", json!({})),
             modern(2, "tools/list", json!({"cursor": null})),
             modern(3, "tools/list", json!({})).replace(
@@ -345,6 +375,7 @@ fn details_of_the_protocol() {
     assert_eq!(
         seen,
         [
+            (Some(0), None),
             (Some(1), Some(-32601)),
             (Some(2), None),
             (Some(3), Some(-32602)),

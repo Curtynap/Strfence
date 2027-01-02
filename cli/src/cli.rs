@@ -1,12 +1,14 @@
 //! The terminal interface.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
-use serde_json::{Value as Json, json};
+use serde_json::{json, value::RawValue};
+use strfence::hygiene::{is_bidi_control, is_line_separator_control};
 
 use crate::{
     Arg, ArgKind, Args, Command, Failure, INTERFACE, Kernel, Limits, Need, Spec, batch, check,
@@ -71,10 +73,17 @@ pub fn run(plugins: Vec<Box<dyn Command>>) -> ExitCode {
     }
 }
 
-enum Stop {
+/// Why the program ends early.
+pub enum Stop {
     Usage(String),
     Failed(String),
     Output(io::Error),
+}
+
+impl Stop {
+    pub fn cannot_read(name: &str, error: &io::Error) -> Self {
+        Self::Failed(format!("cannot read {name}: {error}"))
+    }
 }
 
 impl From<Failure> for Stop {
@@ -94,6 +103,7 @@ impl From<io::Error> for Stop {
 
 fn start(mut plugins: Vec<Box<dyn Command>>, words: Vec<OsString>) -> Result<(), Stop> {
     let mut limits = Limits::default();
+    let mut max_input = None;
     let mut programs = Vec::new();
     let mut words = words.into_iter();
     let name = loop {
@@ -118,9 +128,12 @@ fn start(mut plugins: Vec<Box<dyn Command>>, words: Vec<OsString>) -> Result<(),
                     let bytes = value.to_str().and_then(|value| value.parse().ok());
                     limits.max_input = bytes
                         .ok_or_else(|| Stop::Usage("--max-input needs a whole number".into()))?;
+                    if max_input.replace(limits.max_input).is_some() {
+                        return Err(Stop::Usage("--max-input is given twice".into()));
+                    }
                 }
             }
-            _ => return Err(Stop::Usage(format!("unknown option --{option}"))),
+            _ => return Err(Stop::Usage(format!("unknown option --{}", shown(option)))),
         }
     };
     let words: Vec<_> = words.collect();
@@ -201,9 +214,8 @@ fn dispatch(kernel: &Kernel, name: Option<&OsStr>, words: &[OsString]) -> Result
             };
             let text = read_text(call.file, kernel.limits().max_input)?;
             let result = kernel.run(command, &text, &call.args)?;
-            // Standard output alone would make one system call for every line.
-            let mut stdout = io::BufWriter::new(stdout);
-            print(&mut stdout, command.spec(), &result, call.format)?;
+            let shown = render(command.spec(), result, call.format)?;
+            stdout.write_all(shown.as_bytes())?;
             stdout.flush()?;
         }
     }
@@ -217,6 +229,20 @@ fn find<'a>(kernel: &'a Kernel, name: &str) -> Result<&'a dyn Command, Stop> {
 
 fn needs_value(option: &str) -> Stop {
     Stop::Usage(format!("--{option} needs a value"))
+}
+
+/// Writes a name from outside so that it can neither control the terminal nor look like
+/// another line of output.
+fn shown(name: &str) -> String {
+    let mut shown = String::new();
+    for ch in name.chars() {
+        if ch.is_control() || is_bidi_control(ch) || is_line_separator_control(ch) {
+            shown.extend(ch.escape_debug());
+        } else {
+            shown.push(ch);
+        }
+    }
+    shown
 }
 
 /// Splits `name=value`.
@@ -253,10 +279,14 @@ fn parse<'a>(spec: &'static Spec, words: &'a [OsString]) -> Result<Option<Call<'
         }
         let option = word.to_str().and_then(|word| word.strip_prefix("--"));
         let Some(option) = option.filter(|_| !options_ended) else {
-            let single = word.as_encoded_bytes().starts_with(b"-") && word != "-";
-            if single && !options_ended {
+            let dashed = word.as_encoded_bytes().starts_with(b"-") && word != "-";
+            if dashed && !options_ended {
+                let problem = match word.to_str() {
+                    Some(_) => "unknown option",
+                    None => "not valid UTF-8:",
+                };
                 return Err(Stop::Usage(format!(
-                    "unknown option {word:?}; put -- before a file name that starts with -"
+                    "{problem} {word:?}; put -- before a file name that starts with -"
                 )));
             }
             if file.replace(word.as_os_str()).is_some() {
@@ -267,9 +297,14 @@ fn parse<'a>(spec: &'static Spec, words: &'a [OsString]) -> Result<Option<Call<'
         let (name, value) = split(option);
         match (name, value) {
             ("", None) => options_ended = true,
+            ("json" | "null", Some(_)) => {
+                return Err(Stop::Usage(format!("--{name} takes no value")));
+            }
             ("json" | "null", None) => {
                 if format != Format::Plain {
-                    return Err(Stop::Usage("give only one of --json and --null".into()));
+                    return Err(Stop::Usage(
+                        "give only one of --json and --null, and only once".into(),
+                    ));
                 }
                 format = if name == "json" {
                     Format::Json
@@ -282,7 +317,7 @@ fn parse<'a>(spec: &'static Spec, words: &'a [OsString]) -> Result<Option<Call<'
                 let arg = spec.args.iter().find(|arg| arg.name == key);
                 let arg = arg.ok_or_else(|| {
                     let command = spec.name.replace('_', "-");
-                    Stop::Usage(format!("{command} has no option --{name}"))
+                    Stop::Usage(format!("{command} has no option --{}", shown(name)))
                 })?;
                 if seen.contains(&arg.name) {
                     return Err(Stop::Usage(format!("--{name} is given twice")));
@@ -311,9 +346,10 @@ fn parse<'a>(spec: &'static Spec, words: &'a [OsString]) -> Result<Option<Call<'
 fn read_text(file: Option<&OsStr>, max: usize) -> Result<String, Stop> {
     let mut bytes = Vec::new();
     let limit = (max as u64).saturating_add(1);
-    let read = match file.filter(|&file| file != "-") {
-        Some(file) => File::open(file).and_then(|file| file.take(limit).read_to_end(&mut bytes)),
-        None if io::stdin().is_terminal() => {
+    let named = file.filter(|&name| name != "-");
+    let read = match named {
+        Some(name) => File::open(name).and_then(|file| file.take(limit).read_to_end(&mut bytes)),
+        None if file.is_none() && io::stdin().is_terminal() => {
             return Err(Stop::Usage(
                 "give a file, or send text to standard input".into(),
             ));
@@ -321,12 +357,13 @@ fn read_text(file: Option<&OsStr>, max: usize) -> Result<String, Stop> {
         None => io::stdin().lock().take(limit).read_to_end(&mut bytes),
     };
     read.map_err(|error| {
-        let name = file.map_or("standard input".into(), OsStr::to_string_lossy);
-        Stop::Failed(format!("cannot read {name}: {error}"))
+        let name = named.map_or("standard input".into(), OsStr::to_string_lossy);
+        Stop::cannot_read(&shown(&name), &error)
     })?;
     if bytes.len() > max {
         return Err(Stop::Failed(format!(
-            "the text is larger than {max} bytes; raise it with --max-input"
+            "the text is larger than {max} bytes; to allow more, put --max-input BYTES before \
+             the command"
         )));
     }
     String::from_utf8(bytes).map_err(|error| {
@@ -335,75 +372,82 @@ fn read_text(file: Option<&OsStr>, max: usize) -> Result<String, Stop> {
     })
 }
 
-fn print(out: &mut impl Write, spec: &Spec, result: &str, format: Format) -> Result<(), Stop> {
+/// A record of a result, whose values are not built yet. Building a whole result at once
+/// could take 90 times the memory of its JSON.
+type Record<'a> = BTreeMap<&'a str, &'a RawValue>;
+
+/// Turns a result into what the terminal shows.
+fn render(spec: &Spec, mut json: String, format: Format) -> Result<String, Stop> {
     if format == Format::Json {
-        writeln!(out, "{result}")?;
-        return Ok(());
+        json.push('\n');
+        return Ok(json);
     }
-    let result: Json = serde_json::from_str(result).map_err(|_| Failure::internal())?;
-    let items = spec.list.and_then(|list| result[list.name].as_array());
-    if result["complete"] == false {
+    let broken = |_| Failure::internal();
+    let mut result: Record = serde_json::from_str(&json).map_err(broken)?;
+    let items: Vec<&RawValue> = match spec.list.and_then(|list| result.remove(list.name)) {
+        Some(items) => serde_json::from_str(items.get()).map_err(broken)?,
+        None => Vec::new(),
+    };
+    if result.get("complete").map(|flag| flag.get()) == Some("false") {
         // There is nowhere left to report a failure to write this.
         let _ = writeln!(io::stderr(), "strfence: {INCOMPLETE}");
     }
+    let mut out = String::new();
     let Some(printed) = spec.prints else {
-        for item in items.into_iter().flatten() {
+        for item in items {
+            let item: Record = serde_json::from_str(item.get()).map_err(broken)?;
             let fields = spec.list.map_or(&[][..], |list| list.fields);
-            let values: Vec<_> = fields
-                .iter()
-                .map(|field| plain(&item[field.name]))
-                .collect();
-            writeln!(out, "{}", values.join("\t"))?;
+            let values: Vec<_> = fields.iter().map(|field| plain(item[field.name])).collect();
+            let _ = writeln!(out, "{}", values.join("\t"));
         }
         for field in spec.fields {
-            writeln!(out, "{}: {}", field.name, plain(&result[field.name]))?;
+            let _ = writeln!(out, "{}: {}", field.name, plain(result[field.name]));
         }
-        return Ok(());
+        return Ok(out);
     };
-    let all = items.map_or(std::slice::from_ref(&result), Vec::as_slice);
-    let has_nul = |item: &Json| {
-        item[printed]
-            .as_str()
-            .is_some_and(|text| text.contains('\0'))
+    let refuse_nul = |text: &str| {
+        if text.contains('\0') {
+            return Err(Stop::Failed(
+                "the result contains a NUL byte itself; use --json instead of --null".into(),
+            ));
+        }
+        Ok(())
     };
-    if format == Format::Null && all.iter().any(has_nul) {
-        return Err(Stop::Failed(
-            "the result contains a NUL byte itself; use --json instead of --null".into(),
-        ));
-    }
-    let Some(items) = items else {
-        let text = result[printed].as_str().unwrap_or_default();
-        out.write_all(text.as_bytes())?;
+    if spec.list.is_none() {
+        let mut text = plain(result[printed]);
         if format == Format::Null {
-            out.write_all(b"\0")?;
+            refuse_nul(&text)?;
+            text.push('\0');
         } else if !text.ends_with('\n') && io::stdout().is_terminal() {
-            out.write_all(b"\n")?;
+            text.push('\n');
         }
-        return Ok(());
-    };
-    for (index, item) in items.iter().enumerate() {
-        let text = item[printed].as_str().unwrap_or_default();
+        return Ok(text);
+    }
+    for (index, item) in items.into_iter().enumerate() {
+        let item: Record = serde_json::from_str(item.get()).map_err(broken)?;
+        let text = plain(item[printed]);
         if format == Format::Null {
-            out.write_all(text.as_bytes())?;
-            out.write_all(b"\0")?;
+            refuse_nul(&text)?;
+            out.push_str(&text);
+            out.push('\0');
             continue;
         }
         if index > 0 {
-            out.write_all(b"---\n")?;
+            out.push_str("---\n");
         }
-        out.write_all(text.as_bytes())?;
+        out.push_str(&text);
         if !text.ends_with('\n') {
-            out.write_all(b"\n")?;
+            out.push('\n');
         }
     }
-    Ok(())
+    Ok(out)
 }
 
-fn plain(value: &Json) -> String {
-    match value {
-        Json::String(text) => text.clone(),
-        Json::Null => "-".into(),
-        other => other.to_string(),
+fn plain(value: &RawValue) -> String {
+    match value.get() {
+        "null" => "-".into(),
+        // Anything but a text looks the same in JSON.
+        json => serde_json::from_str(json).unwrap_or_else(|_| json.into()),
     }
 }
 
@@ -482,7 +526,7 @@ fn option(arg: &Arg) -> String {
         Need::Required => "  (required)".into(),
         Need::Optional | Need::DefaultText("") => String::new(),
         Need::DefaultCount(value) => format!("  (default {value})"),
-        Need::DefaultText(value) => format!("  (default {value})"),
+        Need::DefaultText(value) => format!("  (default {})", shown(value)),
     };
     format!("--{name} {value}{note}")
 }

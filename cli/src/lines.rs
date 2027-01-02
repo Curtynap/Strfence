@@ -1,6 +1,10 @@
 //! Reading and answering one JSON message per line.
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Write};
+
+use crate::Limits;
+use crate::cli::Stop;
 
 /// One line of input.
 pub enum Line {
@@ -10,7 +14,7 @@ pub enum Line {
     TooLong,
 }
 
-/// Reads one line of at most `max` bytes, without its line feed.
+/// Reads one line of at most `max` bytes, without its line feed or a byte order mark.
 pub fn read_line(input: &mut impl BufRead, max: usize) -> io::Result<Line> {
     let mut line = Vec::with_capacity(512);
     let limit = (max as u64).saturating_add(1);
@@ -23,6 +27,10 @@ pub fn read_line(input: &mut impl BufRead, max: usize) -> io::Result<Line> {
         drop(line);
         skip_line(input)?;
         return Ok(Line::TooLong);
+    }
+    // Some editors and programs start every file or stream with one.
+    if line.starts_with("\u{FEFF}".as_bytes()) {
+        line.drain(..3);
     }
     Ok(Line::Text(line))
 }
@@ -47,30 +55,37 @@ pub const fn longest(text: usize) -> usize {
     text.saturating_mul(6).saturating_add(64 << 10)
 }
 
-/// What to tell a caller whose line needed [`replace_half_characters`].
-pub const HALF_CHARACTER: &str = "the request has half of a character (an unpaired surrogate \
-    such as \\ud83d), probably from text that was cut; remove it or send the whole character";
+/// What JSON can hold and UTF-8 cannot.
+pub const HALF_CHARACTER: &str = "half of a character (an unpaired surrogate such as \\ud83d), \
+    probably from text that was cut";
 
-/// Replaces each escaped surrogate that has no partner, which JSON readers refuse.
+/// What to tell a caller whose line needed [`replace_half_characters`].
+pub fn halved() -> String {
+    format!("the request is not valid UTF-8 or has {HALF_CHARACTER}; send whole characters")
+}
+
+/// Replaces half characters, which JSON readers refuse: bytes that are not UTF-8, and
+/// escaped surrogates without a partner.
 ///
-/// Returns `None` if there is none. The copy is only good for finding out who sent it.
+/// Returns `None` if there are none. The copy is only good for finding out who sent it.
 pub fn replace_half_characters(line: &[u8]) -> Option<Vec<u8>> {
-    let unit = |at: usize| {
+    let text = String::from_utf8_lossy(line);
+    let mut changed = matches!(text, Cow::Owned(_));
+    let mut fixed = text.into_owned().into_bytes();
+    let unit = |line: &[u8], at: usize| {
         let digits = line.get(at..at + 6)?.strip_prefix(b"\\u")?;
         u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
     };
-    let mut fixed = line.to_vec();
-    let mut changed = false;
     let mut at = 0;
-    while at < line.len() {
-        at += match unit(at) {
-            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+    while at < fixed.len() {
+        at += match unit(&fixed, at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(&fixed, at + 6), Some(0xDC00..=0xDFFF)) => 12,
             Some(0xD800..=0xDFFF) => {
                 fixed[at..at + 6].copy_from_slice(b"\\uFFFD");
                 changed = true;
                 6
             }
-            _ if line[at] == b'\\' => 2,
+            _ if fixed[at] == b'\\' => 2,
             _ => 1,
         };
     }
@@ -84,14 +99,19 @@ pub fn replace_half_characters(line: &[u8]) -> Option<Vec<u8>> {
 pub fn serve(
     input: impl Read,
     mut output: impl Write,
-    max: usize,
+    limits: Limits,
     eager: bool,
     mut answer: impl FnMut(Option<&[u8]>) -> Option<Vec<u8>>,
-) -> io::Result<()> {
+) -> Result<(), Stop> {
+    // A low limit for texts does not count here, because a line that is too long gets an
+    // answer without its id.
+    let max = longest(limits.max_input.max(Limits::default().max_input));
     let mut input = BufReader::with_capacity(64 << 10, input);
     let mut pending = Vec::new();
     loop {
-        let reply = match read_line(&mut input, max)? {
+        let line = read_line(&mut input, max)
+            .map_err(|error| Stop::cannot_read("standard input", &error))?;
+        let reply = match line {
             Line::End => break,
             Line::Text(line) if line.trim_ascii().is_empty() => None,
             Line::Text(line) => answer(Some(&line)),
@@ -108,4 +128,21 @@ pub fn serve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Line, read_line};
+
+    #[test]
+    fn a_line_that_is_too_long_is_skipped_to_its_end() {
+        let mut input = &b"abcd\nabc\n\nabcde"[..];
+        let mut read = || match read_line(&mut input, 3).unwrap() {
+            Line::End => "end".into(),
+            Line::Text(line) => String::from_utf8(line).unwrap(),
+            Line::TooLong => "too long".into(),
+        };
+        let lines: [String; 6] = std::array::from_fn(|_| read());
+        assert_eq!(lines, ["too long", "abc", "", "too long", "end", "end"]);
+    }
 }

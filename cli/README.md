@@ -25,8 +25,11 @@ strfence help clamp
 ```
 
 Add `--json` for the whole result. Add `--null` to end each piece with a NUL byte, which
-keeps pieces exact in scripts. Text that contains a NUL byte itself needs `--json`. Exit codes are 0 for success, 2 for a wrong call and 1 for
-any other failure.
+keeps pieces exact in scripts. Text that contains a NUL byte itself needs `--json`. Exit
+codes are 0 for success, 2 for a wrong call and 1 for any other failure.
+
+No character is ever cut in half. A flag, a joined emoji or a letter with a separate accent
+is several characters, though, so `clamp` and `chunk` can cut between them.
 
 ## With an AI assistant
 
@@ -42,7 +45,8 @@ assistants accept this configuration:
 ```
 
 It supports protocol versions 2026-07-28, 2025-11-25 and 2025-06-18. Every command is one
-tool, with `strfence_` in front of its name. A mistake in a call is returned to the model with what to change.
+tool, with `strfence_` in front of its name. A mistake in a call is returned to the model
+with what to change.
 
 ## From other software
 
@@ -53,10 +57,23 @@ of at most 64 bits:
 ```json
 {"id": 1, "command": "clamp", "text": "café!", "args": {"max_bytes": 4}}
 {"id":1,"ok":true,"result":{"text":"caf","truncated":true,"original_bytes":6}}
+{"id": 2, "command": "clamp", "text": "café!"}
+{"id":2,"ok":false,"error":{"kind":"usage","message":"give exactly one of max_bytes, max_chars and max_utf16"}}
 ```
 
+A bad request does not stop the others. Its `id` is null if it could not be read. The
+`kind` of an error is one of these:
+
+| Kind | Meaning |
+| --- | --- |
+| `usage` | The request is wrong, and the message says what to change |
+| `limit` | The text or the result is too large |
+| `contract` | A plugin broke one of the rules below |
+| `internal` | A command crashed, or a plugin program stopped or took too long |
+
 `strfence list --json` describes every command in full. Rust, C and Python programs should
-call the library instead, which is much faster.
+call the library instead, which is much faster. Only Rust has `code-blocks` there so far
+(`markdown_segments`).
 
 ## Plugins
 

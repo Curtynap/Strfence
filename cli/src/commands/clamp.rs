@@ -29,8 +29,10 @@ static SPEC: Spec = Spec {
     summary: "Shorten text to fit a limit, without cutting a character in half.",
     description: "Shorten text to fit a limit and drop the rest. Give exactly one of \
         max_bytes, max_chars or max_utf16. The result, including the suffix, never exceeds \
-        the limit, and no character is cut in half. Text that already fits is returned \
-        unchanged, but the suffix must fit the limit even then. To keep all of the text in several pieces, use chunk instead.",
+        the limit, and no character is cut in half. A flag, a joined emoji or a letter with a \
+        separate accent is several characters, so it can be cut between them. Text that \
+        already fits is returned unchanged, but the suffix must fit the limit even then. To \
+        keep all of the text in several pieces, use chunk instead.",
     args: &[
         limit(
             "max_bytes",
