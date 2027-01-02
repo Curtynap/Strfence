@@ -41,7 +41,8 @@ fn a_bad_description_is_refused_at_the_start() {
         ("required-default", "cannot have a default"),
         ("no-result", "needs a result"),
         ("esc-description", "without control characters"),
-        ("start-error", "misbehave\": the model is missing"),
+        // Right after the program's path, which ends in `.exe` on Windows.
+        ("start-error", "\": the model is missing"),
     ] {
         fails(&run(mode, &["list"], ""), 1, message);
     }
