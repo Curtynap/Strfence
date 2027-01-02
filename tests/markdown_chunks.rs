@@ -201,6 +201,46 @@ fn breaks_keep_blocks_and_headings_together() {
 }
 
 #[test]
+fn a_word_that_fits_in_the_next_chunk_is_not_split() {
+    for (input, limit, expected) in [
+        (
+            "Read this:\nhttps://example.com/guide/start\n",
+            32,
+            &["Read this:\n", "https://example.com/guide/start\n"][..],
+        ),
+        // One byte too long for a chunk of its own.
+        (
+            "Read this:\nhttps://example.com/guide/start\n",
+            30,
+            &["Read this:\nhttps://example.com", "/guide/start\n"],
+        ),
+        (
+            "> Read this:\n> https://example.com/guide/start\n",
+            40,
+            &["> Read this:\n", "> https://example.com/guide/start\n"],
+        ),
+        // Text without spaces is still cut to fill a chunk, but next to a link, not in it.
+        (
+            "说明\n世界的文章和消息世界的文章和消息\n",
+            40,
+            &["说明\n世界的文章和消息世界的", "文章和消息\n"],
+        ),
+        (
+            "请看：https://example.com/guide/start\n",
+            36,
+            &["请看：", "https://example.com/guide/start\n"],
+        ),
+        (
+            "Docs\nexample.com/guide世界的文章\n",
+            22,
+            &["Docs\nexample.com/guide", "世界的文章\n"],
+        ),
+    ] {
+        assert_eq!(split(input, limit), expected, "{input:?}, limit {limit}");
+    }
+}
+
+#[test]
 fn headings_tables_and_last_words_are_not_stranded() {
     for (input, limit, expected) in [
         // A section heading goes with its first subheading.
@@ -530,7 +570,7 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
     (
         "10. </pre>\n\n\tb c***",
         10,
-        &["10. <", "10. /p", "10. re>\n\n", "10.\n\tb ", "c***"],
+        &["10. </pre>", "\n\n\tb c***"],
     ),
     ("\n><!--\r\n-   \\", 6, &["\n", "><!--", "\r\n", "-   \\"]),
     ("10. \\\r\n<!--\t🦀", 5, &["10. \\", "\r\n", "<!--\t", "🦀"]),
@@ -540,7 +580,7 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
         &["\t10. ", "-->", "<!--\r\nb ca"],
     ),
     ("a\n-->", 4, &["a\n", "-->"]),
-    ("a\na```", 5, &["a\na``", "`"]),
+    ("a\na```", 5, &["a\n", "a```"]),
     ("- \n\t-->\n", 4, &["- \n", "\t-->", "\n"]),
     ("<b\n|\r\n===\n", 6, &["<b\n|\r\n", "===\n"]),
     ("- <b\t\n10. ", 9, &["- <b\t\n", "10. "]),
@@ -621,9 +661,18 @@ const SMALL_CASES: &[(&str, usize, &[&str])] = &[
     ("<b>\n\t<b>", 5, &["<b>\n\t", "<b>"]),
     ("\\\na\r\n\ta", 5, &["\\\n", "a\r\n\ta"]),
     ("b c\n\t\\", 4, &["b c\n", "\t\\"]),
-    ("- <!--\n\n", 6, &["- <", "- !", "- --\n\n"]),
+    ("- <!--\n\n", 6, &["- <!--", "\n\n"]),
     ("- \\# xa\n  - ", 6, &["- \\# ", "xa\n", "  - "]),
     ("a\n\t* \\", 4, &["a\n\t*", " \\"]),
+    (
+        "\\\n```\n\n```~~~",
+        12,
+        &["\\\n", "```\n\n```", "```\n```~\n```", "```\n~~\n```"],
+    ),
+    ("`<!--\n---", 7, &["`", "<!--\n", "---"]),
+    ("a\né<b>", 5, &["a\n", "é<b>"]),
+    ("`\na`é", 5, &["`\n", "a`é"]),
+    ("é</b>", 4, &["é", "</b>"]),
     (
         "3456789\n- > 3) 1.\r\n    >\r  >     ` \n\n    a",
         24,
