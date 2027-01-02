@@ -11,7 +11,7 @@ use pyo3::types::{PyBytes, PyMemoryView, PySlice, PyString};
 use strfence::markdown::MarkdownChunk as CoreMarkdownChunk;
 
 use crate::error::{ReadError, utf8_error_to_py};
-use crate::input::{copy_str, validate_1d_u8_buffer_for_slice};
+use crate::input::validate_1d_u8_buffer_for_slice;
 
 /// Decodes valid UTF-8 into a new `str`, raising `MemoryError` where `PyString::new` panics.
 pub(crate) fn new_py_str<'py>(py: Python<'py>, utf8: &[u8]) -> PyResult<Bound<'py, PyString>> {
@@ -36,17 +36,12 @@ pub(crate) fn new_py_bytes<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'
 
 /// Internal storage for retained UTF-8 prefix text without copying huge immutable inputs.
 pub enum RetainedText {
-    /// Unmodified original Python `str` (zero copy).
+    /// The original `str` if it was not cut, or a new one.
     PyStr(Py<PyString>),
     /// Prefix slice of an immutable `bytes` object; decoded lazily on `.text` access.
     BytesPrefix {
         bytes: Py<PyBytes>,
         end: usize,
-        cached: OnceLock<Py<PyString>>,
-    },
-    /// Owned UTF-8 prefix snapshot (used for truncated `str` or mutable/releasable buffers).
-    Owned {
-        text: Box<str>,
         cached: OnceLock<Py<PyString>>,
     },
 }
@@ -58,10 +53,6 @@ impl fmt::Debug for RetainedText {
             Self::BytesPrefix { end, .. } => f
                 .debug_struct("RetainedText::BytesPrefix")
                 .field("end", end)
-                .finish_non_exhaustive(),
-            Self::Owned { text, .. } => f
-                .debug_struct("RetainedText::Owned")
-                .field("len", &text.len())
                 .finish_non_exhaustive(),
         }
     }
@@ -79,11 +70,11 @@ impl RetainedText {
         py_str: Py<PyString>,
         s: &str,
         end: usize,
-    ) -> Result<Self, ReadError> {
+    ) -> PyResult<Self> {
         if end == s.len() && py_str.bind(py).is_exact_instance_of::<PyString>() {
             Ok(Self::PyStr(py_str))
         } else {
-            Ok(Self::from_owned_string(copy_str(&s[..end])?))
+            Self::copy(py, &s[..end])
         }
     }
 
@@ -92,7 +83,7 @@ impl RetainedText {
         py: Python<'_>,
         py_bytes: Py<PyBytes>,
         end: usize,
-    ) -> Result<Self, ReadError> {
+    ) -> PyResult<Self> {
         let slice = py_bytes.as_bytes(py);
         if (end > Self::BYTES_BORROW_THRESHOLD || (end == slice.len() && end > 0))
             && py_bytes.bind(py).is_exact_instance_of::<PyBytes>()
@@ -106,15 +97,12 @@ impl RetainedText {
             // SAFETY: `end` was clamped from validated UTF-8 at a scalar boundary, and a `bytes`
             // object never changes.
             let prefix = unsafe { core::str::from_utf8_unchecked(&slice[..end]) };
-            Ok(Self::from_owned_string(copy_str(prefix)?))
+            Self::copy(py, prefix)
         }
     }
 
-    pub fn from_owned_string(text: String) -> Self {
-        Self::Owned {
-            text: text.into_boxed_str(),
-            cached: OnceLock::new(),
-        }
+    pub fn copy(py: Python<'_>, text: &str) -> PyResult<Self> {
+        Ok(Self::PyStr(new_py_str(py, text.as_bytes())?.unbind()))
     }
 
     pub fn to_py_str(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
@@ -126,14 +114,6 @@ impl RetainedText {
                 }
                 let raw = &bytes.as_bytes(py)[..*end];
                 let py_str = new_py_str(py, raw)?.unbind();
-                let _ = cached.set(py_str.clone_ref(py));
-                Ok(cached.get().map_or(py_str, |s| s.clone_ref(py)))
-            }
-            Self::Owned { text, cached } => {
-                if let Some(s) = cached.get() {
-                    return Ok(s.clone_ref(py));
-                }
-                let py_str = new_py_str(py, text.as_bytes())?.unbind();
                 let _ = cached.set(py_str.clone_ref(py));
                 Ok(cached.get().map_or(py_str, |s| s.clone_ref(py)))
             }
@@ -149,7 +129,6 @@ impl RetainedText {
                 // object, which never changes.
                 Ok(unsafe { core::str::from_utf8_unchecked(raw) })
             }
-            Self::Owned { text, .. } => Ok(text),
         }
     }
 }

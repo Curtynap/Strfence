@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### The `strfence` program, and code blocks by language
+
 - **Command line, MCP server and plugins (`cli/`):** the `strfence` program offers
   `clamp`, `chunk`, `code-blocks`, `measure` and `inspect` in a terminal, to other
   programs as JSON lines (`batch`) and to AI assistants (`mcp`). Plugins in Rust or
@@ -11,6 +13,37 @@
   code. Each `CodeBlock` gives its language tag as written, looks it up in a
   table that the caller owns, and writes its exact code without list or quote
   markers. There is no built-in list of languages.
+
+### Markdown chunks keep links whole
+
+- `chunk_str_markdown` no longer splits a word that would fit whole in the next
+  chunk. A link on a line of its own could be cut in two to fill a chunk, which
+  broke it in both. Text without spaces, such as Chinese, is still cut where the
+  limit falls.
+
+### Faster character limits
+
+- `clamp_str_chars` and its `clamp_utf8_chars` and `*_for_suffix` forms skip whole
+  blocks of text instead of single characters. A limit of 2,000 characters takes
+  13 to 41 times fewer instructions.
+
+### `bindings/python/` is faster
+
+- **`truncate` and `truncate_chars`** cut a `str` by the characters that CPython
+  stores, without converting it to UTF-8 and back. `truncate(s, 256).text` on a
+  new string takes 1.3 to 4 times fewer instructions for 200 characters, 2 to 14
+  times fewer for 4,000, and 4 to 28 times fewer for 100,000.
+- **Other clamp functions and `write_*_into`** encode only the start that they can
+  keep of a longer non-ASCII `str`. Before, the first call encoded all of it, which
+  could also triple the memory of the string object.
+- An ASCII `str` takes the same time at any length, because the binding no longer
+  scans it.
+- Inputs under 2 KiB keep the GIL, because releasing it took longer than the
+  work, and a cut result builds its `text` once.
+- **`StreamClamper.finish()` can be repeated** if it ran out of memory.
+- **Tests:** new ones cover input limits that several reads exceed together,
+  every result field in comparisons and `repr`, and streams after their end. The
+  earlier GIL tests passed even if no scan released the GIL.
 
 ## V0.0.00402 · 2027-01-02
 

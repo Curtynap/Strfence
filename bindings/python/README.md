@@ -5,7 +5,7 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 ## Highlights
 
 - **Dual API (`str` + Buffer Protocol):** Every one-shot clamping, inspection, chunking, and encoding function and every incremental encoded writer (`JsonWriter`, `UrlWriter`, `XmlWriter`, `CStrWriter`, `BoundedWriter`) accepts `str` (using PEP 393 ASCII / cached UTF-8 fast paths) and 1D C-contiguous byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`). The byte-stream classes (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, and the binary `ChunkWriter`) accept byte buffers only and raise `TypeError` for `str`. Immutable inputs (`str`, `bytes`, and a `memoryview` of `bytes`) are read in place without copying the full payload; see [mutable inputs](#known-limitations) for the others. `chunk` and `chunk_markdown` copy every input except a plain `str` or `bytes`, because their iterators outlive the call. Non-contiguous, strided, multi-dimensional, or non-byte buffers are rejected cleanly with `BufferError`. So is a `ctypes` array; pass `memoryview(array).cast("B")` instead.
-- **GIL release:** Native UTF-8 validation, single-pass budget clamping, streaming pushes, and buffer writes release the GIL (`py.detach`).
+- **GIL release:** Native UTF-8 validation, single-pass budget clamping, streaming pushes, and buffer writes release the GIL (`py.detach`) for inputs of 2 KiB and more. For less, releasing it would take longer than the work.
 - **Fail-closed strict UTF-8 & privacy:**
   - Unpaired UTF-16 surrogates in `str` raise a payload-free `UnicodeEncodeError`.
   - Invalid UTF-8 in byte buffers raises `StrfenceUtf8Error` (a `ValueError` subclass) exposing `.valid_up_to: int` and `.error_len: int | None` without leaking input bytes in exception messages.
@@ -20,11 +20,16 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 
 ## Known limitations
 
-- **Non-ASCII `str` inputs convert through CPython's UTF-8 cache.** PEP 393
-  does not store non-ASCII strings as UTF-8, so the first use of such a string
-  encodes it once and CPython caches the UTF-8 form on the object. ASCII `str`
-  and `bytes` (also through a `memoryview`, except in `chunk` and
-  `chunk_markdown`) are read in place.
+- **Some functions encode a non-ASCII `str` in full.** CPython does not store
+  such strings as UTF-8 (PEP 393). `truncate`, `truncate_chars` and their
+  `_for_suffix` forms cut the string without encoding it, and the other clamp
+  functions and `write_*_into` encode only the start that they can keep. They
+  count and check the rest in every call. Inspection functions, `chunk`,
+  `chunk_markdown`, every `write`, and clamps whose limit could hold the whole
+  string encode all of it once, and CPython keeps the result in the object. ASCII
+  `str` and `bytes` (also through a `memoryview`, except in `chunk` and
+  `chunk_markdown`) are read in place, in the same time at any length for an
+  ASCII `str`.
 - **Mutable inputs are copied before they are validated.** Another thread can
   rewrite a `bytearray`, a `memoryview` of one, an `array.array('B')`, or an
   `mmap` while the GIL is released, and at any time on a free-threaded build.
