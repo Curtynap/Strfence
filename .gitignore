@@ -1,5 +1,6 @@
 /target/
 /dev/path-consumer/target/
+/dev/speed/target/
 /Cargo.lock
 __pycache__/
 *.py[cod]

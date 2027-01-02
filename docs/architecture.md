@@ -753,6 +753,14 @@ for borrowed slices counts input bytes covered by iteration. It does not
 measure copying, downstream processing or network transfer. Timing varies by
 machine. Allocation checks fail on any heap request during measurement.
 
+`dev/speed/` has cases for every kind of function in the crate and for the
+main C functions, with short and long texts and next to the standard library's
+way to do the same. `dev/speed.py` counts their instructions, because these
+hardly change with the load on a machine. A pull request fails the speed
+workflow if a case needs over 10 % and over 20 instructions more than at its
+merge base. For release tags, the workflow times the cases on x86-64 and ARM
+machines with Linux and macOS, and on Windows.
+
 The package manifest disables registry publishing. Before distribution,
 `dev/privacy.py` checks local paths, the Git index, full reachable history
 and members of release archives. A local pre-push hook examines destination

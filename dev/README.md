@@ -56,6 +56,36 @@ scratch=$(mktemp -d)
 RUSTUP_TOOLCHAIN=stable python3 -EB dev/benchmark_strfence.py --only clamp --output "$scratch/clamp"
 ```
 
+### Speed of every function
+
+The cases in `dev/speed/` call every kind of function in the crate, and the
+main C functions, with 30 bytes and with 4 KB of text. Each case checks its
+result first. A name with `/std` does the same with the standard library.
+
+`dev/speed.py` counts the instructions of one call, which other work on the
+machine hardly changes. With `--base`, it builds the same cases with the
+library of another revision too, and fails if a case needs over 10 % and over
+20 instructions more than there. A case is new if that library lacks the
+function or gives another result. On Linux, install Valgrind, whose count is
+exact. On macOS, two runs differ by less than 1 %.
+
+```sh
+python3 -EB dev/speed.py --base "$(git merge-base HEAD origin/develop)"
+cargo +stable run --release --offline --locked --manifest-path dev/speed/Cargo.toml --target-dir target/speed -- time
+python3 -EB dev/speed_python.py --site "$site"
+```
+
+The second command prints nanoseconds. Look at both when you tune a function,
+because fewer instructions can still take more time. A few times double from
+one run to the next, so repeat them. Only the times include the full cost of
+allocating memory, which most `/std` cases do. The third command compares the
+Python package with plain Python, where `pip install --target "$site"` has put
+a wheel.
+
+The [speed workflow](../.github/workflows/speed.yml) runs the first command
+for every pull request, and the second on five kinds of machines for every
+release tag and whenever someone starts it by hand.
+
 ### Platform benchmark and Windows instructions
 
 `benchmark_platform.py` times a compiler error and its repair in a scratch
@@ -105,7 +135,8 @@ reports two verified repairs, one for a cold build and one for a warm build.
   `clippy_json.py`, `verify_benchmark_archive.py`,
   `diagnostic-preview-trial.py`, `step-summary-trial.py`) and offline
   benchmark/qualification harnesses (`benchmark_strfence.py`,
-  `benchmark_platform.py`, `qualify_grouped_previews.py`).
+  `benchmark_platform.py`, `qualify_grouped_previews.py`, `speed.py`,
+  `speed_python.py`).
 - **Python 3.11+** with the standard library's `tomllib` supports manifest compatibility parsing
   (`cargo_compatibility.py`), deterministic showcase (`run_showcase.py`), and
   CI test runs (`run_tests.py --ci-jobs`).
@@ -152,6 +183,8 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | --- | --- |
 | `dev/benchmark_strfence.py` | Offline benchmark harness for `examples/strfence_bench.rs` and `examples/diagnostic_preview.rs` (single-shot, `--batch`, `--batch-size-bound`, `--stress-fields`, and counterbalanced `ABBABAAB` A/B comparisons). |
 | `dev/benchmark_platform.py` | Native platform Cargo workflow benchmark measuring first-error and verified-recovery timing on isolated path-consumer fixtures. |
+| `dev/speed.py` | Count the instructions of every case in `dev/speed/` with Valgrind or macOS's `time`, and fail on slowdowns against `--base REVISION`. |
+| `dev/speed_python.py` | Compare the Python package in `--site DIR` with plain Python on strings that were never used before. |
 | `dev/qualify_grouped_previews.py` | Qualify grouped preview delivery against real offline Cargo failures (`--rehearse` dry run supported). |
 | `dev/run_showcase.py` | Four-stage offline showcase covering truncation, reassembly, fragmented input and recovery. Produces byte-for-byte repeatable artifacts, checksums, and a sealed `.tar.gz` archive. |
 | `dev/verify_benchmark_archive.py` | Stream-oriented verifier for `ledger.json`-first `.tar.gz` archives pinned by an external SHA-256 digest. |
@@ -173,6 +206,7 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/test_privacy.py` | Synthetic checks for private content, filenames, archive members and sanitized reports. |
 | `dev/test_qualify_grouped_previews.py` | Tests for `qualify_grouped_previews.py` qualification and `--rehearse`. |
 | `dev/test_showcase.py` | Tests for `run_showcase.py` fail-closed guards, 2-run byte-for-byte repeatability, and `--renderer`. |
+| `dev/test_speed.py` | Tests for `speed.py` counting, comparison rule, table and older libraries, for `speed_python.py`, and for the safety of the speed workflow. |
 | `dev/test_step_summary_trial.py` | Tests for `step-summary-trial.py` budget reservation and export modes. |
 | `dev/test_verification_entrypoints.py` | Verification commands, CI workflow, package link integrity and repository privacy checks. |
 | `dev/test_verify_benchmark_archive.py` | Tests for `verify_benchmark_archive.py` receipt validation, header memory release, and tamper rejection. |
@@ -195,3 +229,13 @@ python -c "import sys; sys.path.insert(0, 'dev'); from cargo_diagnostic import s
 | `dev/path-consumer/Cargo.lock` | Locked dependency graph for offline `--locked` verification. |
 | `dev/path-consumer/src/main.rs` | Minimal `#![forbid(unsafe_code)]` binary using `strfence::clamp_utf8`. |
 | `dev/path-consumer/tests/clamp_allocations.rs` | Counts allocation requests during core operations on valid and malformed inputs, including 1 MiB cases. |
+
+### Separate Cargo crate with the speed cases
+
+| File | Purpose |
+| --- | --- |
+| `dev/speed/Cargo.toml` | Separate Cargo package with the crate and `strfence-ffi` as path dependencies. |
+| `dev/speed/Cargo.lock` | Locked dependency graph for offline `--locked` builds. |
+| `dev/speed/src/main.rs` | The `speed` program: `list`, `run CASE COUNT` and `time`. |
+| `dev/speed/src/cases.rs` | The table of functions and texts. Functions in one group have to give the same result. |
+| `dev/speed/src/reuse.rs` | The allocator for `dev/speed.py`, which makes counts repeat on macOS. |

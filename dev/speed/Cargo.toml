@@ -1,0 +1,18 @@
+[package]
+name = "strfence-speed"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[[bin]]
+name = "speed"
+path = "src/main.rs"
+
+[features]
+# Counts that repeat, see src/reuse.rs.
+reuse = []
+
+[dependencies]
+strfence = { path = "../..", features = ["std"] }
+strfence-ffi = { path = "../../bindings/c" }

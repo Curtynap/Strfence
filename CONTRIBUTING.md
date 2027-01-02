@@ -67,7 +67,7 @@ are responsible for every line you submit. Read
 | `examples/` | Packaged `diagnostic_preview` CLI (`--batch`), `chunk_bench`, and `strfence_bench` |
 | [`bindings/c/`](bindings/c/README.md) | Standalone zero-dependency C99/C11 FFI crate (`strfence-ffi`), header [`bindings/c/include/strfence.h`](bindings/c/include/strfence.h), Rust FFI tests, and C smoke suite |
 | [`bindings/python/`](bindings/python/README.md) | Standalone PyO3 Python bindings (`strfence-py` / `strfence`), `.pyi` type stubs, and `unittest` suite |
-| `dev/` | Offline showcase, Cargo/Clippy capture helpers, `path-consumer` zero-alloc fixture, and privacy scanner |
+| `dev/` | Offline showcase, Cargo/Clippy capture helpers, `path-consumer` zero-alloc fixture, speed cases, and privacy scanner |
 
 ## Design constraints
 
@@ -87,6 +87,8 @@ are responsible for every line you submit. Read
 - Measure speed changes on comparable inputs and keep the allocation tests
   passing. Avoid adding panic paths to hot loops or inhibiting vectorization
   of UTF-8 validation. The test suites and benchmarks must run offline.
+- Look for slowdowns before a pull request, on macOS or on Linux with Valgrind:
+  `python3 -EB dev/speed.py --base "$(git merge-base HEAD origin/develop)"`.
 
 ## Before your first push
 
@@ -148,9 +150,11 @@ cargo +1.85.0 test --release --offline --locked --manifest-path dev/path-consume
 
 cargo +stable fmt --all --check
 cargo +stable fmt --manifest-path dev/path-consumer/Cargo.toml --check
+cargo +stable fmt --manifest-path dev/speed/Cargo.toml --check
 cargo +stable clippy --offline --all-targets --no-default-features -- -D warnings -D clippy::pedantic
 cargo +stable clippy --offline --all-targets --all-features -- -D warnings -D clippy::pedantic
 cargo +stable clippy --offline --locked --manifest-path dev/path-consumer/Cargo.toml --target-dir target/path-consumer --all-targets -- -D warnings -D clippy::pedantic
+cargo +stable clippy --offline --locked --manifest-path dev/speed/Cargo.toml --target-dir target/speed --all-targets --all-features -- -D warnings -D clippy::pedantic
 ```
 
 ### C99/C11 FFI bindings (`bindings/c`)

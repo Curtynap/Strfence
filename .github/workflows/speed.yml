@@ -1,0 +1,71 @@
+name: Speed
+
+"on":
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags: ["V*"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Compare instructions with the merge base
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install stable Rust and Valgrind
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends valgrind
+      # The checkout is the pull request merged into its target branch, so the merge base is
+      # the tip of that branch, and only this change can make a difference.
+      - name: Count the instructions of every case
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          base=$(git merge-base HEAD "origin/$GITHUB_BASE_REF")
+          python3 -EB dev/speed.py --base "$base" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  time:
+    name: Time (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Time every case
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) processor=$(lscpu | sed -n 's/^ *Model name: *//p') ;;
+            macOS) processor=$(sysctl -n machdep.cpu.brand_string) ;;
+            Windows) processor=$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name') ;;
+          esac
+          {
+            printf '%s, %s\n\n' "${processor%$'\r'}" "$(rustc +stable --version)"
+            cargo +stable run --quiet --release --offline --locked --manifest-path dev/speed/Cargo.toml --target-dir target/speed -- time
+          } | tee -a "$GITHUB_STEP_SUMMARY"
