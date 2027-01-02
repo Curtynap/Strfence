@@ -58,14 +58,16 @@ representative at an online or offline event.
 
 ## Enforcement
 
-Collaborators can report abuse or harassment to the repository owner
-through an established private channel. Keep personal details out of issues
-and pull requests. The owner will handle complaints promptly and fairly.
+Report abuse or harassment to GitHub with its
+[report abuse or spam][report-abuse] tools. GitHub staff handle those reports
+independently of this project, so this is also the route for a report that
+involves the repository owner.
 
-Outside conduct reporting is closed pending a confidential contact and an
-independent escalation route for reports involving the owner. Do not send
-conduct reports through the vulnerability form. The project will remain
-private until reporting routes are available.
+If you already have a private channel to the repository owner, you can use that
+as well. The owner will handle complaints promptly and fairly. This project has
+not published its own confidential contact yet. Until it does, please do not
+put the details of a conduct report in an issue, a pull request or the
+vulnerability form.
 
 All community leaders are obligated to respect the privacy and security of the
 reporter of any incident.
@@ -125,6 +127,7 @@ version 2.1, available at
 Community Impact Guidelines were adapted from
 [Mozilla's code of conduct enforcement guidelines][mozilla-coc].
 
+[report-abuse]: https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam
 [homepage]: https://www.contributor-covenant.org
 [v2.1]: https://www.contributor-covenant.org/version/2/1/code_of_conduct.html
 [mozilla-coc]: https://github.com/mozilla/diversity
