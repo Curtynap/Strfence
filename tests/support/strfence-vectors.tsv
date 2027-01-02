@@ -128,7 +128,7 @@
 #   first_bare_cr -> found   contains_bidi_control contains_unsafe_display_control
 #   contains_line_separator_control contains_bare_cr -> found
 #   is_bidi_control is_unsafe_display_control is_line_separator_control: input_hex is one scalar -> result
-# records: 416
+# records: 418
 truncate_utf8	636166c3a921	max_bytes=4	-	text=636166;original_len=6;dropped_bytes=3;was_truncated=true	OK	-
 truncate_utf8	636166c3a921	max_bytes=6	-	text=636166c3a921;original_len=6;dropped_bytes=0;was_truncated=false	OK	-
 truncate_utf8	636166c3a921	max_bytes=0	-	text=-;original_len=6;dropped_bytes=6;was_truncated=true	OK	-
@@ -455,6 +455,8 @@ chunk_utf8_markdown	466972737420706172742e0a0a2323204e6578740a0a4d6f726520746578
 chunk_str_markdown	6f6e652074776f20746872656520666f7572206669766520736978	max_bytes=12	-	chunks=6f6e652074776f20|746872656520666f757220|6669766520736978;bodies=6f6e652074776f20|746872656520666f757220|6669766520736978;reopens=false|false|false;closes=false|false|false	OK	-
 chunk_utf8_markdown	c3a9c3a9c3a9	max_bytes=3	-	chunks=c3a9|c3a9|c3a9;bodies=c3a9|c3a9|c3a9;reopens=false|false|false;closes=false|false|false	OK	-
 chunk_str_markdown	3e20412071756f746564206c696e65207468617420697320746f6f206c6f6e672e0a	max_bytes=20	-	chunks=3e20412071756f746564206c696e652074686174|3e2020697320746f6f206c6f6e672e0a;bodies=3e20412071756f746564206c696e652074686174|20697320746f6f206c6f6e672e0a;reopens=false|false;closes=false|false	OK	-
+chunk_utf8_markdown	477265617420776f726b2065766572796f6e6520f09f8e892073656520796f7520736f6f6e	max_bytes=11	-	chunks=477265617420776f726b20|65766572796f6e6520|f09f8e892073656520|796f7520736f6f6e;bodies=477265617420776f726b20|65766572796f6e6520|f09f8e892073656520|796f7520736f6f6e;reopens=false|false|false|false;closes=false|false|false|false	OK	-
+chunk_str_markdown	312e2052656164207468652077686f6c652066696c6520616e64207468656e20736f72742069740a322e20436c6f73652069740a332e2053746f700a	max_bytes=36	-	chunks=312e2052656164207468652077686f6c652066696c6520616e64207468656e20|312e20736f72742069740a322e20436c6f73652069740a332e2053746f700a;bodies=312e2052656164207468652077686f6c652066696c6520616e64207468656e20|736f72742069740a322e20436c6f73652069740a332e2053746f700a;reopens=false|false;closes=false|false	OK	-
 chunk_str_markdown	61f09fa680	max_bytes=3	-	-	LIMIT_TOO_SMALL	1,4,3
 chunk_str_markdown	6060600a61626364656667680a6060600a	max_bytes=11	-	-	LIMIT_TOO_SMALL	0,12,11
 clamp_utf8_markdown	6f6e652074776fff	max_bytes=4	-	-	INVALID_UTF8	7,1,false

@@ -266,8 +266,8 @@ assert_eq!(
 
 ## Split Markdown into messages
 
-`chunk_str_markdown` returns pieces that each render correctly on their own.
-Here the limit falls inside a code block:
+`chunk_str_markdown` returns pieces that each render on their own. Here the limit
+falls inside a code block:
 
 ```rust
 use strfence::markdown::chunk_str_markdown;
@@ -312,8 +312,11 @@ for segment in markdown_segments("Run:\n\n> ```py\n> print(1)\n> ```\n") {
 }
 ```
 
-The scanner follows the CommonMark rules for blocks. It does not repair
-emphasis, links or inline code when a long paragraph has to be cut.
+The scanner follows the CommonMark rules for blocks. A chunk that starts inside
+a list item repeats the list marker when its text would otherwise read as
+something else, such as code. Emphasis, links and inline code are not repaired
+when a long paragraph has to be cut, and neither is an HTML block longer than a
+chunk. The function's documentation lists these exceptions.
 
 ## Chunk a live stream
 
@@ -422,7 +425,8 @@ core crate's zero-dependency guarantees (`publish = false` for both wrappers):
   locked `Cargo.lock`) extension (`strfence._strfence`, built with `maturin`
   or `pip wheel` against `strfence = { path = "../.." }`, targeting CPython
   3.9–3.14 including free-threaded 3.14t) with PEP 561 typing metadata
-  (`py.typed` and `__init__.pyi`) and license files inside every wheel.
+  (`py.typed` and a stub file for each module) and license files inside every
+  wheel.
   Accepts `str` (PEP 393 fast paths) and 1D C-contiguous byte buffers
   (`bytes`, `bytearray`, `memoryview`, `array.array('B')`), reads immutable
   input in place and copies mutable input before validating it, releases the GIL
@@ -467,12 +471,12 @@ strfence = { git = "https://github.com/Curtynap/Strfence", branch = "main" }
 Cargo records the exact commit in `Cargo.lock`, so the version you build only
 changes when you run `cargo update`.
 
-The latest tagged release is `V0.0.00401` (Cargo `0.0.401`). To stay on it, pin
+The latest tagged release is `V0.0.00402` (Cargo `0.0.402`). To stay on it, pin
 the tag instead of the branch:
 
 ```toml
 [dependencies]
-strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.00401" }
+strfence = { git = "https://github.com/Curtynap/Strfence", tag = "V0.0.00402" }
 ```
 
 Anything listed under "Unreleased" in the [changelog](CHANGELOG.md) is newer

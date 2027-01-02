@@ -99,12 +99,14 @@ whole-input validation.
   `MarkdownPiece` or `MarkdownChunk` borrows its `body()` from the input. Its
   `Display` and `write_into` output adds what the cut needs: a closing fence, and
   for a chunk the reopened fence with its info string and the list markers and
-  `>` in front of it. `rendered_len()` includes those bytes and never exceeds the
-  budget. Input that fits is returned unchanged, even with an open fence.
+  `>` in front of it. A chunk that starts inside a list item compares how its text
+  reads with and without the item, and repeats the marker only if they differ.
+  `rendered_len()` includes those bytes and never exceeds the budget. Input that fits is returned unchanged, even with an open fence.
   Chunking checks the whole input when it is called, so every error comes before
-  the first chunk. `clamp_str_markdown` reads only the bytes near the budget, and
-  chunking takes time proportional to the input. `markdown_segments` uses the same
-  scanner to separate prose from fenced code, with each block's language tag.
+  the first chunk. An eighth of each chunk is left for the document's own text, so a
+  hostile fence cannot multiply the output. `clamp_str_markdown` reads only the
+  bytes near the budget, and chunking takes time proportional to the input. `markdown_segments` uses
+  the same scanner to separate prose from fenced code, with each block's language tag.
 - For RFC 8259 JSON-escaped budgets, `strfence::json` computes the exact
   tightest UTF-8 prefix fitting `max_escaped_bytes` in a single
   `O(max_escaped_bytes)` pass (with optional suffix reservation) and streams
@@ -335,8 +337,9 @@ standalone wrapper crates under `bindings/` (`publish = false`):
   byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`);
   the byte-stream classes take byte buffers only. It releases the GIL
   (`py.detach`) across validation, clamping, writing, and streaming pushes.
-  `str`, `bytes`, and a `memoryview` of `bytes` are read in place. Every other
-  exporter can be rewritten by another thread meanwhile, so
+  `str`, `bytes`, and a `memoryview` of `bytes` are read in place; only `chunk()`
+  and `chunk_markdown()`, whose iterators outlive the call, copy a `memoryview`.
+  Every other exporter can be rewritten by another thread meanwhile, so
   `bindings/python/src/input.rs` copies it into private memory and validates only
   the copy; no unchecked `&str` is ever built over memory that Python code can
   still write. The binding retains large immutable `bytes` prefixes without copying

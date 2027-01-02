@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Command line, MCP server and plugins (`cli/`):** the `strfence` program offers
+  `clamp`, `chunk`, `code-blocks`, `measure` and `inspect` in a terminal, to other
+  programs as JSON lines (`batch`) and to AI assistants (`mcp`). Plugins in Rust or
+  any other language add commands through one interface that checks their
+  description, arguments and results.
+- **Code blocks by language:** `markdown_segments` separates prose from fenced
+  code. Each `CodeBlock` gives its language tag as written, looks it up in a
+  table that the caller owns, and writes its exact code without list or quote
+  markers. There is no built-in list of languages.
+
+## V0.0.00402 · 2027-01-02
+
+Sixth official GitHub release. It adds Markdown previews and chunks to the crate
+and to both bindings. The Cargo package version is `0.0.402`, and registry
+publishing remains disabled.
+
 ### Markdown
 
 - **Previews that still render:** the new `markdown` module cuts Markdown to a
@@ -13,18 +29,11 @@
 - **Chunks that render on their own:** `chunk_str_markdown` and
   `chunk_utf8_markdown` split a document into messages of at most `max_bytes`. A
   code block that has to be split is closed in one chunk and reopened in the
-  next, with its info string and inside the same list item or quote. The bodies
-  of all chunks joined are the input. Every error comes before the first chunk,
-  and `MarkdownChunkError::LimitTooSmall` names the smallest limit that works.
-- **Command line, MCP server and plugins (`cli/`):** the `strfence` program offers
-  `clamp`, `chunk`, `code-blocks`, `measure` and `inspect` in a terminal, to other
-  programs as JSON lines (`batch`) and to AI assistants (`mcp`). Plugins in Rust or
-  any other language add commands through one interface that checks their
-  description, arguments and results.
-- **Code blocks by language:** `markdown_segments` separates prose from fenced
-  code. Each `CodeBlock` gives its language tag as written, looks it up in a
-  table that the caller owns, and writes its exact code without list or quote
-  markers. There is no built-in list of languages.
+  next, with its info string and inside the same list item or quote. A chunk that
+  starts inside a list item repeats the list marker when its text would otherwise
+  read as something else, such as code. The bodies of all chunks joined are the
+  input. Every error comes before the first chunk, and
+  `MarkdownChunkError::LimitTooSmall` names the smallest limit that works.
 - **`bindings/c/`:** `strfence_markdown_clamp` and
   `strfence_markdown_clamp_for_suffix` plan a preview, and
   `strfence_markdown_write_into` and `strfence_markdown_write_into_for_suffix`
@@ -36,10 +45,21 @@
   `clamp_markdown_for_suffix` and `chunk_markdown`. Results have the rendered
   `text` and the `body` taken from the input. `LimitTooSmallError` has `offset`,
   `required` and `limit`.
-- **Tests:** the shared vector file has 33 Markdown records over six new
-  operations, 416 over 69 in all, and the expected output of each new one is
+- **Tests:** the shared vector file has 35 Markdown records over six new
+  operations, 418 over 69 in all, and the expected output of each new one is
   written by hand or follows from the rules that the oracle checks. The property
   suite and the allocation tests cover both functions.
+
+### Fixed in `bindings/python/`
+
+- **Text that could not be delivered is no longer lost without notice:** if
+  Python runs out of memory while `StreamChunker` or `ChunkWriter.recover()`
+  hands over text that has already left the chunker, every later call raises
+  `MemoryError` too. Before, a caller that handled the error could finish the
+  stream without learning that a chunk was missing.
+- **Importing in a second interpreter** of the same process raises
+  `ImportError`. It used to raise `PanicException`, which `except Exception`
+  does not catch.
 
 ## V0.0.00401 · 2027-01-01
 

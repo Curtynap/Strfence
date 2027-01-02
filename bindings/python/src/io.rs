@@ -431,10 +431,10 @@ impl ChunkWriter {
         if self.sink_error.is_some() {
             return Ok(None);
         }
-        match self.core.recover()? {
-            Some(text) => Ok(Some(new_py_str(py, text.as_bytes())?.unbind())),
-            None => Ok(None),
-        }
+        let text = self.core.recover()?;
+        text.map(|text| new_py_str(py, text.as_bytes()).map(Bound::unbind))
+            .transpose()
+            .map_err(|err| self.core.lose_output(err))
     }
 
     /// Finalizes the stream (like `finish`) and marks the writer closed even on failure.

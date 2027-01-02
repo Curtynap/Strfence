@@ -16,7 +16,6 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 use pyo3::wrap_pyfunction;
-use pyo3::wrap_pymodule;
 
 use error::ReadError;
 use input::{extract_suffix, run_clamp, run_inspect, run_write_into};
@@ -900,18 +899,7 @@ mod markdown {
         data: &Bound<'_, PyAny>,
         max_bytes: usize,
     ) -> PyResult<MarkdownClampResult> {
-        run_clamp(
-            py,
-            data,
-            max_bytes,
-            |s, _is_ascii| markdown_parts(&strfence::markdown::clamp_str_markdown(s, max_bytes)),
-            |bytes| {
-                let piece = strfence::markdown::clamp_utf8_markdown(bytes, max_bytes)?;
-                Ok(markdown_parts(&piece))
-            },
-            build_markdown_clamp_result,
-        )?
-        .map_err(|err| err.into_py(py))
+        clamp_markdown_for_suffix(py, data, max_bytes, 0)
     }
 
     /// Clamps Markdown like `clamp_markdown`, reserving `suffix_bytes` only when the input is
@@ -1393,43 +1381,45 @@ mod hygiene {
     }
 }
 
+/// A module, not a function, so that its submodules report a failed import as an `ImportError`.
+/// `wrap_pymodule!` would panic, for example in a second interpreter.
 #[pymodule]
-fn _strfence(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    error::register_exceptions(m)?;
-    results::register_results(m)?;
-    stream::register_stream(m)?;
-    io::register_chunk_writer(m)?;
-    m.add_function(wrap_pyfunction!(truncate, m)?)?;
-    m.add_function(wrap_pyfunction!(truncate_for_suffix, m)?)?;
-    m.add_function(wrap_pyfunction!(truncate_chars, m)?)?;
-    m.add_function(wrap_pyfunction!(truncate_chars_for_suffix, m)?)?;
-    m.add_function(wrap_pyfunction!(floor_char_boundary, m)?)?;
-    m.add_function(wrap_pyfunction!(chunk, m)?)?;
-    m.add_wrapped(wrap_pymodule!(preview))?;
-    m.add_wrapped(wrap_pymodule!(utf16))?;
-    m.add_wrapped(wrap_pymodule!(json))?;
-    m.add_wrapped(wrap_pymodule!(csv))?;
-    m.add_wrapped(wrap_pymodule!(url))?;
-    m.add_wrapped(wrap_pymodule!(xml))?;
-    m.add_wrapped(wrap_pymodule!(markdown))?;
-    m.add_wrapped(wrap_pymodule!(cstr))?;
-    m.add_wrapped(wrap_pymodule!(hygiene))?;
-    m.add_wrapped(wrap_pymodule!(writers::writer))?;
-    m.add_wrapped(wrap_pymodule!(io::io_module))?;
-    Ok(())
+mod _strfence {
+    use super::*;
+
+    #[pymodule_export]
+    use crate::io::io_module;
+    #[pymodule_export]
+    use crate::writers::writer;
+    #[pymodule_export]
+    use crate::{cstr, csv, hygiene, json, markdown, preview, url, utf16, xml};
+
+    #[pymodule_init]
+    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        error::register_exceptions(m)?;
+        results::register_results(m)?;
+        stream::register_stream(m)?;
+        io::register_chunk_writer(m)?;
+        m.add_function(wrap_pyfunction!(truncate, m)?)?;
+        m.add_function(wrap_pyfunction!(truncate_for_suffix, m)?)?;
+        m.add_function(wrap_pyfunction!(truncate_chars, m)?)?;
+        m.add_function(wrap_pyfunction!(truncate_chars_for_suffix, m)?)?;
+        m.add_function(wrap_pyfunction!(floor_char_boundary, m)?)?;
+        m.add_function(wrap_pyfunction!(chunk, m)?)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pyo3::types::{PyByteArray, PyBytes, PyDict, PyMemoryView};
+    use pyo3::wrap_pymodule;
 
     #[test]
     fn truncate_and_chunk_via_embedded_python() {
         Python::initialize();
         Python::attach(|py| {
-            let m = PyModule::new(py, "_strfence").unwrap();
-            _strfence(&m).unwrap();
+            let m = wrap_pymodule!(_strfence)(py).into_bound(py);
 
             let locals = PyDict::new(py);
             locals.set_item("m", m).unwrap();
@@ -1471,8 +1461,7 @@ assert list(m.chunk('café!', 4)) == ['caf', 'é!']
     fn submodules_streaming_and_privacy_via_embedded_python() {
         Python::initialize();
         Python::attach(|py| {
-            let m = PyModule::new(py, "_strfence").unwrap();
-            _strfence(&m).unwrap();
+            let m = wrap_pymodule!(_strfence)(py).into_bound(py);
 
             let locals = PyDict::new(py);
             locals.set_item("m", m).unwrap();
@@ -1527,8 +1516,7 @@ except UnicodeEncodeError as exc:
 
         Python::initialize();
         Python::attach(|py| {
-            let m = PyModule::new(py, "_strfence").unwrap();
-            _strfence(&m).unwrap();
+            let m = wrap_pymodule!(_strfence)(py).into_bound(py);
             let markdown = m.getattr("markdown").unwrap();
             let operator = py.import("operator").unwrap();
             let attributes = |names: &str| {
@@ -1634,8 +1622,7 @@ except UnicodeEncodeError as exc:
     fn parity_writers_and_io_adapters_via_embedded_python() {
         Python::initialize();
         Python::attach(|py| {
-            let m = PyModule::new(py, "_strfence").unwrap();
-            _strfence(&m).unwrap();
+            let m = wrap_pymodule!(_strfence)(py).into_bound(py);
 
             let locals = PyDict::new(py);
             locals.set_item("m", m).unwrap();

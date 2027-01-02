@@ -656,7 +656,7 @@ typedef void (*StrfenceChunkCallback)(const uint8_t *chunk, size_t chunk_len, vo
  */
 #define STRFENCE_VERSION_MAJOR 0
 #define STRFENCE_VERSION_MINOR 0
-#define STRFENCE_VERSION_PATCH 401
+#define STRFENCE_VERSION_PATCH 402
 #define STRFENCE_STR_(x) #x
 #define STRFENCE_VERSION_STR_(major, minor, patch) \
     STRFENCE_STR_(major) "." STRFENCE_STR_(minor) "." STRFENCE_STR_(patch)
@@ -1355,9 +1355,9 @@ StrfenceStatus strfence_markdown_clamp(
  * Validates the whole of `input` (see the Validation contract) and clamps it like
  * `strfence_markdown_clamp`, reserving `suffix_bytes` of `max_bytes` only when truncation occurs
  * (`was_truncated`), so the rendered form then fits within `max_bytes - suffix_bytes`
- * (saturating). The suffix must start with a line break when `closes_fence` is true: text on the
- * same line as the closing fence stops it from closing the block. `input_len`, `max_bytes`, and
- * `suffix_bytes` are UTF-8 bytes.
+ * (saturating). The suffix must start with a line break: text on the same line as a closing
+ * fence, whether added or already in the body, stops it from closing the block. `input_len`,
+ * `max_bytes`, and `suffix_bytes` are UTF-8 bytes.
  */
 StrfenceStatus strfence_markdown_clamp_for_suffix(
     const uint8_t *input,
@@ -1391,9 +1391,9 @@ StrfenceStatus strfence_markdown_write_into(
  * Writes a preview like `strfence_markdown_write_into`, leaving `suffix_bytes` of `dst` free
  * after it when `input` does not fit whole (see `strfence_markdown_clamp_for_suffix`). The
  * caller appends the suffix: when `was_truncated` is true, copy it to `dst + rendered_len`. It
- * must start with a line break when `closes_fence` is true. A `suffix_bytes` above `dst_len`
- * leaves an empty preview and no room for the suffix, which must then be omitted. `dst_len`,
- * `input_len`, and `suffix_bytes` are UTF-8 bytes.
+ * must start with a line break. A `suffix_bytes` above `dst_len` leaves an empty preview and no
+ * room for the suffix, which must then be omitted. `dst_len`, `input_len`, and `suffix_bytes` are
+ * UTF-8 bytes.
  */
 StrfenceStatus strfence_markdown_write_into_for_suffix(
     uint8_t *dst,
@@ -1419,8 +1419,9 @@ size_t strfence_markdown_chunker_alignof(void);
  * at most `max_bytes` is one unchanged chunk, and empty input has no chunks.
  *
  * Fails upfront with STRFENCE_STATUS_ZERO_LIMIT, STRFENCE_STATUS_INVALID_UTF8, or
- * STRFENCE_STATUS_LIMIT_TOO_SMALL, and `storage` then holds no chunker. `max_bytes == 0` is
- * reported first, whether or not `input` is valid UTF-8.
+ * STRFENCE_STATUS_LIMIT_TOO_SMALL. `storage` then holds no chunks, and
+ * `strfence_markdown_chunker_next` returns STRFENCE_STATUS_INVALID_ARGUMENT for it.
+ * `max_bytes == 0` is reported first, whether or not `input` is valid UTF-8.
  *
  * `input` is borrowed: it must remain valid and unmodified until the last
  * `strfence_markdown_chunker_next` call (see the Borrowed buffers contract). The chunker needs no

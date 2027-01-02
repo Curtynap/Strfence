@@ -4,7 +4,7 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 
 ## Highlights
 
-- **Dual API (`str` + Buffer Protocol):** Every one-shot clamping, inspection, chunking, and encoding function and every incremental encoded writer (`JsonWriter`, `UrlWriter`, `XmlWriter`, `CStrWriter`, `BoundedWriter`) accepts `str` (using PEP 393 ASCII / cached UTF-8 fast paths) and 1D C-contiguous byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`). The byte-stream classes (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, and the binary `ChunkWriter`) accept byte buffers only and raise `TypeError` for `str`. Immutable inputs (`str`, `bytes`, and a `memoryview` of `bytes`) are read in place without copying the full payload; see [mutable inputs](#known-limitations) for the others. Non-contiguous, strided, multi-dimensional, or non-byte buffers are rejected cleanly with `BufferError`. So is a `ctypes` array; pass `memoryview(array).cast("B")` instead.
+- **Dual API (`str` + Buffer Protocol):** Every one-shot clamping, inspection, chunking, and encoding function and every incremental encoded writer (`JsonWriter`, `UrlWriter`, `XmlWriter`, `CStrWriter`, `BoundedWriter`) accepts `str` (using PEP 393 ASCII / cached UTF-8 fast paths) and 1D C-contiguous byte buffers (`bytes`, `bytearray`, `memoryview`, `array.array('B')`). The byte-stream classes (`Utf8StreamValidator`, `StreamClamper`, `StreamChunker`, and the binary `ChunkWriter`) accept byte buffers only and raise `TypeError` for `str`. Immutable inputs (`str`, `bytes`, and a `memoryview` of `bytes`) are read in place without copying the full payload; see [mutable inputs](#known-limitations) for the others. `chunk` and `chunk_markdown` copy every input except a plain `str` or `bytes`, because their iterators outlive the call. Non-contiguous, strided, multi-dimensional, or non-byte buffers are rejected cleanly with `BufferError`. So is a `ctypes` array; pass `memoryview(array).cast("B")` instead.
 - **GIL release:** Native UTF-8 validation, single-pass budget clamping, streaming pushes, and buffer writes release the GIL (`py.detach`).
 - **Fail-closed strict UTF-8 & privacy:**
   - Unpaired UTF-16 surrogates in `str` raise a payload-free `UnicodeEncodeError`.
@@ -23,7 +23,8 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 - **Non-ASCII `str` inputs convert through CPython's UTF-8 cache.** PEP 393
   does not store non-ASCII strings as UTF-8, so the first use of such a string
   encodes it once and CPython caches the UTF-8 form on the object. ASCII `str`
-  and `bytes` (also through a `memoryview`) are read in place.
+  and `bytes` (also through a `memoryview`, except in `chunk` and
+  `chunk_markdown`) are read in place.
 - **Mutable inputs are copied before they are validated.** Another thread can
   rewrite a `bytearray`, a `memoryview` of one, an `array.array('B')`, or an
   `mmap` while the GIL is released, and at any time on a free-threaded build.
@@ -63,6 +64,8 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
   `repr()`. The rejected call changes nothing, so guard shared objects with
   a lock or retry. On a free-threaded build the iterators that `chunk()` and
   `chunk_markdown()` return refuse overlapping calls in the same way.
+- **One interpreter per process.** PyO3 does not support subinterpreters yet,
+  so importing `strfence` in a second one raises `ImportError`.
 - **CPython only.** Wheels target CPython 3.9–3.14 including free-threaded
   3.14t. PyPy is unsupported: the bindings read CPython's PEP 393 string
   representation and use the buffer protocol, which PyO3 does not provide on
@@ -116,7 +119,9 @@ with `valid_up_to`, `error_len` and `chunks`; `ZeroLimitError`;
 `BufferTooSmallError` with `provided`; `StreamFinishedError`; the
 Python-only `InputLimitExceededError` with `max_input_bytes`), and lists the
 four C-boundary statuses that have no strfence class because they can never
-be derived from a core result.
+be derived from a core result. The `required` of `CharacterTooWideError` and
+`LimitTooSmallError` is the smallest limit for the text at `offset`; other text
+can need more, so retry in a loop.
 
 The shared test-vector file `tests/support/strfence-vectors.tsv` (in the
 repository root) is derived from the Rust core; `bindings/python/tests/test_vectors.py`

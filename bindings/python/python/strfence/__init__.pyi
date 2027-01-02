@@ -49,6 +49,12 @@ class CharacterTooWideError(ChunkError):
     limit: int
 
 class LimitTooSmallError(ChunkError):
+    """Raised by ``markdown.chunk_markdown``.
+
+    ``required`` is the smallest limit for the text at ``offset``; other text can need more, so
+    retry in a loop.
+    """
+
     offset: int
     required: int
     limit: int

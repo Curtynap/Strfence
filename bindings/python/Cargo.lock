@@ -103,11 +103,11 @@ dependencies = [
 
 [[package]]
 name = "strfence"
-version = "0.0.401"
+version = "0.0.402"
 
 [[package]]
 name = "strfence-py"
-version = "0.0.401"
+version = "0.0.402"
 dependencies = [
  "pyo3",
  "pyo3-build-config",

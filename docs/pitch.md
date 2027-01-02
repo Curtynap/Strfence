@@ -60,10 +60,10 @@ compatible `const fn` for Rust 1.85+. Finding an index in an already-valid
 
 Strfence is not a slide deck — the core is compact (under 13,000 lines of safe Rust
 across fourteen `no_std` modules, shipping UTF-8 truncation, line- and
-word-boundary previews, lossless chunking, live streaming with optional
-`std::io::Write` chunking, UTF-16 code-unit budgets, bounded and streaming
-encoded `core::fmt::Write`, JSON/CSV/URL/XML escaping and quoting, C FFI, and
-display hygiene in `V0.0.00401` / Cargo `0.0.401`) and already backed by strict
+word-boundary previews, Markdown previews and chunks, lossless chunking, live
+streaming with optional `std::io::Write` chunking, UTF-16 code-unit budgets,
+bounded and streaming encoded `core::fmt::Write`, JSON/CSV/URL/XML escaping and
+quoting, C FFI, and display hygiene in `V0.0.00402` / Cargo `0.0.402`) and already backed by strict
 engineering discipline:
 
 - **Zero dependencies, zero `unsafe`, zero heap allocations in core:**

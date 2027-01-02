@@ -2590,6 +2590,24 @@ const MARKDOWN_CHUNKS: &[(usize, &[[&str; 3]])] = &[
             ["> ", " is too long.\n", ""],
         ],
     ),
+    // A wide character lies across the limit.
+    (
+        11,
+        &[
+            ["", "Great work ", ""],
+            ["", "everyone ", ""],
+            ["", "\u{1f389} see ", ""],
+            ["", "you soon", ""],
+        ],
+    ),
+    // Without its marker, the rest of the item would read as one paragraph with `2.`.
+    (
+        36,
+        &[
+            ["", "1. Read the whole file and then ", ""],
+            ["1. ", "sort it\n2. Close it\n3. Stop\n", ""],
+        ],
+    ),
 ];
 
 /// Markdown that chunks of `max_bytes` cannot hold, with the `offset` and `required` limit of the
