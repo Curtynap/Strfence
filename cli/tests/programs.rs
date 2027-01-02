@@ -34,6 +34,12 @@ fn a_bad_description_is_refused_at_the_start() {
         ("no-commands", "lists no commands"),
         ("text-for-count", "argument \"size\" is wrong"),
         ("early", "exactly one line"),
+        ("arg-key", "an argument has an unknown key"),
+        ("list-key", "the list has an unknown key"),
+        ("field-key", "a field has an unknown key"),
+        ("example-key", "an example has an unknown key"),
+        ("required-default", "cannot have a default"),
+        ("no-result", "needs a result"),
     ] {
         fails(&run(mode, &["list"], ""), 1, message);
     }
@@ -53,6 +59,8 @@ fn a_bad_answer_is_an_error_and_later_calls_still_work() {
         "long error",
         "control error",
         "empty error",
+        "extra key",
+        "error and key",
         "fine",
     ];
     let requests = texts.map(|text| json!({"command": "obey", "text": text}).to_string());
@@ -158,4 +166,20 @@ fn listed_examples_are_valid_calls() {
             assert_eq!(answer["result"], example["result"], "{request}");
         }
     }
+}
+
+#[test]
+fn examples_from_a_program_are_checked() {
+    assert_eq!(stdout(&run("", &["check"], "")), "All 6 commands passed\n");
+    assert_eq!(
+        stdout(&run("no-example-args", &["check"], "")),
+        "All 6 commands passed\n"
+    );
+    fails(&run("wrong-example", &["check"], ""), 1, "\"size\":4}");
+}
+
+#[test]
+fn a_large_answer_from_a_program_arrives_whole() {
+    let shown = run("", &["obey", "--json"], "many");
+    assert_eq!(stdout(&shown).matches("{\"n\":1}").count(), 50_000);
 }

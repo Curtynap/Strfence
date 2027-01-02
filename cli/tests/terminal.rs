@@ -252,3 +252,73 @@ fn large_ids_are_refused_instead_of_changed() {
             .contains("64 bits")
     );
 }
+
+#[test]
+fn details_of_the_terminal() {
+    let run = |args: &[&str], text| stdout(&strfence(args, text)).to_owned();
+    let version = format!("strfence {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(run(&["--version"], ""), version);
+    assert_eq!(run(&["--help"], ""), run(&["help"], ""));
+    assert!(run(&["measure", "-"], "ab").starts_with("bytes: 2\n"));
+    assert_eq!(run(&["clamp", "--max-bytes=1", "--null"], "ab"), "a\0");
+    assert!(run(&["measure"], "").contains("lines: 0\n"));
+    assert!(run(&["measure"], "a\r").contains("lines: 1\n"));
+    assert!(!run(&["help", "measure"], "").contains("--null"));
+    assert!(
+        run(&["help"], "")
+            .lines()
+            .chain(run(&["help", "clamp"], "").lines())
+            .count()
+            > 20
+    );
+    let line = ["clamp", "--max-bytes=9", "--break-at=line"];
+    assert_eq!(run(&line, "ab\ncd ef gh"), "ab");
+    let markdown = ["clamp", "--max-bytes=4", "--break-at=markdown"];
+    assert_eq!(
+        run(&[&markdown[..], &["--suffix=abc"]].concat(), "abcdef"),
+        "\nabc"
+    );
+    assert_eq!(
+        run(&[&markdown[..], &["--suffix=\nab"]].concat(), "a bcdef"),
+        "a\nab"
+    );
+}
+
+#[test]
+fn list_describes_every_detail() {
+    let listed = strfence(&["list", "--json"], "");
+    let listed: serde_json::Value = serde_json::from_str(stdout(&listed)).unwrap();
+    let chunk = &listed["commands"][1];
+    assert_eq!(chunk["prints"], "text");
+    assert_eq!(chunk["args"][0]["required"], true);
+    assert_eq!(chunk["examples"][0]["args"]["max_bytes"], 4);
+    assert_eq!(listed["commands"][2]["list"]["fields"][0]["optional"], true);
+    assert_eq!(listed["commands"][4]["args"][0]["default"], 100);
+}
+
+#[test]
+fn a_crash_never_shows_the_text() {
+    let output = start(Command::new(example("crash")).arg("crash"), b"my secret");
+    fails(&output, 1, "a command crashed at");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("secret"));
+}
+
+#[test]
+fn a_reader_that_stops_early_is_not_an_error() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(PROGRAM)
+        .args(["chunk", "--max-bytes=1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("a".repeat(100_000).as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}

@@ -43,6 +43,7 @@ fn modern_clients() {
         assert_eq!(answer["result"]["resultType"], "complete");
         let info = &answer["result"]["_meta"]["io.modelcontextprotocol/serverInfo"];
         assert_eq!(info["name"], "strfence");
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
     }
     let discovered = &answers[0]["result"];
     assert_eq!(discovered["supportedVersions"], json!(["2026-07-28"]));
@@ -315,4 +316,87 @@ fn unknown_tools_are_told_the_names() {
     let answers = exchange(&["mcp"], &[modern(1, "tools/call", call)]);
     let message = answers[0]["error"]["message"].as_str().unwrap();
     assert!(message.contains("strfence_code_blocks"), "{message}");
+}
+
+#[test]
+fn details_of_the_protocol() {
+    let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {}});
+    let answers = exchange(
+        &["mcp"],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.into(),
+            r#"{"jsonrpc":"2.0","id":1,"error":{}}"#.into(),
+            modern(1, "ping", json!({})),
+            modern(2, "tools/list", json!({"cursor": null})),
+            modern(3, "tools/list", json!({})).replace(
+                "\"io.modelcontextprotocol/clientCapabilities\":{}",
+                "\"io.modelcontextprotocol/clientCapabilities\":1",
+            ),
+            legacy(4, "initialize", &hello),
+            legacy(5, "server/discover", &json!({})),
+            r#"{"jsonrpc":"2.0","id":-6,"method":"ping"}"#.into(),
+            legacy(7, "ping", &json!([])),
+        ],
+    );
+    let seen: Vec<_> = answers
+        .iter()
+        .map(|a| (a["id"].as_i64(), a["error"]["code"].as_i64()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some(1), Some(-32601)),
+            (Some(2), None),
+            (Some(3), Some(-32602)),
+            (Some(4), None),
+            (Some(5), Some(-32601)),
+            (Some(-6), None),
+            (Some(7), Some(-32602)),
+        ]
+    );
+}
+
+#[test]
+fn tools_carry_their_full_description() {
+    let answers = exchange(&["mcp"], &[modern(1, "tools/list", json!({}))]);
+    let tool = &answers[0]["result"]["tools"][3];
+    assert_eq!(tool["name"], "strfence_measure");
+    assert!(tool["description"].as_str().unwrap().len() > 20);
+    assert_eq!(
+        tool["inputSchema"],
+        json!({
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "The text to work on."},
+            },
+            "required": ["text"],
+            "additionalProperties": false,
+        })
+    );
+    assert_eq!(tool["outputSchema"]["type"], "object");
+    assert_eq!(
+        tool["outputSchema"]["properties"]["bytes"]["type"],
+        "integer"
+    );
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+}
+
+#[test]
+fn a_crashed_tool_is_a_protocol_error() {
+    let mut command = std::process::Command::new(support::PROGRAM);
+    command.arg("--plugin").arg(example("misbehave")).arg("mcp");
+    let call = json!({"name": "strfence_obey", "arguments": {"text": "exit"}});
+    let output = start(&mut command, modern(1, "tools/call", call).as_bytes());
+    let answer: Value = serde_json::from_str(stdout(&output)).unwrap();
+    assert_eq!(answer["error"]["code"], -32603);
+}
+
+#[test]
+fn a_fully_escaped_text_of_the_largest_size_is_accepted() {
+    let request = format!(
+        r#"{{"command":"measure","text":"{}"}}"#,
+        "\\u0000".repeat(100_000)
+    );
+    let answers = exchange(&["--max-input=100000", "batch"], &[request]);
+    assert_eq!(answers[0]["result"]["bytes"], 100_000);
 }

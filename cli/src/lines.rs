@@ -12,7 +12,7 @@ pub enum Line {
 
 /// Reads one line of at most `max` bytes, without its line feed.
 pub fn read_line(input: &mut impl BufRead, max: usize) -> io::Result<Line> {
-    let mut line = Vec::new();
+    let mut line = Vec::with_capacity(512);
     let limit = (max as u64).saturating_add(1);
     if input.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
         return Ok(Line::End);
@@ -107,6 +107,5 @@ pub fn serve(
             pending.clear();
         }
     }
-    output.write_all(&pending)?;
-    output.flush()
+    Ok(())
 }

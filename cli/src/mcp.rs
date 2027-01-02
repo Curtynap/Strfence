@@ -22,6 +22,14 @@ const TTL_MS: u64 = 3_600_000;
 const INSTRUCTIONS: &str = "Fast, exact text tools. They work only on the text you pass in. \
     Use them instead of counting or cutting text yourself.";
 
+/// The fields of a newer tool result that are always the same, so a call does not have to
+/// build them. They match [`server_info`].
+const CALL_META: &str = concat!(
+    r#","resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"strfence","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#""}}"#
+);
+
 const PARSE: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const UNKNOWN_METHOD: i64 = -32601;
@@ -154,39 +162,35 @@ fn result(
     }
 
     // The fields that only the newer protocol has.
-    let complete = |mut result: Json, cached: bool| {
+    let complete = |mut result: Json| {
         if modern {
             result["resultType"] = "complete".into();
             result["_meta"] = json!({"io.modelcontextprotocol/serverInfo": server_info()});
-            if cached {
-                result["ttlMs"] = TTL_MS.into();
-                result["cacheScope"] = "public".into();
-            }
+            result["ttlMs"] = TTL_MS.into();
+            result["cacheScope"] = "public".into();
         }
         result.to_string().into_bytes()
     };
     match method {
-        "server/discover" if modern => Ok(complete(
-            json!({
-                "supportedVersions": [MODERN],
-                "capabilities": {"tools": {}},
-                "instructions": INSTRUCTIONS,
-            }),
-            true,
-        )),
+        "server/discover" if modern => Ok(complete(json!({
+            "supportedVersions": [MODERN],
+            "capabilities": {"tools": {}},
+            "instructions": INSTRUCTIONS,
+        }))),
         "ping" if !modern => Ok(b"{}".to_vec()),
         "tools/list" => {
             if params.get("cursor").is_some_and(|cursor| !cursor.is_null()) {
                 return Err(Problem::new(INVALID_PARAMS, "Unknown cursor"));
             }
             let tools: Vec<_> = kernel.commands().map(tool).collect();
-            Ok(complete(json!({"tools": tools}), true))
+            Ok(complete(json!({"tools": tools})))
         }
         "tools/call" => {
             let (body, is_error) = call(kernel, params, halved)?;
-            let mut reply = complete(json!({"isError": is_error}), false);
-            // The result is already JSON, so it is added as it is.
-            reply.pop();
+            let mut reply = format!("{{\"isError\":{is_error}").into_bytes();
+            if modern {
+                reply.extend_from_slice(CALL_META.as_bytes());
+            }
             reply.extend_from_slice(b",\"content\":[{\"type\":\"text\",\"text\":");
             write_string(&mut reply, &body);
             reply.extend_from_slice(b"}]");

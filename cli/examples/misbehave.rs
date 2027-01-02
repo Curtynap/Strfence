@@ -28,6 +28,24 @@ fn main() {
                 "reserved-name" => command["name"] = json!("mcp"),
                 "no-examples" => command["examples"] = json!([]),
                 "interface" => interface = 2,
+                "arg-key" => command["args"][0]["color"] = json!(1),
+                "list-key" => command["list"]["color"] = json!(1),
+                "field-key" => command["fields"][0]["color"] = json!(1),
+                "example-key" => command["examples"][0]["color"] = json!(1),
+                "required-default" => command["args"][0]["required"] = json!(true),
+                "no-result" => drop(
+                    command["examples"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("result"),
+                ),
+                "no-example-args" => drop(
+                    command["examples"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("args"),
+                ),
+                "wrong-example" => command["examples"][0]["args"] = json!({"size": 4}),
                 "exit" => return,
                 "text-for-count" => command["examples"][0]["args"] = json!({"size": "3"}),
                 "no-commands" => {
@@ -59,6 +77,11 @@ fn main() {
                 "control error" => json!({"id": id, "error": "\u{1b}[2J"}),
                 "empty error" => json!({"id": id, "error": ""}),
                 "not JSON" => "oops".into(),
+                "extra key" => json!({"id": id, "result": good, "x": 1}),
+                "error and key" => json!({"id": id, "error": "no", "x": 1}),
+                "many" => {
+                    json!({"id": id, "result": {"items": vec![json!({"n": 1}); 50_000], "size": 1}})
+                }
                 "wrong id" => json!({"id": 99, "result": good}),
                 "exit" => return,
                 "hang" => loop {

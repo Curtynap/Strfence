@@ -60,6 +60,7 @@ pub struct Arg {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum ArgKind {
     /// On or off. Always [`Need::Optional`], and off when absent.
     Flag,
@@ -72,6 +73,7 @@ pub enum ArgKind {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Need {
     Required,
     Optional,
@@ -100,6 +102,7 @@ pub struct Field {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FieldKind {
     Text,
     Count,

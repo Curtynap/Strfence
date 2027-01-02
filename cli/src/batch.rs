@@ -1,5 +1,6 @@
 //! `strfence batch`: one JSON request per line, one JSON answer per line, in order.
 
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 
 use serde_json::{Map, Value as Json};
@@ -26,7 +27,10 @@ pub fn serve(kernel: &Kernel, input: impl Read, output: impl Write) -> io::Resul
             Some(line) => answer(kernel, line, &mut id),
             None => Err(Failure::limit("the request is too long")),
         };
-        let mut reply = format!("{{\"id\":{id},\"ok\":{},", result.is_ok());
+        let size = result.as_ref().map_or(0, String::len);
+        let mut reply = String::with_capacity(size + 64);
+        // Writing to a `String` does not fail.
+        let _ = write!(reply, "{{\"id\":{id},\"ok\":{},", result.is_ok());
         match result {
             Ok(json) => {
                 reply.push_str("\"result\":");

@@ -263,6 +263,67 @@ fn a_description_that_breaks_a_rule_is_refused() {
             "do not fit",
         ),
         (args!(arg("x", WORDS, Need::DefaultText("c"))), "do not fit"),
+        (args!(arg("x", WORDS, Need::DefaultCount(1))), "do not fit"),
+        (
+            args!(arg(
+                "x",
+                ArgKind::Text { max_bytes: 1 },
+                Need::DefaultCount(1)
+            )),
+            "do not fit",
+        ),
+        (
+            args!(arg("x", ArgKind::Choice(&["A b"]), Need::Optional)),
+            "do not fit",
+        ),
+        (
+            Spec {
+                description: " ",
+                ..GOOD
+            },
+            "description",
+        ),
+        (
+            Spec {
+                fields: &[TEXT, Field { name: "N", ..COUNT }],
+                ..GOOD
+            },
+            "field \"N\"",
+        ),
+        (
+            Spec {
+                fields: &[
+                    TEXT,
+                    Field {
+                        help: "a\nb",
+                        ..COUNT
+                    },
+                ],
+                ..GOOD
+            },
+            "one line",
+        ),
+        (
+            Spec {
+                fields: &[Field {
+                    optional: true,
+                    ..TEXT
+                }],
+                ..GOOD
+            },
+            "prints",
+        ),
+        (
+            Spec {
+                list: Some(List {
+                    name: "items",
+                    help: "Items.",
+                    fields: &[TEXT, TEXT],
+                }),
+                ..GOOD
+            },
+            "twice",
+        ),
     ];
     for (spec, rule) in specs {
         let Err(problem) = kernel(spec, good, Limits::default()) else {
@@ -488,4 +549,175 @@ fn messages_for_the_caller_are_one_short_line() {
         });
         assert_eq!(result.unwrap_err().kind(), kind, "{message:?}");
     }
+}
+
+#[test]
+fn every_reserved_name_is_refused() {
+    for name in ["batch", "check", "help", "list", "mcp", "version"] {
+        assert!(
+            Spec { name, ..GOOD }
+                .validate()
+                .unwrap_err()
+                .contains("reserved"),
+            "{name}"
+        );
+    }
+    let (name, summary): (&str, &str) = (
+        Box::leak("a".repeat(32).into_boxed_str()),
+        Box::leak("é".repeat(100).into_boxed_str()),
+    );
+    assert_eq!(
+        Spec {
+            name,
+            summary,
+            ..GOOD
+        }
+        .validate(),
+        Ok(())
+    );
+}
+
+#[test]
+fn schemas_say_exactly_what_the_kernel_accepts() {
+    const ALL: Spec = Spec {
+        args: &[
+            Arg {
+                name: "on",
+                kind: ArgKind::Flag,
+                ..ARG
+            },
+            Arg {
+                need: Need::Required,
+                ..ARG
+            },
+            Arg {
+                name: "n",
+                need: Need::DefaultCount(3),
+                ..ARG
+            },
+            Arg {
+                name: "word",
+                kind: ArgKind::Choice(&["a", "b"]),
+                need: Need::DefaultText("b"),
+                ..ARG
+            },
+        ],
+        list: Some(List {
+            name: "items",
+            help: "Items.",
+            fields: &[COUNT],
+        }),
+        fields: &[TEXT],
+        prints: None,
+        ..GOOD
+    };
+    assert_eq!(
+        ALL.input_schema(),
+        json!({
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "The text to work on."},
+                "on": {"type": "boolean", "default": false, "description": "A size."},
+                "size": {"type": "integer", "minimum": 1, "maximum": 5, "description": "A size."},
+                "n": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3, "description": "A size."},
+                "word": {"type": "string", "enum": ["a", "b"], "default": "b", "description": "A size."},
+            },
+            "required": ["text", "size"],
+            "additionalProperties": false,
+        })
+    );
+    let item = json!({
+        "type": "object",
+        "properties": {"n": {"type": ["integer", "null"], "description": "Number."}},
+        "required": ["n"],
+        "additionalProperties": false,
+    });
+    assert_eq!(
+        ALL.output_schema(),
+        json!({
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "description": "Items.", "items": item},
+                "text": {"type": "string", "description": "Text."},
+            },
+            "required": ["items", "text"],
+            "additionalProperties": false,
+        })
+    );
+}
+
+#[test]
+fn a_result_may_be_only_a_list() {
+    const ONLY: Spec = Spec {
+        list: Some(List {
+            name: "items",
+            help: "Items.",
+            fields: &[COUNT],
+        }),
+        fields: &[],
+        prints: None,
+        ..GOOD
+    };
+    let result = call(ONLY, |_, _, out| {
+        out.item(&[("n", 1_u64.into())])?;
+        out.finish(&[])
+    });
+    assert_eq!(result.unwrap(), r#"{"items":[{"n":1}]}"#);
+}
+
+#[test]
+fn absent_arguments_are_read_only_as_their_own_kind() {
+    const TWO: Spec = Spec {
+        args: &[
+            ARG,
+            Arg {
+                name: "word",
+                kind: ArgKind::Text { max_bytes: 2 },
+                ..ARG
+            },
+        ],
+        ..GOOD
+    };
+    let wrong: [Body; 2] = [
+        |_, args, _| args.text("size").map(drop),
+        |_, args, _| args.count("word").map(drop),
+    ];
+    for body in wrong {
+        let failure = call(TWO, body).unwrap_err();
+        assert_eq!(failure.kind(), FailureKind::Contract);
+        assert!(
+            failure
+                .to_string()
+                .starts_with("the command broke the plugin interface: it read argument")
+        );
+    }
+    let kernel = kernel(TWO, good, Limits::default()).unwrap();
+    let command = kernel.find("good").unwrap();
+    assert!(
+        kernel
+            .call(command, "", args(json!({"word": "ab"})))
+            .is_ok()
+    );
+    let failure = kernel
+        .call(command, "", args(json!({"word": "abc"})))
+        .unwrap_err();
+    assert_eq!(
+        failure.to_string(),
+        "argument word must be text of at most 2 bytes"
+    );
+}
+
+#[test]
+fn the_check_reports_a_broken_contract() {
+    let odd: Body = |text, args, out| {
+        if text == "\u{FEFF}\u{2028}\"\\" {
+            return out.finish(&[]);
+        }
+        good(text, args, out)
+    };
+    let problems = check(&kernel(GOOD, odd, Limits::default()).unwrap());
+    assert!(
+        problems[0].starts_with("good, example 1: with the text"),
+        "{problems:?}"
+    );
 }

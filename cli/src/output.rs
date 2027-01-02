@@ -4,6 +4,7 @@ use crate::{Failure, Field, FieldKind, Spec};
 
 /// A value for one declared [`Field`]. `()`-like absence is [`Value::Missing`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum Value<'a> {
     Missing,
     Text(&'a str),
@@ -64,7 +65,8 @@ pub struct Output {
 
 impl Output {
     pub(crate) fn new(spec: &'static Spec, max_bytes: usize) -> Self {
-        let mut json = vec![b'{'];
+        let mut json = Vec::with_capacity(512);
+        json.push(b'{');
         if let Some(list) = spec.list {
             json.extend_from_slice(format!("\"{}\":[", list.name).as_bytes());
         }
