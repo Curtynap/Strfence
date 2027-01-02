@@ -4,23 +4,23 @@
 //! `stream::ChunkWriter`) on top of Python file-like objects. Reader callbacks run under the
 //! GIL; each chunk is validated with the GIL released.
 
-use core::mem::ManuallyDrop;
-
 use pyo3::exceptions::{
-    PyBlockingIOError, PyInterruptedError, PyMemoryError, PyOSError, PyTypeError, PyValueError,
+    PyBaseException, PyBlockingIOError, PyBufferError, PyInterruptedError, PyMemoryError,
+    PyOSError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyString};
+use pyo3::types::{PyString, PyTraceback};
 use pyo3::wrap_pyfunction;
+use pyo3::{PyTraverseError, PyVisit};
 
-use strfence::stream::{StreamChunker, Utf8StreamValidator};
+use strfence::stream::{Utf8StreamValidator, clamp_prefix_end};
 
 use crate::error::{
-    BufferTooSmallError, input_limit_exceeded_to_py, stream_chunk_error_to_py,
-    stream_utf8_error_to_py, utf8_error_to_py,
+    input_limit_exceeded_to_py, stream_chunk_error_to_py, stream_utf8_error_to_py, utf8_error_to_py,
 };
-use crate::results::OwnedStreamClamp;
-use crate::stream::{ChunkStorage, ChunkerOp, ChunkerState, clamp_prefix_end, run_chunker};
+use crate::input::copy_bytes_like;
+use crate::results::{OwnedStreamClamp, new_py_bytes, new_py_str};
+use crate::stream::{ChunkerCore, ChunkerOp};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
@@ -38,7 +38,8 @@ fn probe_read(remaining: Option<u64>) -> usize {
 /// Reads one chunk from a binary file-like object, retrying on `InterruptedError`.
 ///
 /// `None` (non-blocking raw stream) is rejected rather than treated as end of input so a
-/// stalled reader can never silently truncate the stream.
+/// stalled reader can never silently truncate the stream. So is anything that does not export
+/// bytes: a list of integers or an array of wider items is a reader bug, not stream data.
 fn read_chunk(reader: &Bound<'_, PyAny>, py: Python<'_>, max_read: usize) -> PyResult<Vec<u8>> {
     loop {
         let obj = match reader.call_method1("read", (max_read,)) {
@@ -51,9 +52,13 @@ fn read_chunk(reader: &Bound<'_, PyAny>, py: Python<'_>, max_read: usize) -> PyR
                 "reader.read() returned None: non-blocking readers are not supported",
             ));
         }
-        return obj
-            .extract::<Vec<u8>>()
-            .map_err(|_| PyTypeError::new_err("reader.read() must return a bytes-like object"));
+        return copy_bytes_like(py, &obj).map_err(|err| {
+            if err.is_instance_of::<PyTypeError>(py) || err.is_instance_of::<PyBufferError>(py) {
+                PyTypeError::new_err("reader.read() must return a bytes-like object")
+            } else {
+                err
+            }
+        });
     }
 }
 
@@ -198,13 +203,13 @@ fn read_utf8_stream(
     match errors {
         None | Some("strict") => {
             let (text, _) = clamp_reader_impl(py, reader, max_input_bytes, Some(limit))?;
-            Ok(PyString::new(py, &text).unbind())
+            Ok(new_py_str(py, text.as_bytes())?.unbind())
         }
         Some(errors) => {
             py.import("codecs")?
                 .call_method1("lookup_error", (errors,))?;
             let bytes = read_bytes_stream(py, reader, limit)?;
-            let decoded = PyBytes::new(py, &bytes).call_method1("decode", ("utf-8", errors))?;
+            let decoded = new_py_bytes(py, &bytes)?.call_method1("decode", ("utf-8", errors))?;
             Ok(decoded.cast_into::<PyString>()?.unbind())
         }
     }
@@ -224,7 +229,7 @@ pub fn io_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// A `None` return is accepted as a complete write (the convention for custom sinks).
 fn write_all_to_sink(py: Python<'_>, sink: &Bound<'_, PyAny>, mut data: &[u8]) -> PyResult<()> {
     while !data.is_empty() {
-        let written = sink.call_method1("write", (PyBytes::new(py, data),))?;
+        let written = sink.call_method1("write", (new_py_bytes(py, data)?,))?;
         if written.is_none() {
             return Ok(());
         }
@@ -256,47 +261,81 @@ fn write_all_to_sink(py: Python<'_>, sink: &Bound<'_, PyAny>, mut data: &[u8]) -
 /// `OSError` ("made no progress"), a count above `len(data)` raises `OSError` ("reported more
 /// bytes than provided"), and any other value raises `TypeError`; like a sink exception, these
 /// latch.
+///
+/// The writer takes part in garbage collection, so a sink that owns its writer, or a latched
+/// exception whose traceback leads back to it, does not keep either alive.
 #[pyclass(module = "strfence._strfence")]
 pub struct ChunkWriter {
-    chunker: ManuallyDrop<StreamChunker<'static>>,
-    storage: ChunkStorage,
-    sink: Py<PyAny>,
-    sink_error: Option<PyErr>,
-    max_bytes: usize,
-    total_bytes: u64,
-    state: ChunkerState,
+    core: ChunkerCore,
+    /// `None` once the garbage collector has cleared the writer.
+    sink: Option<Py<PyAny>>,
+    sink_error: Option<SinkError>,
     closed: bool,
 }
 
-// SAFETY: `StreamChunker` owns its working storage exclusively (an owned allocation, or a
-// `bytearray` pinned by a held buffer export that also forbids resizing) and PyO3 enforces
-// exclusive `&mut` access via `PyClassGuardMut` across Python threads; `Py<PyAny>`/`PyErr`/
-// `PyUntypedBuffer` are `Send + Sync`.
-unsafe impl Send for ChunkWriter {}
-// SAFETY: Shared `&ChunkWriter` methods only read immutable metadata under the GIL borrow guard.
-unsafe impl Sync for ChunkWriter {}
+/// The first exception a sink raised, kept as plain Python references that the garbage collector
+/// can follow.
+struct SinkError {
+    value: Py<PyBaseException>,
+    traceback: Option<Py<PyTraceback>>,
+}
 
-impl Drop for ChunkWriter {
-    fn drop(&mut self) {
-        // SAFETY: Drop `chunker` first so it releases `&'static mut [u8]` before the owned
-        // allocation is freed; a borrowed export is released afterwards by `ChunkStorage`'s `Drop`.
-        unsafe {
-            ManuallyDrop::drop(&mut self.chunker);
-            self.storage.release();
+impl SinkError {
+    fn new(py: Python<'_>, err: &PyErr) -> Self {
+        Self {
+            value: err.value(py).clone().unbind(),
+            traceback: err.traceback(py).map(Bound::unbind),
         }
+    }
+
+    /// Returns the exception as it first left the sink. Each raise extends the traceback of the
+    /// one exception object, so without the reset it would grow with every later call.
+    fn to_err(&self, py: Python<'_>) -> PyErr {
+        let err = PyErr::from_value(self.value.bind(py).clone().into_any());
+        err.set_traceback(py, self.traceback.as_ref().map(|tb| tb.bind(py).clone()));
+        err
     }
 }
 
 impl ChunkWriter {
+    /// Re-raises a latched sink exception and refuses a closed writer.
+    fn check_open(&self, py: Python<'_>) -> PyResult<()> {
+        if let Some(err) = &self.sink_error {
+            return Err(err.to_err(py));
+        }
+        if self.closed {
+            return Err(closed_error());
+        }
+        Ok(())
+    }
+
+    /// Runs one chunker operation, delivers what it completed and returns the bytes it consumed.
+    fn run(
+        &mut self,
+        py: Python<'_>,
+        input: Option<&Bound<'_, PyAny>>,
+        op: ChunkerOp,
+    ) -> PyResult<usize> {
+        self.check_open(py)?;
+        let step = self.core.run(py, input, op)?;
+        self.deliver(py, step.chunks)?;
+        step.result
+            .map_err(|err| stream_chunk_error_to_py(py, err, None))
+    }
+
     /// Delivers queued chunks to the sink, latching the first sink exception.
     ///
     /// Not a Python method: the chunks are written unchecked, so only the chunker's validated
     /// output reaches the sink through it (`write`, `flush`, `finish` and `close`).
-    fn deliver(&mut self, py: Python<'_>, chunks: Vec<Vec<u8>>) -> PyResult<()> {
-        let sink = self.sink.bind(py);
+    fn deliver(&mut self, py: Python<'_>, chunks: Vec<String>) -> PyResult<()> {
+        let Some(sink) = &self.sink else {
+            return Err(closed_error());
+        };
+        let sink = sink.bind(py);
         for chunk in &chunks {
-            if let Err(err) = write_all_to_sink(py, sink, chunk) {
-                self.sink_error = Some(err.clone_ref(py));
+            if let Err(err) = write_all_to_sink(py, sink, chunk.as_bytes()) {
+                self.sink_error = Some(SinkError::new(py, &err));
+                self.core.mark_failed();
                 return Err(err);
             }
         }
@@ -313,10 +352,9 @@ impl ChunkWriter {
     /// Creates a chunking writer delivering UTF-8 chunks of at most `max_bytes` to `sink.write`.
     ///
     /// Pass a `bytearray` as `buffer` (at least `max_bytes` bytes) to borrow caller-managed
-    /// scratch space instead of allocating it; see `strfence.StreamChunker` for the contract.
-    /// Never pass that `bytearray`, or a view overlapping its first `max_bytes` bytes, back as
-    /// `write` input: it is scratch the writer overwrites while reading the input, so doing so
-    /// raises `BufferError` without consuming anything.
+    /// scratch space instead of allocating it. The contract is that of `strfence.StreamChunker`:
+    /// do not write to those bytes at all while the writer is alive. Passing them, or a view
+    /// overlapping them, back as `write` input raises `BufferError` without consuming anything.
     #[new]
     #[pyo3(signature = (sink, max_bytes = 8192, buffer = None))]
     fn new<'py>(
@@ -328,36 +366,23 @@ impl ChunkWriter {
         if !sink.hasattr("write")? {
             return Err(PyTypeError::new_err("sink must have a write() method"));
         }
-        if max_bytes < 4 {
-            let msg = format!("live UTF-8 chunking requires at least 4 bytes, got {max_bytes}");
-            let err = BufferTooSmallError::new_err((msg,));
-            let _ = err.value(py).setattr("provided", max_bytes);
-            return Err(err);
-        }
-        let (storage, scratch) = ChunkStorage::acquire(py, max_bytes, buffer, "chunk writer")?;
-        let chunker =
-            StreamChunker::new(scratch).map_err(|err| stream_chunk_error_to_py(py, err, None))?;
         Ok(Self {
-            chunker: ManuallyDrop::new(chunker),
-            storage,
-            sink: sink.clone().unbind(),
+            core: ChunkerCore::new(py, max_bytes, buffer, "chunk writer")?,
+            sink: Some(sink.clone().unbind()),
             sink_error: None,
-            max_bytes,
-            total_bytes: 0,
-            state: ChunkerState::Open,
             closed: false,
         })
     }
 
     #[getter]
     const fn max_bytes(&self) -> usize {
-        self.max_bytes
+        self.core.max_bytes()
     }
 
     /// Total input bytes accepted by `write` so far.
     #[getter]
     const fn total_bytes(&self) -> u64 {
-        self.total_bytes
+        self.core.total_bytes()
     }
 
     /// Whether the writer has been finalized or closed.
@@ -368,106 +393,44 @@ impl ChunkWriter {
 
     /// Whether the working buffer is a caller-supplied `bytearray` rather than an owned allocation.
     #[getter]
-    const fn borrows_buffer(&self) -> bool {
-        self.storage.is_borrowed()
+    fn borrows_buffer(&self) -> bool {
+        self.core.borrows_buffer()
     }
 
     fn writable(&self) -> bool {
         true
     }
 
-    /// Accepts all of `data` on success and returns its length, delivering zero or more chunks.
-    /// The return value is the number of input bytes accepted, never a chunk count. Raises
+    /// Accepts all of `data` on success and returns its length in bytes, delivering zero or more
+    /// chunks. The return value is the number of input bytes consumed, never a chunk count. Raises
     /// `BufferError` without consuming anything when `data` overlaps the borrowed `buffer`.
     fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
-        if let Some(err) = &self.sink_error {
-            return Err(err.clone_ref(py));
-        }
-        if self.closed {
-            return Err(closed_error());
-        }
-        let input_len = data.len()?;
-        let (chunks, res) = run_chunker(
-            py,
-            &mut self.chunker,
-            self.storage.borrowed_range(self.max_bytes),
-            &mut self.total_bytes,
-            &mut self.state,
-            Some(data),
-            ChunkerOp::Push,
-        )?;
-        self.deliver(py, chunks)?;
-        match res {
-            Ok(()) => Ok(input_len),
-            Err(err) => Err(stream_chunk_error_to_py(py, err, None)),
-        }
+        self.run(py, Some(data), ChunkerOp::Push)
     }
 
     /// Delivers buffered complete characters now, retaining a 1..=3 byte partial scalar.
     fn flush(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(err) = &self.sink_error {
-            return Err(err.clone_ref(py));
-        }
-        if self.closed {
-            return Err(closed_error());
-        }
-        let (chunks, res) = run_chunker(
-            py,
-            &mut self.chunker,
-            None,
-            &mut self.total_bytes,
-            &mut self.state,
-            None,
-            ChunkerOp::Flush,
-        )?;
-        self.deliver(py, chunks)?;
-        match res {
-            Ok(()) => Ok(()),
-            Err(err) => Err(stream_chunk_error_to_py(py, err, None)),
-        }
+        self.run(py, None, ChunkerOp::Flush)?;
+        Ok(())
     }
 
     /// Delivers the final buffered chunk and closes the writer; fails without delivering
     /// on an incomplete trailing scalar.
     fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(err) = &self.sink_error {
-            return Err(err.clone_ref(py));
-        }
-        if self.closed {
-            return Err(closed_error());
-        }
-        let (chunks, res) = run_chunker(
-            py,
-            &mut self.chunker,
-            None,
-            &mut self.total_bytes,
-            &mut self.state,
-            None,
-            ChunkerOp::Finish,
-        )?;
-        self.deliver(py, chunks)?;
-        match res {
-            Ok(()) => {
-                self.closed = true;
-                Ok(())
-            }
-            Err(err) => {
-                if !matches!(err, strfence::stream::StreamChunkError::Finished) {
-                    self.state = ChunkerState::Failed;
-                }
-                Err(stream_chunk_error_to_py(py, err, None))
-            }
-        }
+        self.run(py, None, ChunkerOp::Finish)?;
+        self.closed = true;
+        Ok(())
     }
 
     /// Returns the valid, undelivered text once after a UTF-8 failure, or `None`.
-    fn recover(&mut self, py: Python<'_>) -> Option<Py<PyString>> {
+    fn recover(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyString>>> {
         if self.sink_error.is_some() {
-            return None;
+            return Ok(None);
         }
-        self.chunker
-            .recover()
-            .map(|text| PyString::new(py, text).unbind())
+        match self.core.recover()? {
+            Some(text) => Ok(Some(new_py_str(py, text.as_bytes())?.unbind())),
+            None => Ok(None),
+        }
     }
 
     /// Finalizes the stream (like `finish`) and marks the writer closed even on failure.
@@ -494,23 +457,30 @@ impl ChunkWriter {
         self.close(py)
     }
 
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.sink)?;
+        if let Some(err) = &self.sink_error {
+            visit.call(&err.value)?;
+            visit.call(&err.traceback)?;
+        }
+        self.core.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.closed = true;
+        self.core.clear();
+        self.sink = None;
+        self.sink_error = None;
+    }
+
     fn __repr__(&self) -> String {
-        let state = match self.state {
-            ChunkerState::Open => "open",
-            ChunkerState::Failed => "failed",
-            ChunkerState::Finished => "finished",
-        };
         format!(
             "ChunkWriter(max_bytes={}, total_bytes={}, closed={}, state='{}', buffer='{}')",
-            self.max_bytes,
-            self.total_bytes,
-            self.closed,
-            state,
-            if self.storage.is_borrowed() {
-                "borrowed"
-            } else {
-                "owned"
-            }
+            self.core.max_bytes(),
+            self.core.total_bytes(),
+            if self.closed { "True" } else { "False" },
+            self.core.state().name(),
+            self.core.buffer_kind()
         )
     }
 }

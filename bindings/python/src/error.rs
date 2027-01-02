@@ -1,7 +1,7 @@
 //! Structured, payload-free Python exceptions for `strfence`.
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyOverflowError, PyUnicodeEncodeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyUnicodeEncodeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
@@ -96,10 +96,49 @@ pub fn make_utf8_err(
     err
 }
 
+/// Why an input could not be read as strict UTF-8 text.
+pub enum ReadError {
+    Utf8 {
+        valid_up_to: u64,
+        error_len: Option<u8>,
+    },
+    /// There was no memory for a private copy.
+    OutOfMemory,
+}
+
+impl ReadError {
+    pub fn into_py(self, py: Python<'_>) -> PyErr {
+        match self {
+            Self::Utf8 {
+                valid_up_to,
+                error_len,
+            } => make_utf8_err(py, valid_up_to, error_len, None),
+            Self::OutOfMemory => PyMemoryError::new_err("failed to allocate a copy of the input"),
+        }
+    }
+}
+
+impl From<core::str::Utf8Error> for ReadError {
+    fn from(err: core::str::Utf8Error) -> Self {
+        Self::Utf8 {
+            valid_up_to: err.valid_up_to() as u64,
+            error_len: err.error_len().and_then(|n| u8::try_from(n).ok()),
+        }
+    }
+}
+
+impl From<StreamUtf8Error> for ReadError {
+    fn from(err: StreamUtf8Error) -> Self {
+        Self::Utf8 {
+            valid_up_to: err.valid_up_to(),
+            error_len: err.error_len(),
+        }
+    }
+}
+
 /// Converts a `core::str::Utf8Error` into `StrfenceUtf8Error`.
 pub fn utf8_error_to_py(py: Python<'_>, err: core::str::Utf8Error) -> PyErr {
-    let error_len = err.error_len().and_then(|n| u8::try_from(n).ok());
-    make_utf8_err(py, err.valid_up_to() as u64, error_len, None)
+    ReadError::from(err).into_py(py)
 }
 
 /// Converts a `StreamUtf8Error` into `StrfenceUtf8Error`.

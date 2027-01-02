@@ -42,6 +42,13 @@ class InputLimitExceededError(StrfenceError):
     max_input_bytes: int
 
 class ClampResult:
+    """Retained prefix of an input, or of the stream fed to a ``StreamClamper``.
+
+    ``text`` includes a truncation suffix appended by ``StreamClamper(..., suffix=...)``, which
+    ``suffix_applied`` reports; ``end``, ``was_truncated``, ``dropped_bytes``, and
+    ``slice(buf)`` describe the retained input alone.
+    """
+
     @property
     def text(self) -> str: ...
     @property
@@ -52,6 +59,8 @@ class ClampResult:
     def was_truncated(self) -> bool: ...
     @property
     def dropped_bytes(self) -> int: ...
+    @property
+    def suffix_applied(self) -> bool: ...
     def slice(self, buf: ReadableBuffer) -> memoryview: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -282,7 +291,12 @@ class NulSanitizedWriteResult:
     def __repr__(self) -> str: ...
 
 class EncodedWriteResult:
-    """Finalized output of ``json.JsonWriter``, ``url.UrlWriter``, or ``xml.XmlWriter``."""
+    """Finalized output of ``json.JsonWriter``, ``url.UrlWriter``, or ``xml.XmlWriter``.
+
+    ``text``, ``bytes``, and ``written_bytes`` include an applied truncation suffix;
+    ``retained_raw_bytes``, ``end``, ``was_truncated``, and ``dropped_bytes`` exclude it.
+    """
+
     @property
     def text(self) -> str: ...
     @property
@@ -299,6 +313,8 @@ class EncodedWriteResult:
     def was_truncated(self) -> bool: ...
     @property
     def dropped_bytes(self) -> int: ...
+    @property
+    def suffix_applied(self) -> bool: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
     def __repr__(self) -> str: ...
@@ -332,6 +348,8 @@ class BoundedCStrResult:
 
     ``text``, ``bytes``, and ``written_bytes`` include an applied truncation suffix;
     ``retained_raw_bytes``, ``end``, ``was_truncated``, and ``dropped_bytes`` exclude it.
+    ``had_nul`` is whether an interior ``\\0`` stopped the output or, for a ``nul_sanitized``
+    writer, whether the retained output contains a replaced one.
     """
 
     @property
@@ -396,9 +414,18 @@ class Utf8StreamValidator:
     def __repr__(self) -> str: ...
 
 class StreamClamper:
-    def __init__(self, max_bytes: int) -> None: ...
+    """Fail-closed stream validator retaining at most ``max_bytes`` leading bytes.
+
+    ``suffix`` is appended verbatim to the result's ``text`` only when the stream is longer than
+    ``max_bytes``, and only then is room reserved for it. A suffix longer than ``max_bytes`` is
+    never appended, and a truncated stream then retains nothing.
+    """
+
+    def __init__(self, max_bytes: int, suffix: str = ...) -> None: ...
     @property
     def max_bytes(self) -> int: ...
+    @property
+    def suffix(self) -> str: ...
     @property
     def total_bytes(self) -> int: ...
     def push(self, data: ReadableBuffer) -> None: ...
@@ -410,7 +437,13 @@ class StreamChunker:
 
     ``buffer`` lends a ``bytearray`` of at least ``max_bytes`` bytes as scratch space instead
     of allocating; it cannot be resized (``BufferError``) until the chunker is collected.
+
+    Do not write to those bytes at all, from any thread, while the chunker is alive. Lending them
+    twice, using them as the ``dst`` of a ``write_*_into`` function, or pushing them back as
+    input raises ``BufferError`` and changes nothing. Any other write can garble the emitted
+    text, or end the chunker: it then raises ``BufferError`` from that call on.
     """
+
     def __init__(self, max_bytes: int, buffer: Optional[bytearray] = ...) -> None: ...
     @property
     def max_bytes(self) -> int: ...
@@ -460,6 +493,10 @@ class preview:
     @staticmethod
     def clamp_max_lines(data: TextInput, max_lines: int, max_bytes: int) -> ClampResult: ...
     @staticmethod
+    def clamp_max_lines_for_suffix(
+        data: TextInput, max_lines: int, max_bytes: int, suffix_bytes: int
+    ) -> ClampResult: ...
+    @staticmethod
     def clamp_words(data: TextInput, max_bytes: int) -> ClampResult: ...
     @staticmethod
     def clamp_words_for_suffix(
@@ -491,13 +528,21 @@ class json:
     class JsonWriter:
         """Incremental RFC 8259 JSON-escaping writer over an owned ``capacity``-byte buffer.
 
+        ``suffix`` is appended verbatim, not encoded, only when the encoded output overflows
+        ``capacity``, and only then is room reserved for it. A suffix longer than ``capacity``
+        is never appended, and overflowing output then retains nothing.
+
         After ``finish()`` the writer is consumed: ``capacity``, ``written_bytes``,
         ``retained_raw_bytes`` and ``original_len`` read 0, ``was_truncated`` reads
-        ``False``, and the byte accounting lives on the returned result.
+        ``False``, and the byte accounting lives on the returned result; ``suffix`` keeps its
+        configured value.
         """
-        def __init__(self, capacity: int) -> None: ...
+
+        def __init__(self, capacity: int, suffix: str = ...) -> None: ...
         @property
         def capacity(self) -> int: ...
+        @property
+        def suffix(self) -> str: ...
         @property
         def written_bytes(self) -> int: ...
         @property
@@ -539,13 +584,21 @@ class url:
     class UrlWriter:
         """Incremental RFC 3986 percent-encoding writer over an owned ``capacity``-byte buffer.
 
+        ``suffix`` is appended verbatim, not encoded, only when the encoded output overflows
+        ``capacity``, and only then is room reserved for it. A suffix longer than ``capacity``
+        is never appended, and overflowing output then retains nothing.
+
         After ``finish()`` the writer is consumed: ``capacity``, ``written_bytes``,
         ``retained_raw_bytes`` and ``original_len`` read 0, ``was_truncated`` reads
-        ``False``, and the byte accounting lives on the returned result.
+        ``False``, and the byte accounting lives on the returned result; ``suffix`` keeps its
+        configured value.
         """
-        def __init__(self, capacity: int) -> None: ...
+
+        def __init__(self, capacity: int, suffix: str = ...) -> None: ...
         @property
         def capacity(self) -> int: ...
+        @property
+        def suffix(self) -> str: ...
         @property
         def written_bytes(self) -> int: ...
         @property
@@ -573,13 +626,21 @@ class xml:
     class XmlWriter:
         """Incremental XML/HTML-escaping writer over an owned ``capacity``-byte buffer.
 
+        ``suffix`` is appended verbatim, not encoded, only when the encoded output overflows
+        ``capacity``, and only then is room reserved for it. A suffix longer than ``capacity``
+        is never appended, and overflowing output then retains nothing.
+
         After ``finish()`` the writer is consumed: ``capacity``, ``written_bytes``,
         ``retained_raw_bytes`` and ``original_len`` read 0, ``was_truncated`` reads
-        ``False``, and the byte accounting lives on the returned result.
+        ``False``, and the byte accounting lives on the returned result; ``suffix`` keeps its
+        configured value.
         """
-        def __init__(self, capacity: int) -> None: ...
+
+        def __init__(self, capacity: int, suffix: str = ...) -> None: ...
         @property
         def capacity(self) -> int: ...
+        @property
+        def suffix(self) -> str: ...
         @property
         def written_bytes(self) -> int: ...
         @property
@@ -718,7 +779,11 @@ class io:
         written again) or ``None`` for a complete write; ``0`` raises ``OSError`` ("made no
         progress"), a count above ``len(data)`` raises ``OSError`` ("reported more bytes than
         provided"), any other value raises ``TypeError``, and any exception latches.
+
+        ``write`` returns the number of input bytes consumed. ``buffer`` lends scratch space
+        under the same contract as for ``StreamChunker``.
         """
+
         def __init__(
             self, sink: WritableStream, max_bytes: int = ..., buffer: Optional[bytearray] = ...
         ) -> None: ...

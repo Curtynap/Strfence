@@ -8,6 +8,7 @@ mod error;
 mod input;
 mod io;
 mod results;
+mod scratch;
 mod stream;
 mod writers;
 
@@ -17,7 +18,7 @@ use pyo3::types::{PyString, PyTuple};
 use pyo3::wrap_pyfunction;
 use pyo3::wrap_pymodule;
 
-use input::{run_clamp, run_inspect, run_write_into};
+use input::{extract_suffix, run_clamp, run_inspect, run_write_into};
 use results::{
     CStrWriteResult, ClampResult, CsvClampResult, CsvWriteResult, EscapedClampResult,
     EscapedWriteResult, NulSanitizedClampResult, NulSanitizedWriteResult, RetainedText,
@@ -36,6 +37,7 @@ fn build_clamp_result(
         retained,
         end,
         original_len,
+        suffix_applied: false,
     }
 }
 
@@ -130,6 +132,7 @@ fn truncate(py: Python<'_>, data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResu
     run_clamp(
         py,
         data,
+        max_bytes,
         |s, _is_ascii| {
             let res = strfence::truncate_str(s, max_bytes);
             (res.text().len(), res.original_len(), ())
@@ -152,6 +155,7 @@ fn truncate_for_suffix(
     run_clamp(
         py,
         data,
+        max_bytes,
         |s, _is_ascii| {
             let res = strfence::clamp_str_for_suffix(s, max_bytes, suffix_bytes);
             (res.text().len(), res.original_len(), ())
@@ -206,13 +210,13 @@ fn truncate_chars(
     run_clamp(
         py,
         data,
+        max_chars.saturating_mul(4),
         |s, _is_ascii| {
             let res = strfence::clamp_str_chars(s, max_chars);
             (res.text().len(), res.original_len(), ())
         },
         |bytes| {
-            let s = core::str::from_utf8(bytes)?;
-            let res = strfence::clamp_str_chars(s, max_chars);
+            let res = strfence::clamp_utf8_chars(bytes, max_chars)?;
             Ok((res.text().len(), res.original_len(), ()))
         },
         build_clamp_result,
@@ -231,13 +235,13 @@ fn truncate_chars_for_suffix(
     run_clamp(
         py,
         data,
+        max_chars.saturating_mul(4),
         |s, _is_ascii| {
             let res = strfence::clamp_str_chars_for_suffix(s, max_chars, suffix_chars);
             (res.text().len(), res.original_len(), ())
         },
         |bytes| {
-            let s = core::str::from_utf8(bytes)?;
-            let res = strfence::clamp_str_chars_for_suffix(s, max_chars, suffix_chars);
+            let res = strfence::clamp_utf8_chars_for_suffix(bytes, max_chars, suffix_chars)?;
             Ok((res.text().len(), res.original_len(), ()))
         },
         build_clamp_result,
@@ -257,6 +261,7 @@ mod preview {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::preview::clamp_str_lines(s, max_bytes);
                 (res.text().len(), res.original_len(), ())
@@ -279,6 +284,7 @@ mod preview {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::preview::clamp_str_lines_for_suffix(s, max_bytes, suffix_bytes);
                 (res.text().len(), res.original_len(), ())
@@ -302,12 +308,49 @@ mod preview {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::preview::clamp_str_max_lines(s, max_lines, max_bytes);
                 (res.text().len(), res.original_len(), ())
             },
             |bytes| {
                 let res = strfence::preview::clamp_utf8_max_lines(bytes, max_lines, max_bytes)?;
+                Ok((res.text().len(), res.original_len(), ()))
+            },
+            build_clamp_result,
+        )
+    }
+
+    /// Clamps to `max_lines` lines and `max_bytes` bytes, reserving `suffix_bytes` of the byte
+    /// budget only when either cap truncates. The suffix does not count against `max_lines`.
+    #[pyfunction]
+    fn clamp_max_lines_for_suffix(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_lines: usize,
+        max_bytes: usize,
+        suffix_bytes: usize,
+    ) -> PyResult<ClampResult> {
+        run_clamp(
+            py,
+            data,
+            max_bytes,
+            |s, _is_ascii| {
+                let res = strfence::preview::clamp_str_max_lines_for_suffix(
+                    s,
+                    max_lines,
+                    max_bytes,
+                    suffix_bytes,
+                );
+                (res.text().len(), res.original_len(), ())
+            },
+            |bytes| {
+                let res = strfence::preview::clamp_utf8_max_lines_for_suffix(
+                    bytes,
+                    max_lines,
+                    max_bytes,
+                    suffix_bytes,
+                )?;
                 Ok((res.text().len(), res.original_len(), ()))
             },
             build_clamp_result,
@@ -323,6 +366,7 @@ mod preview {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::preview::clamp_str_words(s, max_bytes);
                 (res.text().len(), res.original_len(), ())
@@ -345,6 +389,7 @@ mod preview {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::preview::clamp_str_words_for_suffix(s, max_bytes, suffix_bytes);
                 (res.text().len(), res.original_len(), ())
@@ -391,6 +436,7 @@ mod utf16 {
         run_clamp(
             py,
             data,
+            max_units.saturating_mul(3),
             |s, _is_ascii| {
                 let res = strfence::utf16::clamp_str_utf16(s, max_units);
                 (res.text().len(), res.original_len(), res.utf16_len())
@@ -413,6 +459,7 @@ mod utf16 {
         run_clamp(
             py,
             data,
+            max_units.saturating_mul(3),
             |s, _is_ascii| {
                 let res = strfence::utf16::clamp_str_utf16_for_suffix(s, max_units, suffix_units);
                 (res.text().len(), res.original_len(), res.utf16_len())
@@ -456,6 +503,7 @@ mod json {
         run_clamp(
             py,
             data,
+            max_escaped_bytes,
             |s, _is_ascii| {
                 let res = strfence::json::clamp_str_json_escaped(s, max_escaped_bytes);
                 (res.text().len(), res.original_len(), res.escaped_len())
@@ -478,6 +526,7 @@ mod json {
         run_clamp(
             py,
             data,
+            max_escaped_bytes,
             |s, _is_ascii| {
                 let res = strfence::json::clamp_str_json_escaped_for_suffix(
                     s,
@@ -554,6 +603,7 @@ mod csv {
         run_clamp(
             py,
             data,
+            max_encoded_bytes,
             |s, _is_ascii| {
                 let res = strfence::csv::clamp_str_csv_field(s, max_encoded_bytes);
                 (
@@ -584,6 +634,7 @@ mod csv {
         run_clamp(
             py,
             data,
+            max_encoded_bytes,
             |s, _is_ascii| {
                 let res = strfence::csv::clamp_str_csv_field_for_suffix(
                     s,
@@ -659,6 +710,7 @@ mod url {
         run_clamp(
             py,
             data,
+            max_encoded_bytes,
             |s, _is_ascii| {
                 let res = strfence::url::clamp_str_percent_encoded(s, max_encoded_bytes);
                 (res.text().len(), res.original_len(), res.encoded_len())
@@ -681,6 +733,7 @@ mod url {
         run_clamp(
             py,
             data,
+            max_encoded_bytes,
             |s, _is_ascii| {
                 let res = strfence::url::clamp_str_percent_encoded_for_suffix(
                     s,
@@ -747,6 +800,7 @@ mod xml {
         run_clamp(
             py,
             data,
+            max_escaped_bytes,
             |s, _is_ascii| {
                 let res = strfence::xml::clamp_str_xml_escaped(s, max_escaped_bytes);
                 (res.text().len(), res.original_len(), res.escaped_len())
@@ -769,6 +823,7 @@ mod xml {
         run_clamp(
             py,
             data,
+            max_escaped_bytes,
             |s, _is_ascii| {
                 let res = strfence::xml::clamp_str_xml_escaped_for_suffix(
                     s,
@@ -822,6 +877,7 @@ mod cstr {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::cstr::clamp_str_until_nul(s, max_bytes);
                 (res.text().len(), res.original_len(), ())
@@ -845,6 +901,7 @@ mod cstr {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::cstr::clamp_str_until_nul_plan(s, max_bytes);
                 (res.text().len(), res.original_len(), res.stopped_at_nul())
@@ -869,6 +926,7 @@ mod cstr {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res =
                     strfence::cstr::clamp_str_until_nul_for_suffix(s, max_bytes, suffix_bytes);
@@ -895,6 +953,7 @@ mod cstr {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res = strfence::cstr::clamp_str_nul_sanitized(s, max_bytes);
                 (
@@ -925,6 +984,7 @@ mod cstr {
         run_clamp(
             py,
             data,
+            max_bytes,
             |s, _is_ascii| {
                 let res =
                     strfence::cstr::clamp_str_nul_sanitized_for_suffix(s, max_bytes, suffix_bytes);
@@ -973,18 +1033,21 @@ mod cstr {
     /// (`len(dst) - 1`, never an interior `\\0`) truncated it, then a trailing `\\0`, into
     /// `dst`. `suffix` must not contain `\\0`.
     #[pyfunction]
-    #[pyo3(signature = (dst, data, suffix = ""))]
+    #[pyo3(
+        signature = (dst, data, suffix = Box::default()),
+        text_signature = "(dst, data, suffix='')"
+    )]
     fn write_cstr_prefix_for_suffix(
         py: Python<'_>,
         dst: &Bound<'_, PyAny>,
         data: &Bound<'_, PyAny>,
-        suffix: &str,
+        #[pyo3(from_py_with = extract_suffix)] suffix: Box<str>,
     ) -> PyResult<CStrWriteResult> {
         if suffix.as_bytes().contains(&0) {
             return Err(PyValueError::new_err("suffix must not contain NUL"));
         }
         run_write_into(py, dst, data, |dst_mut, s, orig_len| {
-            let res = strfence::cstr::write_cstr_prefix_for_suffix(dst_mut, s, suffix);
+            let res = strfence::cstr::write_cstr_prefix_for_suffix(dst_mut, s, &suffix);
             CStrWriteResult {
                 written_bytes: res.written_bytes(),
                 retained_prefix_bytes: res.retained_prefix_bytes(),

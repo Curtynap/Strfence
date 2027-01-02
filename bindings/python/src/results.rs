@@ -4,10 +4,33 @@ use core::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyMemoryView, PySlice, PyString};
 
-use crate::input::validate_1d_u8_buffer_for_slice;
+use crate::error::{ReadError, utf8_error_to_py};
+use crate::input::{copy_str, validate_1d_u8_buffer_for_slice};
+
+/// Decodes valid UTF-8 into a new `str`, raising `MemoryError` where `PyString::new` panics.
+pub(crate) fn new_py_str<'py>(py: Python<'py>, utf8: &[u8]) -> PyResult<Bound<'py, PyString>> {
+    PyString::from_bytes(py, utf8).map_err(|err| match core::str::from_utf8(utf8) {
+        Ok(_) => err,
+        // CPython's `UnicodeDecodeError` would carry the payload in `.object`.
+        Err(invalid) => utf8_error_to_py(py, invalid),
+    })
+}
+
+/// Copies `raw` into a new `bytes`, raising `MemoryError` where `PyBytes::new` panics.
+pub(crate) fn new_py_bytes<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let len = ffi::Py_ssize_t::try_from(raw.len())
+        .map_err(|_| pyo3::exceptions::PyOverflowError::new_err("length exceeds isize::MAX"))?;
+    // SAFETY: `raw` is valid for `len` bytes, and the call returns a new `bytes` object or NULL
+    // with an exception set.
+    unsafe {
+        let bytes = ffi::PyBytes_FromStringAndSize(raw.as_ptr().cast(), len);
+        Ok(Bound::from_owned_ptr_or_err(py, bytes)?.cast_into_unchecked())
+    }
+}
 
 /// Internal storage for retained UTF-8 prefix text without copying huge immutable inputs.
 pub enum RetainedText {
@@ -46,14 +69,11 @@ impl RetainedText {
     /// Threshold above which `bytes` prefixes stay zero-copy rather than snapshotting.
     pub const BYTES_BORROW_THRESHOLD: usize = 4096;
 
-    pub fn from_py_str_slice(py_str: Py<PyString>, s: &str, end: usize) -> Self {
+    pub fn from_py_str_slice(py_str: Py<PyString>, s: &str, end: usize) -> Result<Self, ReadError> {
         if end == s.len() {
-            Self::PyStr(py_str)
+            Ok(Self::PyStr(py_str))
         } else {
-            Self::Owned {
-                text: Box::from(&s[..end]),
-                cached: OnceLock::new(),
-            }
+            Ok(Self::from_owned_string(copy_str(&s[..end])?))
         }
     }
 
@@ -66,21 +86,13 @@ impl RetainedText {
                 cached: OnceLock::new(),
             }
         } else {
-            // SAFETY: `end` was clamped from validated UTF-8 bytes at a scalar boundary.
+            // SAFETY: `end` was clamped from validated UTF-8 at a scalar boundary, and a `bytes`
+            // object never changes.
             let prefix = unsafe { core::str::from_utf8_unchecked(&slice[..end]) };
             Self::Owned {
                 text: Box::from(prefix),
                 cached: OnceLock::new(),
             }
-        }
-    }
-
-    pub fn from_validated_bytes(slice: &[u8], end: usize) -> Self {
-        // SAFETY: `end` was clamped from validated UTF-8 bytes at a scalar boundary.
-        let prefix = unsafe { core::str::from_utf8_unchecked(&slice[..end]) };
-        Self::Owned {
-            text: Box::from(prefix),
-            cached: OnceLock::new(),
         }
     }
 
@@ -99,7 +111,7 @@ impl RetainedText {
                     return Ok(s.clone_ref(py));
                 }
                 let raw = &bytes.as_bytes(py)[..*end];
-                let py_str = PyString::from_bytes(py, raw)?.unbind();
+                let py_str = new_py_str(py, raw)?.unbind();
                 let _ = cached.set(py_str.clone_ref(py));
                 Ok(cached.get().map_or(py_str, |s| s.clone_ref(py)))
             }
@@ -107,7 +119,7 @@ impl RetainedText {
                 if let Some(s) = cached.get() {
                     return Ok(s.clone_ref(py));
                 }
-                let py_str = PyString::new(py, text).unbind();
+                let py_str = new_py_str(py, text.as_bytes())?.unbind();
                 let _ = cached.set(py_str.clone_ref(py));
                 Ok(cached.get().map_or(py_str, |s| s.clone_ref(py)))
             }
@@ -119,7 +131,8 @@ impl RetainedText {
             Self::PyStr(s) => s.to_str(py),
             Self::BytesPrefix { bytes, end, .. } => {
                 let raw = &bytes.as_bytes(py)[..*end];
-                // SAFETY: `raw` is a scalar-bounded prefix of validated UTF-8 bytes.
+                // SAFETY: `raw` is a scalar-bounded prefix of validated UTF-8 in a `bytes`
+                // object, which never changes.
                 Ok(unsafe { core::str::from_utf8_unchecked(raw) })
             }
             Self::Owned { text, .. } => Ok(text),
@@ -150,17 +163,21 @@ fn slice_buffer<'py>(
 }
 
 /// Result of clamping UTF-8 text or bytes to a byte, line, word, or NUL boundary.
+///
+/// `text` includes a suffix appended by a `StreamClamper`; `end`, `was_truncated`,
+/// `dropped_bytes` and `slice(buf)` describe the retained input prefix alone.
 #[derive(Debug)]
 #[pyclass(frozen, module = "strfence._strfence")]
 pub struct ClampResult {
     pub(crate) retained: RetainedText,
     pub(crate) end: usize,
     pub(crate) original_len: usize,
+    pub(crate) suffix_applied: bool,
 }
 
 #[pymethods]
 impl ClampResult {
-    /// Retained UTF-8 prefix as a Python `str`.
+    /// Retained UTF-8 prefix, including an appended truncation suffix, as a Python `str`.
     #[getter]
     fn text(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
         self.retained.to_py_str(py)
@@ -190,6 +207,13 @@ impl ClampResult {
         self.original_len - self.end
     }
 
+    /// Whether a non-empty truncation suffix was appended to `.text`, which only a
+    /// `StreamClamper` created with `suffix=` does.
+    #[getter]
+    const fn suffix_applied(&self) -> bool {
+        self.suffix_applied
+    }
+
     /// Returns a zero-copy `memoryview` slice `buf[:self.end]` for a 1D byte buffer.
     fn slice<'py>(&self, py: Python<'py>, buf: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         slice_buffer(py, buf, self.end)
@@ -198,6 +222,7 @@ impl ClampResult {
     fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
         Ok(self.end == other.end
             && self.original_len == other.original_len
+            && self.suffix_applied == other.suffix_applied
             && self.retained.as_str(py)? == other.retained.as_str(py)?)
     }
 
@@ -205,20 +230,22 @@ impl ClampResult {
         Ok(hash_fields((
             self.end,
             self.original_len,
+            self.suffix_applied,
             self.retained.as_str(py)?,
         )))
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "ClampResult(end={}, original_len={}, was_truncated={})",
+            "ClampResult(end={}, original_len={}, was_truncated={}, suffix_applied={})",
             self.end,
             self.original_len,
             if self.end < self.original_len {
                 "True"
             } else {
                 "False"
-            }
+            },
+            if self.suffix_applied { "True" } else { "False" }
         )
     }
 }
@@ -1152,6 +1179,9 @@ impl NulSanitizedWriteResult {
 }
 
 /// Result of finalizing an incremental JSON-, URL-, or XML-encoded writer.
+///
+/// `text`, `bytes` and `written_bytes` include an appended truncation suffix;
+/// `retained_raw_bytes`, `end`, `was_truncated` and `dropped_bytes` exclude it.
 #[pyclass(frozen, module = "strfence._strfence")]
 pub struct EncodedWriteResult {
     pub(crate) retained: RetainedText,
@@ -1160,6 +1190,7 @@ pub struct EncodedWriteResult {
     pub(crate) retained_raw_bytes: usize,
     pub(crate) original_len: usize,
     pub(crate) was_truncated: bool,
+    pub(crate) suffix_applied: bool,
 }
 
 impl EncodedWriteResult {
@@ -1170,6 +1201,7 @@ impl EncodedWriteResult {
         retained_raw_bytes: usize,
         original_len: usize,
         was_truncated: bool,
+        suffix_applied: bool,
     ) -> Self {
         let written_bytes = bytes.as_bytes().len();
         let bytes = bytes.unbind();
@@ -1184,6 +1216,7 @@ impl EncodedWriteResult {
             retained_raw_bytes,
             original_len,
             was_truncated,
+            suffix_applied,
         }
     }
 }
@@ -1208,7 +1241,7 @@ impl EncodedWriteResult {
         self.written_bytes
     }
 
-    /// Number of raw unencoded input bytes represented by `.bytes`.
+    /// Number of raw unencoded input bytes represented by `.bytes` before any appended suffix.
     #[getter]
     const fn retained_raw_bytes(&self) -> usize {
         self.retained_raw_bytes
@@ -1238,30 +1271,38 @@ impl EncodedWriteResult {
         self.original_len.saturating_sub(self.retained_raw_bytes)
     }
 
-    fn __eq__(&self, other: &Self) -> bool {
-        self.written_bytes == other.written_bytes
-            && self.retained_raw_bytes == other.retained_raw_bytes
-            && self.original_len == other.original_len
-            && self.was_truncated == other.was_truncated
+    /// Whether a non-empty truncation suffix was appended to `.bytes`.
+    #[getter]
+    const fn suffix_applied(&self) -> bool {
+        self.suffix_applied
     }
 
-    /// Never includes `.bytes`, which `__eq__` ignores: results differing only there are equal.
-    fn __hash__(&self) -> isize {
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> bool {
+        self.retained_raw_bytes == other.retained_raw_bytes
+            && self.original_len == other.original_len
+            && self.was_truncated == other.was_truncated
+            && self.suffix_applied == other.suffix_applied
+            && self.bytes.as_bytes(py) == other.bytes.as_bytes(py)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> isize {
         hash_fields((
-            self.written_bytes,
             self.retained_raw_bytes,
             self.original_len,
             self.was_truncated,
+            self.suffix_applied,
+            self.bytes.as_bytes(py),
         ))
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "EncodedWriteResult(written_bytes={}, retained_raw_bytes={}, original_len={}, was_truncated={})",
+            "EncodedWriteResult(written_bytes={}, retained_raw_bytes={}, original_len={}, was_truncated={}, suffix_applied={})",
             self.written_bytes,
             self.retained_raw_bytes,
             self.original_len,
-            if self.was_truncated { "True" } else { "False" }
+            if self.was_truncated { "True" } else { "False" },
+            if self.suffix_applied { "True" } else { "False" }
         )
     }
 }
@@ -1358,20 +1399,21 @@ impl BoundedWriteResult {
         self.suffix_applied
     }
 
-    fn __eq__(&self, other: &Self) -> bool {
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> bool {
         self.retained_prefix_bytes == other.retained_prefix_bytes
             && self.original_len == other.original_len
             && self.was_truncated == other.was_truncated
             && self.suffix_applied == other.suffix_applied
+            && self.bytes.as_bytes(py) == other.bytes.as_bytes(py)
     }
 
-    /// Never includes `.bytes`, which `__eq__` ignores: results differing only there are equal.
-    fn __hash__(&self) -> isize {
+    fn __hash__(&self, py: Python<'_>) -> isize {
         hash_fields((
             self.retained_prefix_bytes,
             self.original_len,
             self.was_truncated,
             self.suffix_applied,
+            self.bytes.as_bytes(py),
         ))
     }
 
@@ -1498,8 +1540,9 @@ impl BoundedCStrResult {
         self.nul_terminated
     }
 
-    /// Whether an interior `\0` was encountered (truncating in `until_nul` mode, or replaced
-    /// with U+FFFD in `nul_sanitized` mode).
+    /// Whether an interior `\0` stopped the output in `until_nul` mode, or, in `nul_sanitized`
+    /// mode, whether the retained output contains a `\0` replaced with U+FFFD. Making room for
+    /// a suffix can drop the only replaced `\0`, and this is then `False`.
     #[getter]
     const fn had_nul(&self) -> bool {
         self.had_nul
@@ -1513,17 +1556,17 @@ impl BoundedCStrResult {
         self.suffix_applied
     }
 
-    fn __eq__(&self, other: &Self) -> bool {
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> bool {
         self.retained_raw_bytes == other.retained_raw_bytes
             && self.original_len == other.original_len
             && self.was_truncated == other.was_truncated
             && self.nul_terminated == other.nul_terminated
             && self.had_nul == other.had_nul
             && self.suffix_applied == other.suffix_applied
+            && self.bytes_with_nul.as_bytes(py) == other.bytes_with_nul.as_bytes(py)
     }
 
-    /// Never includes `.bytes`, which `__eq__` ignores: results differing only there are equal.
-    fn __hash__(&self) -> isize {
+    fn __hash__(&self, py: Python<'_>) -> isize {
         hash_fields((
             self.retained_raw_bytes,
             self.original_len,
@@ -1531,6 +1574,7 @@ impl BoundedCStrResult {
             self.nul_terminated,
             self.had_nul,
             self.suffix_applied,
+            self.bytes_with_nul.as_bytes(py),
         ))
     }
 
@@ -1560,7 +1604,7 @@ impl OwnedStreamClamp {
     /// Retained UTF-8 prefix of the stream.
     #[getter]
     fn text(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
-        Ok(PyString::new(py, &self.text).unbind())
+        Ok(new_py_str(py, self.text.as_bytes())?.unbind())
     }
 
     /// Total byte length of the validated stream.
