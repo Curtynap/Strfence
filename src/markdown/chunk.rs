@@ -1137,12 +1137,39 @@ impl<'a> MarkdownChunks<'a> {
             } else {
                 limit
             };
+        let word = self.word_start(hard);
+        let hard = if has_earlier || word > start {
+            word
+        } else {
+            hard
+        };
         let splits_tag = text.rfind('<') > text.rfind('>');
         let split_word = !has_earlier || !splits_tag && text.len() >= self.limit.div_ceil(2);
         words()
             .find(|&end| self.reads_on(line, end))
             .or_else(|| words().next())
             .or_else(|| split_word.then_some(hard).filter(keeps_meaning))
+    }
+
+    /// Returns where the word around `at` starts, or `at` if it is not inside a word that
+    /// would fit whole in the next chunk.
+    ///
+    /// Links above all should stay whole. Only ASCII counts, because text without spaces,
+    /// such as Chinese, can be cut between any two characters.
+    fn word_start(&self, at: usize) -> usize {
+        let bytes = self.input.as_bytes();
+        let graphic = |byte: &&u8| byte.is_ascii_graphic();
+        let head = bytes[self.pos..at].iter().rev().take_while(graphic).count();
+        let tail = bytes[at..]
+            .iter()
+            .take(self.limit)
+            .take_while(graphic)
+            .count();
+        if tail > 0 && head + tail <= self.limit {
+            at - head
+        } else {
+            at
+        }
     }
 
     /// Returns whether the rest of `line` after `end` keeps its meaning in a new chunk.

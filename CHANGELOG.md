@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Markdown chunks keep links whole
+
+- `chunk_str_markdown` no longer splits a word that would fit whole in the next
+  chunk. A link on a line of its own could be cut in two to fill a chunk, which
+  broke it in both. Text without spaces, such as Chinese, is still cut where the
+  limit falls.
+
 ### `bindings/python/` is faster
 
 - **Long strings:** clamping an ASCII `str` takes the same time at any length,
