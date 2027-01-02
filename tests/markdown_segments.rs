@@ -187,6 +187,7 @@ fn segments_begin_and_end_at_the_right_lines() {
     split(&["\n", "```"]);
     split(&["```\n```\n", "a"]);
     split(&["```\na\n```\n", "```\n"]);
+    split(&["```\na\n```\t\n", "b\n"]);
     let input = "> ```\n> a\n> ```\n";
     assert_eq!(codes(input)[0].source(), input);
     assert_eq!(codes(input)[0].raw_content(), "> a\n");
@@ -224,6 +225,8 @@ fn only_a_matching_fence_closes_a_top_level_block() {
 fn unusual_tags_and_tables() {
     assert_eq!(codes("```py\u{3000}x\n")[0].tag(), Some("py"));
     assert_eq!(codes("```json\n")[0].language(&[("JSON", 1)]), Some(1));
+    // The first matching row wins.
+    assert_eq!(codes("```h\n")[0].language(&[("h", 1), ("H", 2)]), Some(1));
 }
 
 #[test]

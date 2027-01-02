@@ -40,8 +40,8 @@
 //!
 //! An inline `<!--` counts as an open comment until its paragraph ends, unless it is
 //! escaped or in a code span that closes on the same line. An underlined heading is
-//! recognized only when its underline fits. A `===` line always ends the paragraph
-//! before it, even one made up only of link reference definitions.
+//! recognized only when its underline fits. An underline such as `===` or `--` always
+//! ends the paragraph before it, even one made up only of link reference definitions.
 //!
 //! Inline code, emphasis, links and inline HTML tags are not repaired when a line
 //! has to be cut. A preview ends before the first line nested more than 32 containers
