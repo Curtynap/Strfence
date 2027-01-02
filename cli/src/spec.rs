@@ -45,7 +45,7 @@ pub struct Spec {
     /// The text field that the terminal prints by default. It is a field of `list` if
     /// there is a list. Without one, the terminal prints every field by name.
     pub prints: Option<&'static str>,
-    /// At least one. They appear in the help, and `strfence check` runs them.
+    /// At least one. `strfence list --json` shows them, and `strfence check` runs them.
     pub examples: &'static [Example],
 }
 
@@ -68,7 +68,7 @@ pub enum ArgKind {
     Count { min: u64, max: u64 },
     /// Text of at most `max_bytes` bytes.
     Text { max_bytes: usize },
-    /// One of these words.
+    /// One of these words. Each is one line of text.
     Choice(&'static [&'static str]),
 }
 
@@ -154,8 +154,9 @@ impl Spec {
         if !is_line(self.summary) || self.summary.chars().count() > 100 {
             return Some("the summary must be one line of 1 to 100 characters".into());
         }
-        if self.description.trim().is_empty() {
-            return Some("the description is empty".into());
+        let unsafe_to_print = |c: char| c.is_control() && !c.is_whitespace();
+        if self.description.trim().is_empty() || self.description.contains(unsafe_to_print) {
+            return Some("the description must be text without control characters".into());
         }
         if let Some(rule) = self.broken_arg().or_else(|| self.broken_result()) {
             return Some(rule);
@@ -181,36 +182,42 @@ impl Spec {
             if !is_line(arg.help) {
                 return Some(format!("argument {name:?}: the help must be one line"));
             }
-            let fits = match (arg.kind, arg.need) {
-                (ArgKind::Flag, need) => matches!(need, Need::Optional),
-                (ArgKind::Count { min, max }, need) => {
+            let (fits, rule) = match (arg.kind, arg.need) {
+                (ArgKind::Flag, need) => (
+                    matches!(need, Need::Optional),
+                    "a flag cannot be required or have a default",
+                ),
+                (ArgKind::Count { min, max }, need) => (
                     min <= max
                         && max <= MAX_COUNT
                         && match need {
                             Need::DefaultCount(value) => (min..=max).contains(&value),
                             Need::DefaultText(_) => false,
                             Need::Required | Need::Optional => true,
-                        }
-                }
-                (ArgKind::Text { max_bytes }, need) => match need {
-                    Need::DefaultText(text) => text.len() <= max_bytes,
-                    Need::DefaultCount(_) => false,
-                    Need::Required | Need::Optional => true,
-                },
-                (ArgKind::Choice(words), need) => {
+                        },
+                    "min, a default and max must be whole numbers in order, up to 2^53 - 1",
+                ),
+                (ArgKind::Text { max_bytes }, need) => (
+                    match need {
+                        Need::DefaultText(text) => text.len() <= max_bytes,
+                        Need::DefaultCount(_) => false,
+                        Need::Required | Need::Optional => true,
+                    },
+                    "a default must be text of at most max_bytes bytes",
+                ),
+                (ArgKind::Choice(words), need) => (
                     !words.is_empty()
-                        && words.iter().all(|word| is_name(word))
+                        && words.iter().all(|word| is_line(word))
                         && match need {
                             Need::DefaultText(word) => words.contains(&word),
                             Need::DefaultCount(_) => false,
                             Need::Required | Need::Optional => true,
-                        }
-                }
+                        },
+                    "choices must be lines of text, and a default one of them",
+                ),
             };
             if !fits {
-                return Some(format!(
-                    "argument {name:?}: its kind, limits and default do not fit together"
-                ));
+                return Some(format!("argument {name:?}: {rule}"));
             }
         }
         None

@@ -226,18 +226,21 @@ fn a_description_that_breaks_a_rule_is_refused() {
         ),
         (args!(ARG, ARG), "twice"),
         (args!(Arg { help: "", ..ARG }), "one line"),
-        (args!(arg("x", ArgKind::Flag, Need::Required)), "do not fit"),
+        (
+            args!(arg("x", ArgKind::Flag, Need::Required)),
+            "a flag cannot",
+        ),
         (
             args!(arg("x", COUNT_KIND, Need::DefaultCount(6))),
-            "do not fit",
+            "in order",
         ),
         (
             args!(arg("x", COUNT_KIND, Need::DefaultText("1"))),
-            "do not fit",
+            "in order",
         ),
         (
             args!(arg("x", ArgKind::Count { min: 2, max: 1 }, Need::Optional)),
-            "do not fit",
+            "in order",
         ),
         (
             args!(arg(
@@ -248,7 +251,7 @@ fn a_description_that_breaks_a_rule_is_refused() {
                 },
                 Need::Optional
             )),
-            "do not fit",
+            "2^53 - 1",
         ),
         (
             args!(arg(
@@ -256,29 +259,42 @@ fn a_description_that_breaks_a_rule_is_refused() {
                 ArgKind::Text { max_bytes: 1 },
                 Need::DefaultText("ab")
             )),
-            "do not fit",
+            "at most max_bytes",
         ),
         (
             args!(arg("x", ArgKind::Choice(&[]), Need::Optional)),
-            "do not fit",
+            "choices must",
         ),
-        (args!(arg("x", WORDS, Need::DefaultText("c"))), "do not fit"),
-        (args!(arg("x", WORDS, Need::DefaultCount(1))), "do not fit"),
+        (
+            args!(arg("x", WORDS, Need::DefaultText("c"))),
+            "choices must",
+        ),
+        (
+            args!(arg("x", WORDS, Need::DefaultCount(1))),
+            "choices must",
+        ),
         (
             args!(arg(
                 "x",
                 ArgKind::Text { max_bytes: 1 },
                 Need::DefaultCount(1)
             )),
-            "do not fit",
+            "a default must be text",
         ),
         (
-            args!(arg("x", ArgKind::Choice(&["A b"]), Need::Optional)),
-            "do not fit",
+            args!(arg("x", ArgKind::Choice(&["a\nb"]), Need::Optional)),
+            "choices must",
         ),
         (
             Spec {
                 description: " ",
+                ..GOOD
+            },
+            "description",
+        ),
+        (
+            Spec {
+                description: "a\u{1b}[2J",
                 ..GOOD
             },
             "description",
@@ -383,6 +399,10 @@ fn a_result_that_differs_from_the_description_never_gets_out() {
         let failure = call(spec, body).unwrap_err();
         assert_eq!(failure.kind(), FailureKind::Contract, "{index}: {failure}");
     }
+    let too_large: Body = |_, _, out| out.finish(&[("text", "a".into()), ("n", u64::MAX.into())]);
+    let message = call(GOOD, too_large).unwrap_err().to_string();
+    assert!(message.contains("it must give field \"n\""), "{message}");
+    assert!(message.contains("at most 9007199254740991"), "{message}");
 }
 
 #[test]
@@ -570,6 +590,7 @@ fn every_reserved_name_is_refused() {
         Spec {
             name,
             summary,
+            description: "One.\n\n\tTwo.",
             ..GOOD
         }
         .validate(),
@@ -597,8 +618,8 @@ fn schemas_say_exactly_what_the_kernel_accepts() {
             },
             Arg {
                 name: "word",
-                kind: ArgKind::Choice(&["a", "b"]),
-                need: Need::DefaultText("b"),
+                kind: ArgKind::Choice(&["utf-8", "A4"]),
+                need: Need::DefaultText("A4"),
                 ..ARG
             },
         ],
@@ -611,6 +632,7 @@ fn schemas_say_exactly_what_the_kernel_accepts() {
         prints: None,
         ..GOOD
     };
+    assert_eq!(ALL.validate(), Ok(()));
     assert_eq!(
         ALL.input_schema(),
         json!({
@@ -620,7 +642,7 @@ fn schemas_say_exactly_what_the_kernel_accepts() {
                 "on": {"type": "boolean", "default": false, "description": "A size."},
                 "size": {"type": "integer", "minimum": 1, "maximum": 5, "description": "A size."},
                 "n": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3, "description": "A size."},
-                "word": {"type": "string", "enum": ["a", "b"], "default": "b", "description": "A size."},
+                "word": {"type": "string", "enum": ["utf-8", "A4"], "default": "A4", "description": "A size."},
             },
             "required": ["text", "size"],
             "additionalProperties": false,

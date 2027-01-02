@@ -93,18 +93,20 @@ caller.
 
 1. **Describe everything.** Each command declares its name, help, arguments, result fields
    and at least one example with its exact result. Names are 1 to 32 lowercase letters,
-   digits or `_`. Names that are taken or reserved are refused.
+   digits or `_`, and start with a letter. Names that are taken or reserved are refused.
 2. **Arguments are checked first.** The plugin sees only values that fit its description.
-3. **Results are checked too.** They must have exactly the declared fields, in order and of
-   the declared type.
+3. **Results are checked too.** They must have exactly the declared fields, each of the
+   declared type, and no count above 2^53 - 1. In Rust, they must also be in order.
 4. **Same input, same result.** A command depends only on its text and arguments.
 5. **Sizes are limited.** Text may have 16 MiB (`--max-input` changes this) and a result
    64 MiB. A plugin program has 10 seconds for each answer.
-6. **Failures stay contained.** A crash ends that call only. A plugin program that stops,
-   hangs or answers the wrong request is not used again until the next start.
+6. **Failures stay contained.** A crash ends that call only. A plugin program is stopped, and
+   not used again until the next start, if it ends, takes too long, or answers with
+   anything but one line of JSON with the right `id`.
 
 The kernel enforces 1, 2, 3, 5 and 6. Rule 4 cannot be proven, but `strfence check` runs
-every example twice, with its own text and with awkward text, and compares the results:
+every example twice, with its own text and with awkward text, and compares the results. It
+also tests that a plugin program ends when its input does:
 
 ```sh
 strfence --plugin ./shout.py check
@@ -118,21 +120,28 @@ stops everything. In Rust, write no output except through `Output` and `eprintln
 
 ### Messages for a plugin program
 
-Read one line, write exactly one line, and repeat until the input ends. Write nothing before
-a request, and write messages for people to standard error.
+Read one line, write exactly one line, flush it, and repeat until the input ends. Write
+nothing before a request, and write messages for people to standard error.
 
 ```text
--> {"interface":1,"id":0,"describe":true}
-<- {"id":0,"interface":1,"commands":[...]}
--> {"id":1,"command":"shout","text":"hi","args":{"times":1}}
-<- {"id":1,"result":{"text":"HI"}}
-<- {"id":1,"error":"what the caller should change"}
+-> {"interface":1,"id":407,"describe":true}
+<- {"id":407,"interface":1,"commands":[...]}
+-> {"id":852,"command":"shout","text":"hi","args":{"times":1}}
+<- {"id":852,"result":{"text":"HI"}}
+<- {"id":852,"error":"what the caller should change"}
 ```
 
-The last line is the other possible answer. An error is one line of at most 1000 bytes.
-`args` always has every flag and every argument with a default. An optional argument that
-was not given is left out. Ignore keys in a request that you do not know, because later
-versions may add some. All text must be whole Unicode characters.
+The last line is the other possible answer, also to the first request. An error is one line
+of at most 1000 bytes. Repeat the `id` of the request. It is a random whole number below
+2^31, so do not count it yourself. `args` always has every flag and every argument with a
+default. An optional argument that was not given is left out. Ignore keys in a request that
+you do not know, because later versions may add some. Write each key once, because only the
+last one counts. All text must be whole Unicode characters. In JavaScript, for example,
+`slice` can cut an emoji in half.
+
+Most languages keep output to a pipe in a buffer, so the flush after each line matters. When
+the input ends, finish within a second. Nothing else ends your program if strfence is
+killed.
 
 A command's description has these keys, and no others:
 
@@ -146,13 +155,20 @@ A command's description has these keys, and no others:
 | `examples` | At least one: `text`, `args` and the exact `result` |
 
 An argument has `name`, `help`, `type`, and either `"required": true`, a `default` or
-neither. Its type is `flag`, `count` with `min` and `max`, `text` with `max_bytes`, or
-`choice` with `choices`. A field has `name`, `help`, `type` (`text`, `count` or `flag`) and
-`"optional": true` if it can be null. `strfence list --json` shows the built-in commands in
-this form.
+neither. Its type is `flag`, `count` with `min` and `max` (at most 2^53 - 1), `text` with
+`max_bytes`, or `choice` with `choices`. A flag is off unless the caller sets it, so it
+cannot be required or have a default. A field has `name`, `help`, `type` (`text`, `count` or
+`flag`) and `"optional": true` if it can be null. `prints` names a field of the `list` if
+there is one, and that field cannot be optional. `strfence list --json` shows the built-in
+commands in this form.
 
-`--plugin` takes the path of a program, without arguments. If that is a shell script, it
-must start the real program with `exec`, or a hung program cannot be stopped.
+`--plugin` takes the path of a program, without arguments. `PATH` is not searched, so
+`--plugin shout.py` means a file in the current folder. In the configuration of an
+assistant, write the full path.
+
+When a plugin program hangs, strfence stops only that program, not others that it has
+started, and only while strfence itself runs. A shell script must therefore start the real
+program with `exec`.
 
 ## Is it easy for an AI to use?
 

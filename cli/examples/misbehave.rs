@@ -4,54 +4,60 @@ use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 
+/// Describes the command, with the mistake that `mode` names.
+fn describe(mode: &str) -> Value {
+    let mut command = json!({
+        "name": "obey",
+        "summary": "Do what the text says.",
+        "description": "For tests.",
+        "args": [{"name": "size", "type": "count", "min": 0, "max": 9, "default": 3, "help": "A size."}],
+        "list": {"name": "items", "help": "Items.", "fields": [
+            {"name": "n", "type": "count", "help": "A number."}]},
+        "fields": [{"name": "size", "type": "count", "help": "The size.", "optional": true}],
+        "examples": [{"text": "", "args": {}, "result": {"items": [{"n": 1}], "size": 3}}],
+    });
+    let example = &mut command["examples"][0];
+    match mode {
+        "no-result" => drop(example.as_object_mut().unwrap().remove("result")),
+        "no-example-args" => drop(example.as_object_mut().unwrap().remove("args")),
+        "example-key" => example["color"] = json!(1),
+        "wrong-example" => example["args"] = json!({"size": 4}),
+        "text-for-count" => example["args"] = json!({"size": "3"}),
+        "unknown-key" => command["color"] = json!("red"),
+        "bad-name" => command["name"] = json!("Bad Name"),
+        "taken-name" => command["name"] = json!("clamp"),
+        "reserved-name" => command["name"] = json!("mcp"),
+        "no-examples" => command["examples"] = json!([]),
+        "arg-key" => command["args"][0]["color"] = json!(1),
+        "list-key" => command["list"]["color"] = json!(1),
+        "field-key" => command["fields"][0]["color"] = json!(1),
+        "required-default" => command["args"][0]["required"] = json!(true),
+        "esc-description" => command["description"] = json!("\u{1b}[31mred"),
+        "esc-default" => {
+            command["args"][0] = json!({"name": "size", "type": "text", "max_bytes": 9, "default": "\u{1b}[2J\n", "help": "A size."});
+        }
+        _ => {}
+    }
+    command
+}
+
 fn main() {
     let mode = std::env::var("MISBEHAVE").unwrap_or_default();
+    let mut late = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let id = &request["id"];
+        if let Some(line) = late.take() {
+            println!("{line}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         let answer = if request["describe"] == true {
-            let mut command = json!({
-                "name": "obey",
-                "summary": "Do what the text says.",
-                "description": "For tests.",
-                "args": [{"name": "size", "type": "count", "min": 0, "max": 9, "default": 3, "help": "A size."}],
-                "list": {"name": "items", "help": "Items.", "fields": [
-                    {"name": "n", "type": "count", "help": "A number."}]},
-                "fields": [{"name": "size", "type": "count", "help": "The size.", "optional": true}],
-                "examples": [{"text": "", "args": {}, "result": {"items": [{"n": 1}], "size": 3}}],
-            });
-            let mut interface = 1;
+            let command = describe(&mode);
             match mode.as_str() {
-                "unknown-key" => command["color"] = json!("red"),
-                "bad-name" => command["name"] = json!("Bad Name"),
-                "taken-name" => command["name"] = json!("clamp"),
-                "reserved-name" => command["name"] = json!("mcp"),
-                "no-examples" => command["examples"] = json!([]),
-                "interface" => interface = 2,
-                "arg-key" => command["args"][0]["color"] = json!(1),
-                "list-key" => command["list"]["color"] = json!(1),
-                "field-key" => command["fields"][0]["color"] = json!(1),
-                "example-key" => command["examples"][0]["color"] = json!(1),
-                "required-default" => command["args"][0]["required"] = json!(true),
-                "no-result" => drop(
-                    command["examples"][0]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("result"),
-                ),
-                "no-example-args" => drop(
-                    command["examples"][0]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("args"),
-                ),
-                "wrong-example" => command["examples"][0]["args"] = json!({"size": 4}),
                 "exit" => return,
-                "text-for-count" => command["examples"][0]["args"] = json!({"size": "3"}),
-                "no-commands" => {
-                    println!("{}", json!({"id": id, "interface": 1, "commands": []}));
-                    continue;
-                }
+                "start-error" => json!({"id": id, "error": "the model is missing"}),
+                "no-commands" => json!({"id": id, "interface": 1, "commands": []}),
+                "interface" => json!({"id": id, "interface": 2, "commands": [command]}),
                 "early" => {
                     let both = [
                         json!({"id": id, "interface": 1, "commands": [command]}),
@@ -61,9 +67,8 @@ fn main() {
                     std::io::stdout().write_all(both.as_bytes()).unwrap();
                     continue;
                 }
-                _ => {}
+                _ => json!({"id": id, "interface": 1, "commands": [command]}),
             }
-            json!({"id": id, "interface": interface, "commands": [command]})
         } else {
             let good = json!({"items": [{"n": 1}], "size": request["args"]["size"]});
             match request["text"].as_str().unwrap() {
@@ -83,6 +88,19 @@ fn main() {
                     json!({"id": id, "result": {"items": vec![json!({"n": 1}); 50_000], "size": 1}})
                 }
                 "wrong id" => json!({"id": 99, "result": good}),
+                "late copy" => {
+                    late = Some(json!({"id": id, "result": good}));
+                    json!({"id": id, "result": good})
+                }
+                "late guess" => {
+                    late = Some(json!({"id": id.as_u64().unwrap() + 1, "result": good}));
+                    json!({"id": id, "result": good})
+                }
+                "half character" => {
+                    println!(r#"{{"id":{id},"error":"cut \ud83d"}}"#);
+                    continue;
+                }
+                "\0" if mode == "fragile" => return,
                 "exit" => return,
                 "hang" => loop {
                     std::thread::park();
@@ -92,5 +110,12 @@ fn main() {
         };
         println!("{answer}");
         std::io::stdout().flush().unwrap();
+    }
+    match mode.as_str() {
+        "tidy" => eprintln!("cleaned up"),
+        "ignore-end" => loop {
+            std::thread::park();
+        },
+        _ => {}
     }
 }

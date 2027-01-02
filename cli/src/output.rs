@@ -1,6 +1,6 @@
 //! Checked results.
 
-use crate::{Failure, Field, FieldKind, Spec};
+use crate::{Failure, Field, FieldKind, MAX_COUNT, Spec};
 
 /// A value for one declared [`Field`]. `()`-like absence is [`Value::Missing`].
 #[derive(Clone, Copy)]
@@ -161,12 +161,12 @@ impl Output {
             let fits = match value {
                 Value::Missing => field.optional,
                 Value::Text(_) => field.kind == FieldKind::Text,
-                Value::Count(count) => field.kind == FieldKind::Count && *count <= crate::MAX_COUNT,
+                Value::Count(count) => field.kind == FieldKind::Count && *count <= MAX_COUNT,
                 Value::Flag(_) => field.kind == FieldKind::Flag,
             };
             if field.name != *name || !fits {
                 return Err(Failure::contract(format!(
-                    "field {:?} is missing, out of order or of the wrong kind",
+                    "must give field {:?} in order and of its type; a count is at most {MAX_COUNT}",
                     field.name
                 )));
             }

@@ -150,7 +150,7 @@ fn read_arg(json: Json) -> Result<Arg, String> {
         Some(Json::Number(number)) => {
             Need::DefaultCount(number.as_u64().ok_or("a default must be a whole number")?)
         }
-        Some(_) => return Err("a default must be text or a whole number".into()),
+        Some(_) => return Err("a default must be text or a whole number; a flag has none".into()),
     };
     let arg = Arg {
         name: object.text("name")?,

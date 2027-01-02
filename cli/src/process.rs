@@ -4,23 +4,26 @@
 //! per line to its output. It stays running between calls.
 //!
 //! ```text
-//! -> {"interface":1,"id":0,"describe":true}
-//! <- {"id":0,"interface":1,"commands":[...]}     as printed by `strfence list --json`
-//! -> {"id":1,"command":"shout","text":"hi","args":{}}
-//! <- {"id":1,"result":{"text":"HI"}}             or {"id":1,"error":"what to fix"}
+//! -> {"interface":1,"id":407,"describe":true}
+//! <- {"id":407,"interface":1,"commands":[...]}   as printed by `strfence list --json`
+//! -> {"id":852,"command":"shout","text":"hi","args":{}}
+//! <- {"id":852,"result":{"text":"HI"}}           or {"id":852,"error":"what to fix"}
 //! ```
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value as Json, json};
+use serde_json::{Map, Value as Json, json, value::RawValue};
 
-use crate::lines::{self, Line, read_line};
+use crate::lines::{self, HALF_CHARACTER, Line, read_line};
 use crate::{
     Args, Command, Failure, FailureKind, Field, FieldKind, INTERFACE, Limits, Output, Spec, Value,
     manifest,
@@ -28,6 +31,8 @@ use crate::{
 
 /// Time that a program has for each answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Time that a program has to end after its input has.
+const LAST_WORK: Duration = Duration::from_secs(1);
 
 /// Starts `program`, without a shell, and returns the commands it describes.
 ///
@@ -43,8 +48,11 @@ pub fn load(program: &OsStr, limits: Limits) -> Result<Vec<Box<dyn Command>>, St
     let describe = json!({"interface": INTERFACE, "describe": true});
     let fail = |problem: String| format!("plugin {shown:?}: {problem}");
     let mut answer = connection
-        .ask(describe)
-        .map_err(|failure| fail(failure.message().into()))?;
+        .ask(describe, build_all)
+        .map_err(|failure| fail(failure.to_string()))?;
+    if let Some(Json::String(error)) = answer.remove("error") {
+        return Err(fail(Failure::usage(error).checked().to_string()));
+    }
     let interface = answer.remove("interface");
     if interface.as_ref().and_then(Json::as_u64) != Some(INTERFACE) {
         return Err(fail(format!("it does not support interface {INTERFACE}")));
@@ -81,34 +89,68 @@ impl Command for External {
         true
     }
 
+    fn end(&self) -> bool {
+        self.connection.end()
+    }
+
     fn run(&self, text: &str, args: &Args, out: &mut Output) -> Result<(), Failure> {
         let request = json!({"command": self.spec.name, "text": text, "args": args.to_json()});
-        let mut answer = self.connection.ask(request)?;
-        let result = answer.remove("result");
-        let error = answer.remove("error");
-        match (result, error) {
-            (Some(Json::Object(mut result)), None) if answer.is_empty() => {
-                if let Some(list) = self.spec.list {
-                    let Some(Json::Array(items)) = result.remove(list.name) else {
-                        return Err(Failure::contract(format!("left out {:?}", list.name)));
-                    };
-                    for item in &items {
-                        let Json::Object(item) = item else {
-                            return Err(Failure::contract("returned an item that is no object"));
-                        };
-                        out.item(&record(list.fields, item)?)?;
-                    }
+        self.connection.ask(request, |mut answer| {
+            let result = answer.remove("result");
+            let error = answer.remove("error");
+            let neither = || Failure::contract("must return either a result or an error text");
+            match (result, error) {
+                (Some(result), None) if answer.is_empty() => {
+                    let result = serde_json::from_str(result.get()).map_err(|_| neither())?;
+                    self.read(result, out)
                 }
-                out.finish(&record(self.spec.fields, &result)?)
+                (None, Some(error)) if answer.is_empty() => match build(error)? {
+                    Json::String(message) => Err(Failure::usage(message)),
+                    _ => Err(neither()),
+                },
+                _ => Err(neither()),
             }
-            (None, Some(Json::String(message))) if answer.is_empty() => {
-                Err(Failure::new(FailureKind::Usage, message))
-            }
-            _ => Err(Failure::contract(
-                "must return either a result or an error text",
-            )),
-        }
+        })
     }
+}
+
+impl External {
+    fn read(&self, mut result: Shallow, out: &mut Output) -> Result<(), Failure> {
+        if let Some(list) = self.spec.list {
+            let items = result.remove(list.name);
+            let items = items.map(|items| serde_json::from_str::<Vec<&RawValue>>(items.get()));
+            let Some(Ok(items)) = items else {
+                return Err(Failure::contract(format!("left out {:?}", list.name)));
+            };
+            for item in items {
+                let Json::Object(item) = build(item)? else {
+                    return Err(Failure::contract("returned an item that is no object"));
+                };
+                out.item(&record(list.fields, &item)?)?;
+            }
+        }
+        out.finish(&record(self.spec.fields, &build_all(result)?)?)
+    }
+}
+
+/// A JSON object whose values are checked but not built. Building a long list at once could
+/// take 90 times the memory of its JSON.
+type Shallow<'a> = BTreeMap<String, &'a RawValue>;
+
+fn build(raw: &RawValue) -> Result<Json, Failure> {
+    serde_json::from_str(raw.get()).map_err(|_| {
+        let halved = lines::replace_half_characters(raw.get().as_bytes()).is_some();
+        Failure::contract(if halved {
+            format!("returned {HALF_CHARACTER}")
+        } else {
+            "returned a value that is too large or nested too deeply".into()
+        })
+    })
+}
+
+fn build_all(object: Shallow) -> Result<Map<String, Json>, Failure> {
+    let pairs = object.into_iter();
+    pairs.map(|(name, raw)| Ok((name, build(raw)?))).collect()
 }
 
 /// Puts a JSON object's values in declared order. [`Output`] checks the rest.
@@ -146,15 +188,15 @@ struct Connection {
 }
 
 struct Channel {
-    /// `None` once the program has failed. It is not started again.
+    /// `None` once the program has failed or has to end. It is not started again.
     requests: Option<Sender<Vec<u8>>>,
     answers: Receiver<Result<Vec<u8>, Failure>>,
-    next_id: u64,
 }
 
 impl Connection {
     fn start(program: &OsStr, limits: Limits) -> std::io::Result<Self> {
-        let mut child = std::process::Command::new(program)
+        // A name alone would be looked for on PATH.
+        let mut child = std::process::Command::new(Path::new(".").join(program))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -169,16 +211,20 @@ impl Connection {
             channel: Mutex::new(Channel {
                 requests: Some(requests),
                 answers,
-                next_id: 0,
             }),
         })
     }
 
-    /// Sends one request and returns its answer without the `id`.
-    fn ask(&self, mut request: Json) -> Result<Map<String, Json>, Failure> {
+    /// Sends one request and reads its answer, which is passed on without the `id`.
+    fn ask<T>(
+        &self,
+        mut request: Json,
+        read: impl FnOnce(Shallow) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let mut channel = self.channel.lock().unwrap_or_else(PoisonError::into_inner);
-        let id = channel.next_id;
-        channel.next_id += 1;
+        // No program can guess it, so a line that answers nothing or another request is never
+        // taken for this answer. Every language can hold a number below 2^31 exactly.
+        let id = RandomState::new().build_hasher().finish() >> 33;
         request["id"] = id.into();
         let mut line = request.to_string().into_bytes();
         line.push(b'\n');
@@ -190,26 +236,44 @@ impl Connection {
         let _ = requests.send(line);
         let answer = match channel.answers.recv_timeout(TIMEOUT) {
             Ok(answer) => answer,
-            Err(RecvTimeoutError::Timeout) => {
-                Err(stopped("the plugin took longer than 10 seconds"))
-            }
+            Err(RecvTimeoutError::Timeout) => Err(stopped(
+                "the plugin took longer than 10 seconds, or did not flush its answer",
+            )),
             Err(RecvTimeoutError::Disconnected) => Err(stopped("the plugin stopped")),
         };
-        let object = answer.and_then(|answer| {
-            let mut object: Map<String, Json> = serde_json::from_slice(&answer)
-                .map_err(|_| Failure::contract("must answer with one valid JSON object"))?;
-            if object.remove("id") == Some(id.into()) {
-                Ok(object)
-            } else {
-                Err(Failure::contract("must repeat the id of the request"))
+        let confirmed = answer.as_ref().map_err(Clone::clone).and_then(|line| {
+            let mut object: Shallow = serde_json::from_slice(line)
+                .map_err(|_| Failure::contract("must answer with one JSON object in UTF-8"))?;
+            match object.remove("id") {
+                Some(given) if given.get() == id.to_string() => Ok(object),
+                _ => Err(Failure::contract("must repeat the id of the request")),
             }
         });
-        if object.is_err() {
+        if confirmed.is_err() {
             // Later answers could belong to other requests, so none can be trusted.
             channel.requests = None;
             self.stop();
         }
-        object
+        read(confirmed?)
+    }
+
+    /// Ends the program's input, so that it can finish its work. Returns whether it then
+    /// ended by itself.
+    fn end(&self) -> bool {
+        // The relay closes the input when it has no more requests.
+        let mut channel = self.channel.lock().unwrap_or_else(PoisonError::into_inner);
+        channel.requests = None;
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let begin = Instant::now();
+        while begin.elapsed() < LAST_WORK {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return true;
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+        drop(child);
+        self.stop();
+        false
     }
 
     fn stop(&self) {
@@ -222,7 +286,7 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.stop();
+        self.end();
     }
 }
 

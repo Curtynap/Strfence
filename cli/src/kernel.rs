@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::thread;
 
 use serde_json::{Map, Value as Json};
 
@@ -30,6 +31,13 @@ pub trait Command: Send + Sync {
     #[doc(hidden)]
     fn is_external(&self) -> bool {
         false
+    }
+
+    /// Ends the command's own process, if it has one. Returns whether it ended by itself
+    /// when its input did.
+    #[doc(hidden)]
+    fn end(&self) -> bool {
+        true
     }
 }
 
@@ -93,7 +101,7 @@ impl Failure {
     }
 
     /// Refuses a message for the caller that is empty, long or not one line.
-    fn checked(self) -> Self {
+    pub(crate) fn checked(self) -> Self {
         let fits = self.message.len() <= 1000 && crate::spec::is_line(&self.message);
         if self.kind == FailureKind::Usage && !fits {
             return Self::contract("must give an error message of one line and at most 1000 bytes");
@@ -164,6 +172,22 @@ impl Command for Registered {
 
     fn is_external(&self) -> bool {
         self.command.is_external()
+    }
+
+    fn end(&self) -> bool {
+        self.command.end()
+    }
+}
+
+impl Drop for Kernel {
+    /// Ends all plugin programs at the same time, because each may take a second.
+    fn drop(&mut self) {
+        let programs = self.commands.iter().filter(|command| command.is_external());
+        thread::scope(|scope| {
+            for program in programs {
+                scope.spawn(|| program.end());
+            }
+        });
     }
 }
 

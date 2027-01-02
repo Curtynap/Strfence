@@ -27,6 +27,15 @@ pub fn check(kernel: &Kernel) -> Vec<String> {
             }
         }
     }
+    for command in kernel.commands() {
+        // If this program is killed one day, nothing else stops a plugin that goes on.
+        if !command.end() {
+            let name = command.spec().name;
+            problems.push(format!(
+                "{name}: the plugin does not end within a second after its input"
+            ));
+        }
+    }
     problems
 }
 
@@ -46,19 +55,19 @@ fn run_example(kernel: &Kernel, command: &dyn Command, example: &Example) -> Res
         return Err(format!("expected {expected} but got {parsed}"));
     }
     for text in [example.text].into_iter().chain(AWKWARD) {
-        let (first, second) = (run(text), run(text));
-        if first != second {
-            return Err(format!(
-                "two calls with the text {text:?} gave different results"
-            ));
-        }
-        if let Err(failure) = first {
+        let first = run(text);
+        if let Err(failure) = &first {
             if matches!(
                 failure.kind(),
                 FailureKind::Contract | FailureKind::Internal
             ) {
                 return Err(format!("with the text {text:?}, {failure}"));
             }
+        }
+        if first != run(text) {
+            return Err(format!(
+                "two calls with the text {text:?} gave different results"
+            ));
         }
     }
     Ok(())

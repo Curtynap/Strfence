@@ -40,6 +40,8 @@ fn a_bad_description_is_refused_at_the_start() {
         ("example-key", "an example has an unknown key"),
         ("required-default", "cannot have a default"),
         ("no-result", "needs a result"),
+        ("esc-description", "without control characters"),
+        ("start-error", "misbehave\": the model is missing"),
     ] {
         fails(&run(mode, &["list"], ""), 1, message);
     }
@@ -61,6 +63,7 @@ fn a_bad_answer_is_an_error_and_later_calls_still_work() {
         "empty error",
         "extra key",
         "error and key",
+        "half character",
         "fine",
     ];
     let requests = texts.map(|text| json!({"command": "obey", "text": text}).to_string());
@@ -96,6 +99,33 @@ fn a_program_that_stops_or_loses_its_place_is_not_used_again() {
             .collect();
         assert_eq!(ok, [false, false, true], "{bad}");
     }
+}
+
+#[test]
+fn a_late_line_is_never_the_answer_to_the_next_request() {
+    for late in ["late copy", "late guess"] {
+        let requests = [late, "fine"].map(|text| json!({"command": "obey", "text": text}));
+        let output = run("", &["batch"], &requests.map(|r| r.to_string()).join("\n"));
+        let (first, second) = stdout(&output).split_once('\n').unwrap();
+        assert!(first.contains("\"ok\":true"), "{late}: {first}");
+        assert!(second.contains("\"kind\":\"contract\""), "{late}: {second}");
+    }
+}
+
+#[test]
+fn a_program_can_finish_its_work() {
+    let output = run("tidy", &["obey"], "x");
+    assert_eq!(stdout(&output), "1\nsize: 3\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "cleaned up\n");
+}
+
+#[test]
+fn a_plugin_is_a_path_that_is_not_looked_for() {
+    let program = example("misbehave");
+    let mut command = Command::new(PROGRAM);
+    command.current_dir(program.parent().unwrap());
+    command.arg("--plugin").arg(program.file_name().unwrap());
+    assert_eq!(stdout(&start(command.arg("obey"), b"x")), "1\nsize: 3\n");
 }
 
 #[test]
@@ -176,6 +206,16 @@ fn examples_from_a_program_are_checked() {
         "All 6 commands passed\n"
     );
     fails(&run("wrong-example", &["check"], ""), 1, "\"size\":4}");
+    let message = "with the text \"\\0\", the plugin stopped";
+    fails(&run("fragile", &["check"], ""), 1, message);
+    let message = "does not end within a second after its input";
+    fails(&run("ignore-end", &["check"], ""), 1, message);
+}
+
+#[test]
+fn help_shows_no_raw_control_characters() {
+    let help = run("esc-default", &["help", "obey"], "");
+    assert!(stdout(&help).contains(r"(default \u{1b}[2J\n)"));
 }
 
 #[test]
