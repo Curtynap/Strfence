@@ -21,13 +21,15 @@ Strict, zero-copy-friendly Python bindings over the Rust [`strfence`](../../READ
 ## Known limitations
 
 - **Some functions encode a non-ASCII `str` in full.** CPython does not store
-  such strings as UTF-8 (PEP 393). The clamp functions and `write_*_into`
-  encode only the start that they can keep, and count and check the rest, which
-  they repeat in every call. Inspection functions, `chunk`, `chunk_markdown`,
-  every `write`, and calls whose limit could hold the whole string encode all of
-  it once, and CPython keeps the result in the object. ASCII `str` and `bytes`
-  (also through a `memoryview`, except in `chunk` and `chunk_markdown`) are read
-  in place, in the same time at any length for an ASCII `str`.
+  such strings as UTF-8 (PEP 393). `truncate`, `truncate_chars` and their
+  `_for_suffix` forms cut the string without encoding it, and the other clamp
+  functions and `write_*_into` encode only the start that they can keep. They
+  count and check the rest in every call. Inspection functions, `chunk`,
+  `chunk_markdown`, every `write`, and clamps whose limit could hold the whole
+  string encode all of it once, and CPython keeps the result in the object. ASCII
+  `str` and `bytes` (also through a `memoryview`, except in `chunk` and
+  `chunk_markdown`) are read in place, in the same time at any length for an
+  ASCII `str`.
 - **Mutable inputs are copied before they are validated.** Another thread can
   rewrite a `bytearray`, a `memoryview` of one, an `array.array('B')`, or an
   `mmap` while the GIL is released, and at any time on a free-threaded build.
