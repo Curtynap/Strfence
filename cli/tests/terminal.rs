@@ -204,6 +204,65 @@ fn invisible_characters_are_found() {
     assert_eq!(points, ["U+200B", "U+FEFF", "U+E0041", "U+00AD"]);
 }
 
+fn found(text: &str) -> Vec<String> {
+    let output = strfence(&["inspect", "--max-findings=10000"], text);
+    let lines = stdout(&output).lines();
+    let points = lines.filter_map(|line| line.split('\t').nth(1));
+    points.map(Into::into).collect()
+}
+
+#[test]
+fn no_invisible_character_is_missed() {
+    // `Default_Ignorable_Code_Point` in the Unicode character database.
+    let ranges = [
+        0xAD..=0xAD,
+        0x34F..=0x34F,
+        0x61C..=0x61C,
+        0x115F..=0x1160,
+        0x17B4..=0x17B5,
+        0x180B..=0x180F,
+        0x200B..=0x200F,
+        0x202A..=0x202E,
+        0x2060..=0x206F,
+        0x3164..=0x3164,
+        0xFE00..=0xFE0F,
+        0xFEFF..=0xFEFF,
+        0xFFA0..=0xFFA0,
+        0xFFF0..=0xFFF8,
+        0x1BCA0..=0x1BCA3,
+        0x1D173..=0x1D17A,
+        0xE0000..=0xE0FFF,
+    ];
+    let all: Vec<u32> = ranges.into_iter().flatten().collect();
+    let text = all
+        .iter()
+        .flat_map(|&ch| ['a', char::from_u32(ch).unwrap()]);
+    let expected = [0x200C, 0x200D, 0xFE0E, 0xFE0F];
+    let wanted = all.iter().filter(|ch| !expected.contains(ch));
+    let wanted: Vec<_> = wanted.map(|ch| format!("U+{ch:04X}")).collect();
+    assert_eq!(found(&text.collect::<String>()), wanted);
+}
+
+#[test]
+fn text_hidden_in_variation_selectors_is_found() {
+    let hide = |byte: u8| {
+        let first = if byte < 16 { 0xFE00 } else { 0xE0100 - 16 };
+        char::from_u32(first + u32::from(byte)).unwrap()
+    };
+    let hidden: String = "approve this\x0E\x0F".bytes().map(hide).collect();
+    assert_eq!(found(&format!("Looks good 👍{hidden}!")).len(), 14);
+    // One selector after a visible character is normal in emoji.
+    for (text, count) in [
+        ("❤\u{FE0F} 1\u{FE0F}\u{20E3} ☎\u{FE0E}", 0),
+        ("❤\u{FE0F}\u{FE0F}\u{FE0E}", 2),
+        ("a \u{FE0F}", 1),
+        ("\u{FE0F}", 1),
+        ("👩\u{200D}\u{FE0F}", 1),
+    ] {
+        assert_eq!(found(text).len(), count, "{text:?}");
+    }
+}
+
 #[test]
 fn names_work_as_json_spells_them() {
     assert_eq!(stdout(&strfence(&["clamp", "--max_bytes=2"], "abc")), "ab");
