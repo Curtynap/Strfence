@@ -327,7 +327,7 @@ fn headings_are_kept_only_with_what_follows_them() {
         ("# Log\n\n## One\n\ntext text text", 16, "# Log"),
         (
             "Intro.\n\nInstall\n-------\n\nRun the installer.",
-            28,
+            27,
             "Intro.",
         ),
         ("Title\n=====\nbody text", 14, "Title\n====="),
@@ -499,6 +499,52 @@ fn html_block_rules() {
         ("<b a = x>\n```\na\nb\n", 13, "<b a = x>\n```"),
         ("<b a='>'>\n```\na\nb\n", 13, "<b a='>'>\n```"),
         ("<b a=>\n```\na\nb\n", 10, "<b a=>"),
+    ] {
+        assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
+    }
+}
+
+#[test]
+fn long_paragraphs_are_cut_when_an_earlier_break_wastes_the_budget() {
+    let words = "word ".repeat(60);
+    let text = format!("# Acme\n\n{words}end.");
+    for cap in 24..200 {
+        let piece = clamp_str_markdown(&text, cap);
+        assert!(piece.body().ends_with("word"), "cap {cap}");
+        assert!(cap - piece.rendered_len() < 5, "cap {cap}");
+    }
+    for (input, cap, expected) in [
+        // An earlier line that fills half the budget still wins.
+        ("Intro line.\nlong words here", 22, "Intro line."),
+        (
+            "Intro line.\nlong words here",
+            23,
+            "Intro line.\nlong words",
+        ),
+        // List and quote text is paragraph text too.
+        ("# T\n\n- one two three four", 20, "# T\n\n- one two three"),
+        ("# T\n\n> one two three four", 20, "# T\n\n> one two three"),
+        // Text without spaces is split only if it is most of the piece.
+        ("# T\n\n日本語の文章です", 20, "# T\n\n日本語の文"),
+        ("Intro.\n\n## A\n\n## B\n\nabcdefghi", 24, "Intro.\n\n## A"),
+        ("Hi.\n\n[a]: /some/where/x\n\nabcdefghi", 12, "Hi.\n\n[a]:"),
+        // A cut stays clear of a comment, including one from an earlier line.
+        (
+            "# T\n\nSome words <!-- hidden --> after",
+            24,
+            "# T\n\nSome words",
+        ),
+        (
+            "# T\n\nSome words <!-- a\nb\nc --> after",
+            24,
+            "# T\n\nSome words",
+        ),
+        ("Hi.\n<textarea>\nhidden", 12, "Hi."),
+        ("Hi.\n日本語<b>の文章です", 20, "Hi.\n日本語<b>の"),
+        ("a <!--\n--> b\n## Long heading here", 26, "a <!--\n--> b"),
+        // Headings and code still break only at line ends.
+        ("Hi.\n\n## A long heading here", 20, "Hi."),
+        ("Hi.\n\n```\nlong code line here\n```", 22, "Hi."),
     ] {
         assert_eq!(rendered(input, cap), expected, "{input:?}, cap {cap}");
     }

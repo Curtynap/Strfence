@@ -8,10 +8,16 @@
 //!
 //! Breaks are chosen in this order:
 //!
-//! 1. The last block boundary (a blank line, an ATX heading, or the edge of a
-//!    fenced block) that fills at least half of the budget.
-//! 2. The last line end, skipping a heading whose text would be cut.
-//! 3. Unicode whitespace, then a scalar boundary, when no earlier line fits.
+//! 1. The last block boundary (a blank line, a heading, or the edge of a fenced
+//!    block) that fills at least half of the budget.
+//! 2. The last line end that fills at least half of the budget, skipping a heading
+//!    whose text would be cut.
+//! 3. Unicode whitespace, then a scalar boundary, within a paragraph that is too
+//!    long to keep whole. A word is split only if nothing precedes the line, or if
+//!    the line's own part fills at least half of the budget and the cut is not in a tag.
+//! 4. The last line end, however short.
+//!
+//! When no earlier line fits at all, any line can be cut, not only a paragraph.
 //!
 //! The scanner follows the `CommonMark` rules for block structure: block quotes,
 //! lists, paragraphs, indented code, fences and HTML blocks. A fence inside a list
@@ -736,11 +742,16 @@ fn skip_tag_end(mut rest: &[u8], closing: bool) -> Option<&[u8]> {
 }
 
 /// Cuts within the line starting at `start`, which cannot be kept whole.
+///
+/// With `has_earlier`, a shorter piece can end at an earlier line instead. Then only
+/// paragraph text is cut, and mid-word only outside a tag and if its own part fills
+/// half the budget.
 fn cut_in_line<'a>(
     input: &'a str,
     start: usize,
     max_bytes: usize,
     before: &Scanner<'a>,
+    has_earlier: bool,
 ) -> Option<(usize, Option<Fence<'a>>)> {
     let closing = before.fence.as_ref().map_or(0, Fence::closing_len);
     let mut limit = floor_char_boundary(input, max_bytes.checked_sub(closing)?);
@@ -790,13 +801,17 @@ fn cut_in_line<'a>(
         line.rfind(char::is_whitespace)
             .map_or("", |at| line[..at].trim_end())
     };
+    let splits_tag = line.rfind('<') > line.rfind('>');
     // A shortened line can open or close a block that the full line did not.
     [word.len(), line.len()].into_iter().find_map(|len| {
         let (kind, after) = scan(start + len);
         let keeps_meaning = !matches!(kind, Kind::Blank | Kind::FenceOpen | Kind::FenceClose);
         // Cutting `-->` to `-` would end the paragraph and show its open comment.
         let hides_comment = before.comment.is_none() || after.paragraph;
-        (len > 0 && keeps_meaning && hides_comment && after.can_break())
+        let worthwhile = !has_earlier
+            || after.paragraph
+                && (len == word.len() || !splits_tag && len >= max_bytes.div_ceil(2));
+        (len > 0 && worthwhile && keeps_meaning && hides_comment && after.can_break())
             .then_some((start + len, after.fence))
     })
 }
@@ -885,14 +900,21 @@ fn find_cut(input: &str, max_bytes: usize) -> (usize, Option<Fence<'_>>) {
         }
     }
 
+    let fills_half = |&(end, _): &(usize, _)| end >= max_bytes.div_ceil(2);
+    let earlier = last_line.map_or(0, |(end, _)| end);
     last_block
-        .filter(|&(end, _)| end >= max_bytes.div_ceil(2))
-        .or(last_line)
-        .or_else(|| cut_in_line(input, start, max_bytes, &scanner))
+        .filter(fills_half)
+        .or(last_line.filter(fills_half))
         .or_else(|| {
-            let (start, before) = before_comment?;
-            cut_in_line(input, start, max_bytes, &before)
+            [Some((start, scanner)), before_comment]
+                .into_iter()
+                .flatten()
+                .filter(|&(start, _)| start >= earlier)
+                .find_map(|(start, before)| {
+                    cut_in_line(input, start, max_bytes, &before, last_line.is_some())
+                })
         })
+        .or(last_line)
         .unwrap_or((0, None))
 }
 
