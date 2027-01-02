@@ -294,8 +294,8 @@ class SmokeDriverTests(unittest.TestCase):
             Path("out") / "c_smoke_c++20.exe",
         )
         self.assertEqual(
-            c_smoke.standard_executable("out/c_smoke", "c99").name,
-            c_smoke.smoke_executable("c_smoke_c99").name,
+            c_smoke.standard_executable(c_smoke.smoke_executable("c_smoke"), "c99"),
+            c_smoke.smoke_executable("c_smoke_c99"),
         )
 
     def test_native_static_libs_parsing_accepts_gnu_and_msvc_spellings(self):
@@ -342,8 +342,8 @@ class SmokeDriverTests(unittest.TestCase):
             self.assertTrue(line.startswith(f"cl /nologo /EHsc /std:{standard} /W4 /WX /MD "), line)
             self.assertIn(' /Tp"tests/c_smoke.c" "strfence_ffi.lib" ws2_32.lib ', line)
         self.assertNotIn("/TP", script)
-        for standard, target in (("c17", "out/c_smoke_c17.exe"), ("c++17", "out/c_smoke_c++17.exe"), ("c++20", "out/c_smoke_c++20.exe")):
-            self.assertIn(f'/Fe:"{target}"', script)
+        for name in ("c_smoke_c17.exe", "c_smoke_c++17.exe", "c_smoke_c++20.exe"):
+            self.assertIn(f'/Fe:"{Path("out") / name}"', script)
         self.assertIn('"tests/c_smoke.c" "strfence_ffi.lib" ws2_32.lib', script)
         # Every compile is followed by the fail-closed guard, so the script still ends with it.
         for index, line in enumerate(lines):
